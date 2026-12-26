@@ -1,6 +1,6 @@
 # 工单 D（离线）：拍摄模式管理、6 类故障矩阵、队列时延对照与 0-Token 工具集
 
-> 状态：离线执行中　·　推荐档位：子任务 D-CPP 用 `L3-med`，子任务 D-PY 用 `L1-med`　·　对应清单：[P6 手持增稳](../tasks/P6_STABILIZATION.md) · [P7 质量与发布](../tasks/P7_QUALITY.md)
+> 状态：✅ 离线完成（D-PY 提交 `2bc196d`；D-CPP 提交 `6b14afe`，Docker Release & ASan/LSan 17/17，60/60 故障注入、30/30 模式切换、FIFO-4 P95 226.7 ms vs `LatestSlot` 126.7 ms；待 X5 上电运行 `onboard_preflight.sh`）　·　推荐档位：子任务 D-CPP 用 `L3-med`，子任务 D-PY 用 `L1-med`　·　对应清单：[P6 手持增稳](../tasks/P6_STABILIZATION.md) · [P7 质量与发布](../tasks/P7_QUALITY.md)
 
 ## 1. 目标
 

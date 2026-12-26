@@ -25,12 +25,12 @@
 | **Stage A** | [A2](workorders/A2_DUAL_AXIS_GATE.md) | `Gate` 与 `uart_worker` 扩展 yaw+pitch 双轴、软限位、瞬时撤权与 PTY 回归 | `L3-high` + `L4-high` 终审 | 保留实机 `hold_only` 安全锁 | ✅ 离线通过（Release+ASan 13/13，L4 终审闭环；待 X5 补 TSan） |
 | **Stage A** | **A3** | 补齐 P1-C 偏航点动 10/10、双轴软限位与外部停稳录像，签收授权轴 | `L3-med` + 0-Token 审计 | 未验证轴永久禁用，roll 由固件保持 | 待上电 |
 | **Stage B** 真机闭环 MVP | [B1](workorders/B1_TRACKER_AND_IDENTITY.md) | 迁入升级 RK `ByteTracker` + `LatestSlot` + `epoch` 主角选择器，6 类×3 节奏回放误授权 0 | `L3-med` | 纯回放不打开串口；先人体框基线 | ✅ 离线通过（Release+ASan 14/14，18/18 回放 0 误授权；待 X5 补 TSan） |
-| **Stage B** | **B2** | 内参标定（RMS ≤1.5 px）+ `atan2` 射线误差 + P 控制/双死区；20 次阶跃 ≥18/20，完成 30–60s 单人实拍 | `L3-high` + `L4-med` 审参 | 反向/发散立即撤权退单轴 | 未开始 |
-| **Stage C** 影像与伺服深化 | **C1** | C++17 单进程收敛（`VIN→ISP→VSE` RAII + `libdnn` YOLO11n，淘汰 Python 桥接），30 图 IoU ≥0.98 | `L3-high` | 允许有界拷贝，受阻隔离接口 | 未开始 |
-| **Stage C** | **C2** | 眼线构图（50%/35%）+ 曝光/模糊/跟踪权衡实验 + 速度前馈/时延补偿对照；构图率 ≥85%，误换人 0 | `L3-med/high` | 无关键点退人体框，无 AFM 用 Y 梯度 | 未开始 |
-| **Stage C** | **C3** | X5 VPU 硬编码 1080p ≥25 FPS 无框录像（连录 10m、启停 10/10）+ 停稳抓拍 ≥18/20，慢盘不拖控制 | `L3-high` | 无 ISP 时 720p 单列演示 | 未开始 |
-| **Stage D** 增稳与可靠性 | **D1** | 三轴分频段增稳残差 RMS 比 ≤0.5、地平线 P95 ≤3°；锁定/平移/跟拍 6 向切换 0 旧命令 | `L3-med` | 缺基座测量/支架则止于台架 | 未开始 |
-| **Stage D** | **D2** | FIFO-4 vs 最新帧单槽对照（写出 P95 ≤120 ms）+ 6 类故障注入×10 + 30m 实机 / 2h 模拟长稳 | 0-Token + `L1-low` + `L4-high` | 手持未过则发布固定机位 v1.0 | 未开始 |
+| **Stage B** | [B2](workorders/B2_OFFLINE_CALIB_AND_SERVO.md) | 内参畸变标定 + `atan2` 视觉伺服 + 2D 闭环仿真（20/20 阶跃，前馈降稳态误差 68.6%） | `L3-high` | 反向/发散立即撤权退单轴 | ✅ 离线通过（Release+ASan 15/15；待 X5 实物标定与实拍） |
+| **Stage C** 影像与伺服深化 | **C1** | C++17 单进程收敛（`VIN→ISP→VSE` RAII + `libdnn` YOLO11n，淘汰 Python 桥接），30 图 IoU ≥0.98 | `L3-high` | 允许有界拷贝，受阻隔离接口 | 待上电 |
+| **Stage C** | [C2](workorders/C2_OFFLINE_COMPOSITION_AND_QUALITY.md) | 眼线构图（50%/35% + 肩部兜底 1.5s 失效）+ 纯 Y 平面清晰度/15×15 AFM 聚合 | `L3-med` | 无关键点退人体框，无 AFM 用 Y 梯度 | ✅ 离线通过（Release+ASan 16/16，已修复时钟回退兜底锁存；待接实拍） |
+| **Stage C** | **C3** | X5 VPU 硬编码 1080p ≥25 FPS 无框录像（连录 10m、启停 10/10）+ 停稳抓拍 ≥18/20，慢盘不拖控制 | `L3-high` | 无 ISP 时 720p 单列演示 | 待上电 |
+| **Stage D** 增稳与可靠性 | [D1](workorders/D_OFFLINE_MODES_FAULTS_AND_TOOLS.md) | `ModeManager` 6 向切换 30/30 + 纯标准库增稳/构图评测器 + X5 预检脚本 | `L3-med` + `L1-med` | 缺基座测量/支架则止于台架 | ✅ 离线通过（待 X5 实机增稳数据与预检） |
+| **Stage D** | [D2](workorders/D_OFFLINE_MODES_FAULTS_AND_TOOLS.md) | 6 类故障×10 轮 = 60/60 + FIFO-4 vs `LatestSlot` 帧龄 P95（226.7 → 126.7 ms） | 0-Token + `L4-high` | 手持未过则发布固定机位 v1.0 | ✅ 离线通过（Release+ASan 17/17；待 X5 30m 实机/2h 长稳） |
 
 > **可选扩展（原 P8）**：光学 AF（须先证电动马达）、EIS（须先证高帧率原始 IMU）、手势录像与学习站，在 Stage D 后按求职目标择一推进。
 

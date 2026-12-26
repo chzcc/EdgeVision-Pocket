@@ -1,6 +1,6 @@
 # 工单 C2（离线）：眼线构图锚点与 NV12 Y 平面清晰度评价
 
-> 状态：离线执行中　·　推荐档位：`L3-med`　·　对应清单：[P3 主角跟踪](../tasks/P3_TRACKING.md) · [P7 质量与发布](../tasks/P7_QUALITY.md)
+> 状态：✅ 离线完成（Docker Release & ASan/LSan 16/16，已修复 `L4-high` 终审指出的时钟回退兜底锁存；待 X5 实拍与 AFM 实测）　·　推荐档位：`L3-med`　·　对应清单：[P3 主角跟踪](../tasks/P3_TRACKING.md) · [P7 质量与发布](../tasks/P7_QUALITY.md)
 
 ## 1. 目标
 
