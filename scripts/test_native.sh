@@ -11,7 +11,7 @@ set -x
 uname -smr
 cmake --version
 c++ --version
-sha256sum CMakeLists.txt src/*.cpp src/*.hpp src/gimbal/* src/control/*.hpp tests/test_replay.cpp tests/pty/*.cpp tests/pty/*.py tests/missing_file.cmake tests/fixtures/* scripts/test_native.sh
+sha256sum CMakeLists.txt src/*.cpp src/*.hpp src/gimbal/* src/control/*.hpp src/common/*.hpp src/tracking/*.hpp src/tracking/*.cpp tests/identity/test_tracker_identity.cpp tests/test_replay.cpp tests/pty/*.cpp tests/pty/*.py tests/missing_file.cmake tests/fixtures/* scripts/test_native.sh
 cmake -S . -B "$build" -DCMAKE_BUILD_TYPE="$kind" -DPOCKET_PLATFORM="$platform" \
     -DPOCKET_SANITIZER="$san" -DBUILD_TESTING=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 cmake --build "$build" --parallel 2 --verbose
