@@ -43,6 +43,7 @@ private:
     AnchorConfig config_;
     std::optional<tracking::Point2f> eye_minus_shoulder_offset_;
     std::uint64_t last_eye_ns_{};
+    std::uint64_t last_update_ns_{};
 };
 
 }  // namespace pocket::composition

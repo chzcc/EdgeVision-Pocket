@@ -27,6 +27,7 @@ tracking::Point2f preset_reference_px(FramingPreset preset, int width, int heigh
 void FramingAnchor::reset() {
     eye_minus_shoulder_offset_.reset();
     last_eye_ns_ = 0;
+    last_update_ns_ = 0;
 }
 
 AnchorResult FramingAnchor::update(const PoseKeypoints& pose, const tracking::Detection& bbox,
@@ -37,7 +38,11 @@ AnchorResult FramingAnchor::update(const PoseKeypoints& pose, const tracking::De
             !std::isfinite(bbox.x2) || !std::isfinite(bbox.y2)) return {};
         return {AnchorSource::BboxBaseline, midpoint(bbox.x1, bbox.y1, bbox.x2, bbox.y2), 1, true};
     }
-    if (now_ns < last_eye_ns_) return {};
+    if (now_ns < last_update_ns_ || now_ns < last_eye_ns_) {
+        eye_minus_shoulder_offset_.reset();
+        return {};
+    }
+    last_update_ns_ = now_ns;
     const bool shoulders = reliable(pose.left_shoulder, config_.min_shoulder_score) &&
                            reliable(pose.right_shoulder, config_.min_shoulder_score);
     const auto shoulder = midpoint(pose.left_shoulder.x, pose.left_shoulder.y,
@@ -58,6 +63,7 @@ AnchorResult FramingAnchor::update(const PoseKeypoints& pose, const tracking::De
     }
     if (!eye_minus_shoulder_offset_) return {};
     if (now_ns - last_eye_ns_ > config_.max_fallback_ns) {
+        eye_minus_shoulder_offset_.reset();
         return {AnchorSource::Expired, {}, 0, false};
     }
     if (!shoulders || !std::isfinite(config_.fallback_gain_scale)) return {};

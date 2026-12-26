@@ -41,6 +41,9 @@ void framing() {
     CHECK(result.anchor_px.x == 60 && result.anchor_px.y == 50);
     result = anchor.update(pose, {}, 1'500'000'003);
     CHECK(!result.valid && result.source == AnchorSource::Expired && result.gain_scale == 0);
+    // Clock rollback after expiry must never revive ShoulderFallback.
+    result = anchor.update(pose, {}, 1'000'000'000);
+    CHECK(!result.valid && result.source == AnchorSource::Invalid && result.gain_scale == 0);
     anchor.reset();
     CHECK(anchor.update(pose, {}, 3).source == AnchorSource::Invalid);
     pose.left_eye.score = 1;
