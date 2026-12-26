@@ -14,7 +14,8 @@ RDK X5 · IMX415 · 先飞云台 · C++17
 
 **云台状态**　P1-B 实机 600 秒获 60,000 帧有效应答。P1-C 俯仰方向和零速保持实测 10/10，独立外拍与偏航待补，整阶段暂不签收。主机 TSan 和板端扩展 ASan 超时继续单独跟踪。[P1-B 评审](docs/reviews/P1_PART_B_REVIEW.md) · [P1-C 评审](docs/reviews/P1_PART_C_REVIEW.md) · [核心实测](docs/P0_RUNBOOK.md) · [问题索引](docs/debug/INDEX.md)
 
-1. 阅读[六周路线图](docs/ROADMAP.md)和[打印手册](docs/EdgeVision-Pocket-Plan.pdf)。
+1. 阅读[工程与协作契约](AGENTS.md)、[四阶段路线图](docs/ROADMAP.md)和[打印手册](docs/EdgeVision-Pocket-Plan.pdf)。
+2. 当前执行工单：[A1/P2-R 硬件 ISP 恢复](docs/workorders/A1_P2R_ISP_RECOVERY.md) · [A2 双轴门控与软限位](docs/workorders/A2_DUAL_AXIS_GATE.md) · [B1 跟踪与身份授权](docs/workorders/B1_TRACKER_AND_IDENTITY.md)。
 2. 从 [P0 实物与环境核验](docs/tasks/P0_HARDWARE.md) 开始，将证据填入[环境表](docs/ENV_REPORT.md)。
 3. 开发前对照[架构与状态机](docs/ARCHITECTURE.md)，测试前读取[验收规则](docs/VALIDATION.md)。
 4. 每次运行按[调试记录流程](docs/DEBUG.md)保存原始证据，重要问题当场记入[排障索引](docs/debug/INDEX.md)。交接小任务时使用[协作约定](docs/COLLABORATION.md)。

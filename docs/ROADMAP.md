@@ -1,38 +1,51 @@
-# EdgeVision Pocket　项目路线图
+# EdgeVision Pocket　项目路线图（v2.0 精简四阶段）
 
-> 规划版 1.1　·　2026-12-23　·　主线六周，选做从第七周起　·　所有数值为拟定门槛，实测另记
+> 规划版 2.0　·　2026-12-26　·　由原 24-Part 串行审批精简为 **Stage A → Stage D 四阶段交付主线**（原 P0–P8 明细保留为内部检查清单）　·　所有未实测数值为拟定门槛
 
-**交付场景**　拍摄一段主讲人从坐姿起身、横向移动、转身取物再面向镜头的连续视频。点选决定跟谁，眼线决定构图，滚转增稳负责地平线。面对旁人穿过、推理卡顿或取消操作，设备能保持或退出，并用日志解释原因。
+**核心定位**：作为 `EdgeVision-RK`（RK3588S + RK3566 多路边缘网关）的延续，不重复做安防多路推流与量化调优，而是聚焦 **嵌入式影像（硬件 ISP 3A/画质权衡/VPU 硬编）+ 视觉伺服控制 + 三轴云台增稳与运动安全**。
 
-## 周计划和工单
+**交付场景**：拍摄一段主讲人从坐姿起身、横向移动、转身取物再面向镜头的连续视频。点选决定跟谁，眼线决定构图，滚转增稳负责地平线。面对旁人穿过、推理卡顿或取消操作，设备能保持或退出，并用日志解释原因。
 
-| 周次 | 阶段 | 预计 | 阶段出口 | 状态 |
-|---|---|---|---|---|
-| 1 | [P0 硬件与基线](tasks/P0_HARDWARE.md) | 2 天 | 确认机械轴、环境和可重复的出图基线 | [核心通过，主机 TSan 待处理](P0_RUNBOOK.md) |
-| 1 | [P1 UART 与状态机](tasks/P1_UART.md) | 3 天 | 协议回放、周期通信、保持与轴向表 | [A/B 功能通过，C 俯仰实测 10/10，外拍和偏航待补，暂不签收](reviews/P1_PART_C_REVIEW.md) |
-| 2 | [P2 图像与 BPU](tasks/P2_MEDIA.md) | 3 天 | 双路缓冲受控、同图推理和时基核对 | [备用链路指标通过，方向修正版已短测](reviews/P2_RECOVERY_REVIEW.md) · [硬件 ISP 启停未通过](reviews/P2_PART_B_REVIEW.md) |
-| 2 | [P3 主角跟踪](tasks/P3_TRACKING.md) | 2 天 | 可点选，受控回放中不误换人 | 未开始 |
-| 3 | [P4 视觉伺服](tasks/P4_SERVO.md) | 5 天 | 台架单轴、双轴收敛与单人实拍 | 未开始 |
-| 4 | [P5 录像与抓拍](tasks/P5_RECORDING.md) | 5 天 | v0.1 固定机位跟拍、录像与自动抓拍 | 未开始 |
-| 5 | [P6 手持增稳](tasks/P6_STABILIZATION.md) | 5 天 | 三轴分测、模式切换与手持成片 | 未开始 |
-| 6 | [P7 质量与发布](tasks/P7_QUALITY.md) | 5 天 | v1.0 性能对照、故障注入和长稳证据 | 未开始 |
-| 7+ | [P8 可选扩展](tasks/P8_EXTENSIONS.md) | 按分支 | 光学 AF、电子防抖、手势中择一 | 选做 |
+## 已有基线（P0–P2，已归档于 Git 基线提交）
 
-## 阶段顺序与裁剪
+| 阶段 | 已验证事实 | 遗留阻塞 |
+|---|---|---|
+| [P0 硬件与基线](tasks/P0_HARDWARE.md) | RDK X5 V1.0 + IMX415-FL2.8 + C-20T 三轴；4K 30.016 fps，千帧零缺号，10/10 启停，双端回放通过 | 主机 Docker TSan 已知环境阻塞（`P0-C-002`） |
+| [P1 UART 与状态机](tasks/P1_UART.md) | 100 Hz 600s 获 60,000/60,000 有效应答，最大间隔 10.165 ms；俯仰点动 10/10 | 偏航方向/软限位/外拍待 `A3`；X5 ASan 超时（`P1-B-004`）待复查 |
+| [P2 图像与 BPU](tasks/P2_MEDIA.md) | 硬件双路 18,010 对帧；BPU YOLO11n 平均 29.52–29.56 FPS，64 对框最低 IoU 1.000；RAW 备用链路 10/10 | 硬件 ISP 复启无帧（`P2-B-002`）待 `A1`；180° 仅在 RAW 支路生效 |
 
-- 按一人每周 15–20 小时、每周 5 个工作时段估算，主线合计 90–120 小时。硬件更换、驱动适配和返工另计。P0–P7 共 24 个 Part，P8 另有 3 个独立选项。
-- P0 后可分别准备 P1 协议和 P2 图像，硬件运行串行。P2 接 P3。P1、P2、P3 共同决定能否进入 P4 实动。P5 通过即可投递固定机位版。
-- P6 负责手持实测。P7 可以先验证 P5 台架版。宣称手持三轴通过必须有三轴实物、P6 三项与 P7 的相同配置证据。P8 不阻塞主线。
-- 若是 C-20D 立式，只验指向和俯仰，明确两轴范围。若是卧式且缺少指向轴，停止横向自动跟随验收，保留可用轴与数字构图实验。没有实物证据时不启用未知轴。
+详细评审见 [P0](P0_RUNBOOK.md) · [P1-B](reviews/P1_PART_B_REVIEW.md) · [P1-C](reviews/P1_PART_C_REVIEW.md) · [P2-B](reviews/P2_PART_B_REVIEW.md) · [P2-C](reviews/P2_PART_C_REVIEW.md) · [P2 备用链路](reviews/P2_RECOVERY_REVIEW.md)。
 
-## 每个阶段都要做的工作
+## 四阶段主线（Stage A → Stage D）
 
-每轮留[调试证据](DEBUG.md)，每个 Part 评审时核对问题与学习素材。按[协作约定](COLLABORATION.md)拆分离线工作。P0–P1 归档首批案例，P3 后搭建[学习站](site/PLAN.md)，P5 补充实拍讲解，P7 核对全站数据与面试题。网站进度和设备验收分别记录。
+| 阶段 | 工单 | 核心交付与最小验收门槛 | 推荐档位 | 阻塞止损 / 回退 | 状态 |
+|---|---|---|---|---|---|
+| **Stage A** 底层收敛与运动安全 | **A0** | Git 建库（`main`）、`.gitignore`、`AGENTS.md`、v2 路线图、`scripts/dispatch_codex.ps1` | Antigravity | — | 进行中 |
+| **Stage A** | [A1/P2-R](workorders/A1_P2R_ISP_RECOVERY.md) | 排查 `P2-B-002` 硬件 ISP 复启无帧；核验 `cam-service` 前置与 180° 方向 | `L3-high`（升级 `L4-high`） | 1–2 天驱动固有缺陷则转常驻管线或 180° RAW 基线 | 待上电 |
+| **Stage A** | [A2](workorders/A2_DUAL_AXIS_GATE.md) | `Gate` 与 `uart_worker` 扩展 yaw+pitch 双轴、软限位、瞬时撤权与 PTY 回归 | `L3-high` + `L4-high` 终审 | 保留实机 `hold_only` 安全锁 | 进行中（离线） |
+| **Stage A** | **A3** | 补齐 P1-C 偏航点动 10/10、双轴软限位与外部停稳录像，签收授权轴 | `L3-med` + 0-Token 审计 | 未验证轴永久禁用，roll 由固件保持 | 待上电 |
+| **Stage B** 真机闭环 MVP | [B1](workorders/B1_TRACKER_AND_IDENTITY.md) | 迁入升级 RK `ByteTracker` + `LatestSlot` + `epoch` 主角选择器，6 类×3 节奏回放误授权 0 | `L3-med` | 纯回放不打开串口；先人体框基线 | 进行中（离线） |
+| **Stage B** | **B2** | 内参标定（RMS ≤1.5 px）+ `atan2` 射线误差 + P 控制/双死区；20 次阶跃 ≥18/20，完成 30–60s 单人实拍 | `L3-high` + `L4-med` 审参 | 反向/发散立即撤权退单轴 | 未开始 |
+| **Stage C** 影像与伺服深化 | **C1** | C++17 单进程收敛（`VIN→ISP→VSE` RAII + `libdnn` YOLO11n，淘汰 Python 桥接），30 图 IoU ≥0.98 | `L3-high` | 允许有界拷贝，受阻隔离接口 | 未开始 |
+| **Stage C** | **C2** | 眼线构图（50%/35%）+ 曝光/模糊/跟踪权衡实验 + 速度前馈/时延补偿对照；构图率 ≥85%，误换人 0 | `L3-med/high` | 无关键点退人体框，无 AFM 用 Y 梯度 | 未开始 |
+| **Stage C** | **C3** | X5 VPU 硬编码 1080p ≥25 FPS 无框录像（连录 10m、启停 10/10）+ 停稳抓拍 ≥18/20，慢盘不拖控制 | `L3-high` | 无 ISP 时 720p 单列演示 | 未开始 |
+| **Stage D** 增稳与可靠性 | **D1** | 三轴分频段增稳残差 RMS 比 ≤0.5、地平线 P95 ≤3°；锁定/平移/跟拍 6 向切换 0 旧命令 | `L3-med` | 缺基座测量/支架则止于台架 | 未开始 |
+| **Stage D** | **D2** | FIFO-4 vs 最新帧单槽对照（写出 P95 ≤120 ms）+ 6 类故障注入×10 + 30m 实机 / 2h 模拟长稳 | 0-Token + `L1-low` + `L4-high` | 手持未过则发布固定机位 v1.0 | 未开始 |
 
-## 与 RK 项目的分工
+> **可选扩展（原 P8）**：光学 AF（须先证电动马达）、EIS（须先证高帧率原始 IMU）、手势录像与学习站，在 Stage D 后按求职目标择一推进。
 
-M1 的帧所有权对应 P2，M2 的模型验证对应 P2–P3，M3 的异步处理对应 P5，M4 的跟踪对应 P3，M5 的压测和 M6 的受控实验对应 P6–P7。新项目集中验证串口时序、视觉外环、实物反馈和成片质量。RKNN、RGA、MPP 依赖保留在 RK 工程。
+## 与 EdgeVision-RK 的技术演进与分工
 
-**首版主动收窄范围**　单机、单相机、单一主角，不依赖网络。正式成片不烧录调试框。触摸屏、跨板联动、外壳和 App 均不作为主线验收条件。首版清晰度评价与电动对焦分别评审。
+| 分类 | 内容 |
+|---|---|
+| 直接迁入升级 | RK `inference/detection.hpp`、`tracking/byte_tracker.{hpp,cpp}`、`common/bounded_queue.hpp` → 增加时间过期、`epoch` 授权绑定、交叉歧义保持与 `LatestSlot` |
+| 方法论延续 | `FrameBuffer` RAII 生命周期、NV12 stride 对齐、背压隔离、分阶段计时、故障注入与长稳压测（后端迁至 X5 SDK） |
+| Pocket 独有新增 | 100 Hz 串口安全状态机、固件内环+视觉外环解耦、镜头标定与 `atan2` 伺服、ISP 3A/模糊权衡、眼线构图、三轴增稳与地平线评测 |
 
-[系统架构](ARCHITECTURE.md) · [公共规则](VALIDATION.md) · [环境表](ENV_REPORT.md) · [实测表](BENCHMARK_TEMPLATE.md) · [评审单](reviews/REVIEW_TEMPLATE.md) · [资料与证据](REFERENCES.md)
+## 原明细分阶段检查清单索引（兼容 `pocket_workflow.py`）
+
+- [P0 硬件与基线](tasks/P0_HARDWARE.md) · [P1 UART 与状态机](tasks/P1_UART.md) · [P2 图像与 BPU](tasks/P2_MEDIA.md)
+- [P3 主角跟踪](tasks/P3_TRACKING.md) · [P4 视觉伺服](tasks/P4_SERVO.md) · [P5 录像与抓拍](tasks/P5_RECORDING.md)
+- [P6 手持增稳](tasks/P6_STABILIZATION.md) · [P7 质量与发布](tasks/P7_QUALITY.md) · [P8 可选扩展](tasks/P8_EXTENSIONS.md)
+
+[系统架构](ARCHITECTURE.md) · [公共规则](VALIDATION.md) · [协作与省 Token 规范](COLLABORATION.md) · [环境表](ENV_REPORT.md) · [实测表](BENCHMARK_TEMPLATE.md) · [评审单](reviews/REVIEW_TEMPLATE.md) · [资料与证据](REFERENCES.md) · [学习站计划](site/PLAN.md)
