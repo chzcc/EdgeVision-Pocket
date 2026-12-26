@@ -39,6 +39,9 @@ endif()
 
 message(STATUS "Pocket P1-B: ${POCKET_PLATFORM}, ${CMAKE_SYSTEM_PROCESSOR}, ${POCKET_SANITIZER}")
 find_package(Threads REQUIRED)
+add_library(pocket_modes STATIC src/modes/shoot_mode.cpp)
+target_include_directories(pocket_modes PUBLIC src)
+
 add_library(pocket_tracking STATIC src/tracking/byte_tracker.cpp src/tracking/subject_selector.cpp)
 target_include_directories(pocket_tracking PUBLIC src)
 target_link_libraries(pocket_tracking PUBLIC Threads::Threads)
@@ -65,6 +68,10 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(test_fault_and_latency tests/fault/test_fault_and_latency.cpp)
+    target_link_libraries(test_fault_and_latency PRIVATE pocket_modes pocket_tracking pocket_core)
+    add_test(NAME fault_and_latency COMMAND test_fault_and_latency)
+
     add_executable(test_tracker_identity tests/identity/test_tracker_identity.cpp)
     target_link_libraries(test_tracker_identity PRIVATE pocket_tracking)
     add_test(NAME tracker_identity COMMAND test_tracker_identity)
