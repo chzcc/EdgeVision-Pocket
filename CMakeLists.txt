@@ -43,6 +43,9 @@ add_library(pocket_tracking STATIC src/tracking/byte_tracker.cpp src/tracking/su
 target_include_directories(pocket_tracking PUBLIC src)
 target_link_libraries(pocket_tracking PUBLIC Threads::Threads)
 
+add_library(pocket_imaging STATIC src/composition/framing_anchor.cpp src/quality/sharpness.cpp)
+target_include_directories(pocket_imaging PUBLIC src)
+
 add_library(pocket_servo STATIC src/calibration/camera_model.cpp src/control/visual_servo.cpp)
 target_include_directories(pocket_servo PUBLIC src)
 
@@ -69,6 +72,10 @@ if(BUILD_TESTING)
     add_executable(test_visual_servo tests/servo/test_visual_servo.cpp)
     target_link_libraries(test_visual_servo PRIVATE pocket_servo pocket_tracking)
     add_test(NAME visual_servo COMMAND test_visual_servo)
+
+    add_executable(test_composition_quality tests/composition/test_composition_quality.cpp)
+    target_link_libraries(test_composition_quality PRIVATE pocket_imaging)
+    add_test(NAME composition_quality COMMAND test_composition_quality)
 
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         find_package(Python3 COMPONENTS Interpreter REQUIRED)

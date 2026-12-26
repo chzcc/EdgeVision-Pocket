@@ -13,6 +13,8 @@ cmake --version
 c++ --version
 sha256sum CMakeLists.txt src/*.cpp src/*.hpp src/gimbal/* src/control/*.hpp src/control/*.cpp \
     src/calibration/*.hpp src/calibration/*.cpp src/common/*.hpp src/tracking/*.hpp src/tracking/*.cpp \
+    src/composition/framing_anchor.{hpp,cpp} src/quality/sharpness.{hpp,cpp} \
+    tests/composition/test_composition_quality.cpp \
     tests/identity/test_tracker_identity.cpp tests/servo/test_visual_servo.cpp tests/test_replay.cpp \
     tests/pty/*.cpp tests/pty/*.py tests/missing_file.cmake tests/fixtures/* scripts/test_native.sh
 cmake -S . -B "$build" -DCMAKE_BUILD_TYPE="$kind" -DPOCKET_PLATFORM="$platform" \
