@@ -1,0 +1,37 @@
+# P0 evidence only. The replay process has no serial or motor backend.
+schema: 1
+board: "RDK X5 V1.0"
+camera:
+  sensor: IMX415
+  lens: FL2.8
+  focal_mm_nominal: 2.8
+  focus_actuator: UNKNOWN
+  csi: 0
+  i2c_address: "0x1a"
+  sensor_mode: "linear_3840x2160_raw10_30fps_4lane"
+  isp_format: NV12
+  calibration_id: null
+gimbal:
+  model: C-20T
+  evidence: order_and_vendor_spec
+  protocol: XF-A5-v1.0.4
+  uart:
+    name: UART1
+    device: /dev/ttyS1
+    header_40pin_tx: 8
+    header_40pin_rx: 10
+    baud: 115200
+    framing: 8N1
+  observed_firmware_byte: "0x26"
+  observed_mount_flag: 1
+  # P1-C observation only: pitch +/-3 deg/s x 400 ms, 5 each; positive cam_pitch+, mtr_pitch-, background dy- (image y down positive), reverse opposite.
+  # Independent video verification pending; soft limits uncalibrated. Last idle bytes 90 90 00 apply only to this power-on. No axis authorization implied.
+  # Nominal axes do not authorize motion. Do not use datasheet travel limits.
+  axes:
+    yaw:   {mechanical: true, controllable: UNKNOWN, feedback: UNKNOWN, stabilized: UNKNOWN}
+    pitch: {mechanical: true, controllable: UNKNOWN, feedback: UNKNOWN, stabilized: UNKNOWN}
+    roll:  {mechanical: true, controllable: UNKNOWN, feedback: UNKNOWN, stabilized: UNKNOWN}
+  soft_limits: null
+  motion_authorized: false
+  start_state: observe
+  power_and_clearance_check: UNKNOWN
