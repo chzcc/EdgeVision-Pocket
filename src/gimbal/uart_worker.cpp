@@ -27,6 +27,8 @@
 
 namespace {
 using namespace pocket::xf;
+using pocket::control::AxisRates;
+enum class Profile { hold, cancel, dual_cancel, soft_limit };
 using Ns = std::uint64_t;
 constexpr Ns second = 1000000000, period = 10000000;
 volatile std::sig_atomic_t stopped = 0;
@@ -88,7 +90,8 @@ struct Trace {
         for (auto b: bytes) file << chars[b>>4] << chars[b&15];
         file << '\n';
     }
-    void save(const char* status) const {
+    void save(const char* status) {
+        event("save_begin");
         std::ofstream a("tx.csv"),b("rx.csv"),c("events.csv"),d("rx.bin",std::ios::binary);
         a << "seq,due_ns,before_ns,tx_end_ns,expirations,hex\n";
         b << "seq,rx_ns,hex\n";
@@ -113,7 +116,7 @@ struct Trace {
     }
 };
 
-void worker(Trace& log,int fd,bool simulate) {
+void worker(Trace& log,int fd,Profile profile) {
     Serial serial(fd);
     int count=0;
     check(ioctl(fd,FIONREAD,&count)==0 && !count,"dirty_input");
@@ -132,15 +135,27 @@ void worker(Trace& log,int fd,bool simulate) {
     check(hold[38]==0xee && hold[39]==0x47,"hold_crc");
     Session link;
     link.begin(base);
-    pocket::control::Gate gate;
+    const bool simulate=profile!=Profile::hold;
+    const bool soft_limit=profile==Profile::soft_limit;
+    pocket::control::GateConfig config;
+    config.allowed={simulate,profile==Profile::dual_cancel || soft_limit};
+    // Preserve the original pitch-only PTY step of 5 units per 10 ms.
+    if (profile==Profile::cancel) config.pitch.max_accel_ddeg_s2=500;
+    if (soft_limit) {
+        config.yaw.min_joint_cdeg=-500;
+        config.yaw.max_joint_cdeg=500;
+        config.yaw.soft_limit_enabled=true;
+    }
+    pocket::control::Gate gate(config);
     std::optional<PendingWrite> pending;
+    AxisRates out{};
     Sent packet{};
     Ns sent_bytes=0;
     bool deferred=false, armed=false, cancelled=false;
     log.start=now();
     gate.connect(log.start);
     log.event("observe",gate.epoch());
-    const auto finish=log.start+log.seconds*second;
+    auto finish=log.start+log.seconds*second;
     Ns due=log.start+2000000;
     itimerspec ticks{ts(period),ts(due)};
     check(timerfd_settime(timer.fd,TFD_TIMER_ABSTIME,&ticks,nullptr)==0,"timer_start");
@@ -165,12 +180,18 @@ void worker(Trace& log,int fd,bool simulate) {
                 check(log.rx.size()<log.rx.capacity(),"reply_overflow");
                 log.rx.push_back(rec);
                 const auto& r=*link.last();
+                const pocket::control::JointAngles joints{r.data[6],r.data[8]};
                 const bool good=r.hw==0 && r.inv==1 && r.mode==4 && r.cmd_status!=2 &&
-                    (!log.physical || (r.fw==0x26 && std::abs(r.data[8])<=300 &&
-                        std::abs(r.data[6])<=600 && std::abs(r.data[7])<=600));
-                gate.feedback(t,good);
+                    (!log.physical || (r.fw==0x26 && std::abs(joints.yaw_cdeg)<=300 &&
+                        std::abs(joints.pitch_cdeg)<=600 && std::abs(r.data[7])<=600));
+                const auto epoch=gate.epoch();
+                gate.feedback(t,good,joints);
                 check(good,"unsafe_feedback");
                 check(!gate.faulted(),"late_feedback");
+                if (soft_limit && armed && gate.epoch()!=epoch) {
+                    cancelled=true;
+                    log.event("soft_limit",gate.epoch());
+                }
                 if (log.rx.size()==1) log.event("feedback_ready");
             }
         }
@@ -208,22 +229,25 @@ void worker(Trace& log,int fd,bool simulate) {
             if (skipped>1) log.event("overrun",skipped);
             if (simulate && !armed && when>=log.start+100000000) {
                 armed=gate.arm(gate.epoch(),when);
-                check(armed && gate.submit(gate.epoch(),5,when,when+150000000),"sim_arm");
+                const AxisRates requested{5,static_cast<std::int16_t>(config.allowed.yaw ? 7 : 0)};
+                check(armed && gate.submit(gate.epoch(),requested,when,when+150000000),"sim_arm");
                 log.event("sim_arm",gate.epoch());
             }
-            if (simulate && armed && !cancelled && when>=log.start+180000000) {
+            if (simulate && !soft_limit && armed && !cancelled && when>=log.start+180000000) {
                 gate.cancel(); cancelled=true;
                 log.event("sim_cancel",gate.epoch());
             }
-            auto pitch=gate.decide(when,skipped);
+            out=gate.decide(when,skipped);
             check(!gate.faulted(),"feedback_timeout");
             auto raw=link.heartbeat();
-            if (simulate && pitch) {
+            if (simulate && (out.pitch || out.yaw)) {
                 auto intent=base;
-                intent.value[1]=pitch;
+                intent.value[0]=0;
+                intent.value[1]=out.pitch;
+                intent.value[2]=out.yaw;
                 raw=encode(intent);
             }
-            check(!log.physical || (raw==hold && pitch==0),"hold_only");
+            check(!log.physical || (raw==hold && out.pitch==0 && out.yaw==0),"hold_only");
             packet={due+(skipped-1)*period,now(),0,skipped,raw};
             due+=skipped*period;
             if (packet.before>=finish) continue;
@@ -232,9 +256,9 @@ void worker(Trace& log,int fd,bool simulate) {
             writable=true;
         }
         if (pending && writable) {
-            const auto pitch=gate.decide(now(),1);
+            const bool valid=gate.valid_for_write(now(),out);
             check(!gate.faulted(),"feedback_timeout");
-            check(!stopped && (packet.raw==hold || (simulate && pitch!=0)),"revoked_write");
+            check(!stopped && (packet.raw==hold || (simulate && valid)),"revoked_write");
             auto result=pending->step([&](const auto* data,std::size_t len) {
                 auto written=write(fd,data,len);
                 if (written>0) sent_bytes+=written;
@@ -247,6 +271,7 @@ void worker(Trace& log,int fd,bool simulate) {
                 if (!log.tx.empty() && packet.end-log.tx.back().end>2*period)
                     log.event("long_gap_ns",packet.end-log.tx.back().end);
                 log.tx.push_back(packet);
+                if (soft_limit && cancelled && packet.raw==hold) finish=written_at;
                 pending.reset();
                 if (deferred) watch(fd,EPOLL_CTL_MOD,EPOLLIN);
                 deferred=false;
@@ -257,6 +282,7 @@ void worker(Trace& log,int fd,bool simulate) {
             }
         }
     }
+    log.event("loop_done");
     receive();
     log.drain=now();
     check(!log.rx.empty() && log.rx.back().when+30000000>=finish,"stale_end");
@@ -269,10 +295,15 @@ void worker(Trace& log,int fd,bool simulate) {
 
 int main(int argc,char** argv) {
     try {
-        bool physical=false,simulate=false;
+        bool physical=false;
+        Profile profile=Profile::hold;
         int fd=-1;
-        if (argc==3 && (std::string(argv[1])=="--pty" || std::string(argv[1])=="--pty-cancel")) {
-            simulate=std::string(argv[1])=="--pty-cancel";
+        if (argc==3) {
+            const std::string mode=argv[1];
+            if (mode=="--pty-cancel") profile=Profile::cancel;
+            else if (mode=="--pty-dual-cancel") profile=Profile::dual_cancel;
+            else if (mode=="--pty-soft-limit") profile=Profile::soft_limit;
+            else check(mode=="--pty","no_valid_profile");
             fd=std::stoi(argv[2]);
             const char* path=ttyname(fd);
             check(path && std::string(path).rfind("/dev/pts/",0)==0,"not_pty");
@@ -291,7 +322,7 @@ int main(int argc,char** argv) {
         Trace trace(physical);
         if (physical) fd=open("/dev/ttyS1",O_RDWR|O_NONBLOCK|O_NOCTTY|O_CLOEXEC|O_NOFOLLOW);
         try {
-            worker(trace,fd,simulate);
+            worker(trace,fd,profile);
         } catch (const std::exception& e) {
             if (!trace.end) trace.end=now();
             trace.drain=now();
