@@ -1,6 +1,6 @@
 # 工单 B1：迁入升级 `ByteTracker` + `LatestSlot` + `epoch` 主角选择器
 
-> 状态：离线执行中　·　推荐档位：`L3-med`　·　对应清单：[P3 主角跟踪](../tasks/P3_TRACKING.md)
+> 状态：✅ 离线完成（Docker Release & ASan/LSan 14/14，18/18 合成回放 0 误授权 / 0 复活，提交 `f99f3f4`；待 X5 上电补跑板端 TSan）　·　推荐档位：`L3-med`　·　对应清单：[P3 主角跟踪](../tasks/P3_TRACKING.md)
 
 ## 1. 背景与来源声明
 

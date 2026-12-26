@@ -1,6 +1,6 @@
 # 工单 A2：双轴运动门控 `Gate`、软限位与 PTY 写前复核
 
-> 状态：离线执行中　·　推荐档位：`L3-high` 实现 + `L4-high` 只读安全终审　·　对应清单：[P1 UART 与状态机](../tasks/P1_UART.md)
+> 状态：✅ 离线完成（Docker Release & ASan/LSan 13/13，L4-high 安全终审 3 项已修补闭环，提交 `bd5ad6d`；待 X5 上电补跑板端 TSan/ASan）　·　推荐档位：`L3-high` 实现 + `L4-high` 只读安全终审　·　对应清单：[P1 UART 与状态机](../tasks/P1_UART.md)
 
 ## 1. 背景与目标
 
