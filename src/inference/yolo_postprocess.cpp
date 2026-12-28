@@ -6,11 +6,87 @@
 #include <cstring>
 #include <limits>
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace pocket::inference {
 namespace {
 
 constexpr int dfl_bins = 16;
 constexpr float nms_threshold = 0.45f;
+constexpr std::size_t class_count = 80;
+constexpr std::size_t y_bytes = yolo_side * yolo_side;
+constexpr std::size_t pad_bytes = yolo_pad_rows * yolo_side;
+constexpr std::uint32_t exponent_mask = 0x7F800000u;
+static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == sizeof(std::uint32_t));
+
+bool nonfinite(float value) {
+    std::uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return (bits & exponent_mask) == exponent_mask;
+}
+
+#if defined(__ARM_NEON) || defined(__aarch64__)
+uint32x4_t nonfinite_mask(float32x4_t values) {
+    const auto exponent = vdupq_n_u32(exponent_mask);
+    return vceqq_u32(vandq_u32(vreinterpretq_u32_f32(values), exponent), exponent);
+}
+
+bool any(uint32x4_t mask) {
+    const auto lanes = vreinterpretq_u64_u32(mask);
+    return (vgetq_lane_u64(lanes, 0) | vgetq_lane_u64(lanes, 1)) != 0;
+}
+#endif
+
+bool has_nonfinite(const float* data, std::size_t count) {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    while (count >= 16) {
+        const auto first = vorrq_u32(nonfinite_mask(vld1q_f32(data)),
+                                     nonfinite_mask(vld1q_f32(data + 4)));
+        const auto second = vorrq_u32(nonfinite_mask(vld1q_f32(data + 8)),
+                                      nonfinite_mask(vld1q_f32(data + 12)));
+        if (any(vorrq_u32(first, second))) return true;
+        data += 16;
+        count -= 16;
+    }
+#endif
+    for (std::size_t index = 0; index < count; ++index) {
+        if (nonfinite(data[index])) return true;
+    }
+    return false;
+}
+
+enum class CellStatus { rejected, candidate, nonfinite };
+
+CellStatus classify_cell(const float* scores, float threshold) {
+    const auto person = scores[0];
+    if (nonfinite(person)) return CellStatus::nonfinite;
+    if (person < threshold) {
+        return has_nonfinite(scores, class_count) ? CellStatus::nonfinite : CellStatus::rejected;
+    }
+    bool outranked = false;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const auto person_scores = vdupq_n_f32(person);
+    auto invalid = vdupq_n_u32(0);
+    auto higher = vdupq_n_u32(0);
+    for (std::size_t i = 0; i < class_count; i += 4) {
+        const auto values = vld1q_f32(scores + i);
+        const auto bad = nonfinite_mask(values);
+        invalid = vorrq_u32(invalid, bad);
+        higher = vorrq_u32(higher, vcgtq_f32(vbslq_f32(bad, person_scores, values), person_scores));
+    }
+    if (any(invalid)) return CellStatus::nonfinite;
+    outranked = any(higher);
+#else
+    for (std::size_t i = 1; i < class_count; ++i) {
+        const auto score = scores[i];
+        if (nonfinite(score)) return CellStatus::nonfinite;
+        outranked |= score > person;
+    }
+#endif
+    return outranked ? CellStatus::rejected : CellStatus::candidate;
+}
 
 bool fits(Nv12Plane plane, std::size_t rows) {
     return plane.data && plane.size >= yolo_width && plane.stride >= yolo_width &&
@@ -57,21 +133,72 @@ Nv12View packed_yolo_frame(const std::uint8_t* data, std::size_t size) {
     return {{data, y_size, yolo_width}, {data + y_size, y_size / 2, yolo_width}};
 }
 
-bool letterbox_nv12_640x360_to_640x640(Nv12View source, std::uint8_t* destination,
-                                      std::size_t destination_size) {
+void init_letterbox_nv12_padding_640x640(std::uint8_t* destination, std::size_t destination_size) {
+    if (!destination || destination_size != yolo_input_bytes) return;
+    auto* const uv = destination + y_bytes;
+    std::memset(destination, 125, pad_bytes);
+    std::memset(uv - pad_bytes, 125, pad_bytes);
+    std::memset(uv, 128, pad_bytes / 2);
+    std::memset(destination + destination_size - pad_bytes / 2, 128, pad_bytes / 2);
+}
+
+bool copy_nv12_640x360_into_letterbox_640x640(Nv12View source, std::uint8_t* destination,
+                                            std::size_t destination_size) {
     if (!destination || destination_size != yolo_input_bytes ||
         !fits(source.y, yolo_height) || !fits(source.uv, yolo_height / 2)) {
         return false;
     }
-    constexpr std::size_t y_bytes = yolo_side * yolo_side;
-    constexpr std::size_t pad_bytes = yolo_pad_rows * yolo_side;
-    auto* const uv = destination + y_bytes;
-    std::memset(destination, 125, pad_bytes);
     copy_rows(source.y, yolo_height, destination + pad_bytes);
-    std::memset(uv - pad_bytes, 125, pad_bytes);
-    std::memset(uv, 128, pad_bytes / 2);
-    copy_rows(source.uv, yolo_height / 2, uv + pad_bytes / 2);
-    std::memset(destination + destination_size - pad_bytes / 2, 128, pad_bytes / 2);
+    copy_rows(source.uv, yolo_height / 2, destination + y_bytes + pad_bytes / 2);
+    return true;
+}
+
+bool letterbox_nv12_640x360_to_640x640(Nv12View source, std::uint8_t* destination,
+                                      std::size_t destination_size) {
+    if (!copy_nv12_640x360_into_letterbox_640x640(source, destination, destination_size)) return false;
+    init_letterbox_nv12_padding_640x640(destination, destination_size);
+    return true;
+}
+
+bool rotate_nv12_180(const std::uint8_t* src, std::uint8_t* dst, int width, int height) {
+    if (!src || !dst || src == dst || width <= 0 || height <= 0 || width % 2 || height % 2) {
+        return false;
+    }
+    const auto columns = static_cast<std::size_t>(width);
+    const auto rows = static_cast<std::size_t>(height);
+    if (rows > std::numeric_limits<std::size_t>::max() / columns) return false;
+    const auto area = columns * rows;
+    if (area > std::numeric_limits<std::size_t>::max() - area / 2) return false;
+    const auto total = area + area / 2;
+    const auto src_addr = reinterpret_cast<std::uintptr_t>(src);
+    const auto dst_addr = reinterpret_cast<std::uintptr_t>(dst);
+    if (src_addr <= std::numeric_limits<std::uintptr_t>::max() - total &&
+        dst_addr <= std::numeric_limits<std::uintptr_t>::max() - total &&
+        src_addr < dst_addr + total && dst_addr < src_addr + total) {
+        return false;
+    }
+    const auto* y_end = src + area;
+    const auto* uv_end = y_end + area / 2;
+    std::size_t y = 0;
+    std::size_t uv = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    for (; area - y >= 16; y += 16) {
+        const auto reversed = vrev64q_u8(vld1q_u8(y_end - y - 16));
+        vst1q_u8(dst + y, vextq_u8(reversed, reversed, 8));
+    }
+    for (; area / 2 - uv >= 16; uv += 16) {
+        // Typed staging keeps the pair loads and stores valid for unaligned byte buffers.
+        std::uint16_t pairs[8];
+        std::memcpy(pairs, uv_end - uv - sizeof(pairs), sizeof(pairs));
+        const auto reversed = vrev64q_u16(vld1q_u16(pairs));
+        vst1q_u16(pairs, vextq_u16(reversed, reversed, 4));
+        std::memcpy(dst + area + uv, pairs, sizeof(pairs));
+    }
+#endif
+    for (; y < area; ++y) dst[y] = *(y_end - y - 1);
+    for (; uv < area / 2; uv += 2) {
+        std::memcpy(dst + area + uv, uv_end - uv - 2, 2);
+    }
     return true;
 }
 
@@ -84,45 +211,42 @@ YoloResult YoloPostProcess::decode(const std::array<YoloTensorView, 6>& tensors)
             return {YoloResult::Status::invalid_tensor, {}};
         }
     }
-    static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == sizeof(std::uint32_t));
-    for (const auto& tensor : tensors) {
-        std::uint32_t nonfinite = 0;
-        for (std::size_t i = 0; i < tensor.size; ++i) {
-            std::uint32_t bits = 0;
-            std::memcpy(&bits, tensor.data + i, sizeof(bits));
-            nonfinite |= static_cast<std::uint32_t>((bits & 0x7F800000u) == 0x7F800000u);
-        }
-        if (nonfinite != 0) {
-            return {YoloResult::Status::nonfinite_tensor, {}};
-        }
-    }
-
     static const float threshold_logit = static_cast<float>(std::log(0.35 / 0.65));
-    std::vector<tracking::Detection> candidates;
-    candidates.reserve(64);
+    struct Cell { std::size_t level; int index; };
+    std::vector<Cell> candidate_cells;
+    candidate_cells.reserve(64);
     for (std::size_t level = 0; level < yolo_strides.size(); ++level) {
-        const int stride = yolo_strides[level];
-        const int grid = yolo_side / stride;
+        const int grid = yolo_side / yolo_strides[level];
         const auto& classes = tensors[level * 2];
         const auto& boxes = tensors[level * 2 + 1];
         for (int cell = 0; cell < grid * grid; ++cell) {
             const auto* scores = classes.data + cell * classes.shape[3];
-            if (scores[0] < threshold_logit ||
-                std::max_element(scores, scores + classes.shape[3]) != scores) {
-                continue;
-            }
-            const float x = static_cast<float>(cell % grid) + 0.5f;
-            const float y = static_cast<float>(cell / grid) + 0.5f;
-            const auto* box = boxes.data + cell * boxes.shape[3];
-            candidates.push_back({
-                (x - dfl_distance(box)) * stride,
-                (y - dfl_distance(box + dfl_bins)) * stride,
-                (x + dfl_distance(box + 2 * dfl_bins)) * stride,
-                (y + dfl_distance(box + 3 * dfl_bins)) * stride,
-                1.0f / (1.0f + std::exp(-scores[0])),
-                0,
-            });
+            const auto status = classify_cell(scores, threshold_logit);
+            if (status == CellStatus::nonfinite) return {YoloResult::Status::nonfinite_tensor, {}};
+            if (status == CellStatus::candidate) candidate_cells.push_back({level, cell});
         }
+        if (has_nonfinite(boxes.data, boxes.size)) return {YoloResult::Status::nonfinite_tensor, {}};
+    }
+
+    std::vector<tracking::Detection> candidates;
+    candidates.reserve(candidate_cells.size());
+    for (const auto& cell : candidate_cells) {
+        const auto& classes = tensors[cell.level * 2];
+        const auto& boxes = tensors[cell.level * 2 + 1];
+        const int stride = yolo_strides[cell.level];
+        const int grid = yolo_side / stride;
+        const float x = static_cast<float>(cell.index % grid) + 0.5f;
+        const float y = static_cast<float>(cell.index / grid) + 0.5f;
+        const auto* box = boxes.data + cell.index * boxes.shape[3];
+        const float person = classes.data[cell.index * classes.shape[3]];
+        candidates.push_back({
+            (x - dfl_distance(box)) * stride,
+            (y - dfl_distance(box + dfl_bins)) * stride,
+            (x + dfl_distance(box + 2 * dfl_bins)) * stride,
+            (y + dfl_distance(box + 3 * dfl_bins)) * stride,
+            1.0f / (1.0f + std::exp(-person)),
+            0,
+        });
     }
     // Like the Python reference, suppress boxes in input coordinates before clipping.
     std::reverse(candidates.begin(), candidates.end());

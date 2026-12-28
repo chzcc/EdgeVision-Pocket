@@ -56,4 +56,21 @@
   - 负结果/权衡记录：`studio_bridge` 主线程释放后，DNN 6 线程 CPU 从 `~9.72%` 升至 `~20.12%`、`bpu_ms_p50` 由 `10.24` 变为 `21.42 ms`（吞吐/调度窗口变化），仍稳定维持 `30.18 FPS` 且总 CPU 与温度双降。
 - 原始证据：[profile_before.json](../../../outputs/edgevision-pocket/E3/baseline/profile_before.json) · [profile_after.json](../../../outputs/edgevision-pocket/E3/after/profile_after.json)。
 
+---
+
+## E4-NEON-001　ARM64 NEON 内联函数拼写错误与 `schedutil` 降频导致实况/满速 `postprocess_ms` 差异
+
+- **状态**：已关闭（[E4 评审](../reviews/E4_VIDEO_EVAL_AND_NEON_REVIEW.md)）
+- **`[BUG]` 编译错误**：`src/inference/yolo_postprocess.cpp:77` 初版误写 `vgtq_f32`，ARM64 `<arm_neon.h>` 正确名称为 `vcgtq_f32`（已在 X5 GCC 11.2.0 修正并全量通过 `23/23`）。
+- **`[NOTE]` DVFS 观测**：E4 实测 `video_eval`（满速管道，`1.5 GHz`）下 `postprocess_ms` P50 降至 **`1.873–2.036 ms`**、`infer_ms` `9.270–9.327 ms`；而 30 FPS 节拍的 `vision_bench` 为 `8.678 ms` / `21.367 ms`。通过采样 `/sys/devices/system/cpu/cpu0/cpufreq/` 确认板载默认 `governor=schedutil`（`300 MHz – 1.5 GHz`），稳态 30 FPS 下 CPU 自动从 `1.5 GHz` 降至 **`300 MHz`**（13/20 样本），从而同步大幅降低整机功耗与温度（`studio_bridge` 末温降至 `66.50°C`、`record_bench` 降至 `68.60°C`）。
+- **工程口径**：对比算子绝对耗时须同时记录 `scaling_cur_freq` 与 `governor`，避免将省电降频误判为算法退化。
+
+---
+
+## E4-PROF-001　`record_bench` 采样窗口踩到进程退出导致 CPU 记为 `0.0%`
+
+- **状态**：已修复并复测（[E4 评审](../reviews/E4_VIDEO_EVAL_AND_NEON_REVIEW.md)）
+- **`[BUG]` 现象**：首轮 `e4_profile.py` 在 `sleep(5)` 后采样 `30 s`（共 `35 s`），`pocket_record_bench --record 30` 已在 `t1` 前退出，分支回退 `u1,s1 = u0,s0` 导致 `cpu_pct_total` 误报 `0.0%`。
+- **修复**：改为 `4..24 s` 稳态采样窗口（独立脚本 `e4_rb_profile.py`）并断言采样结束时进程仍存活，复测获得真实稳态数据：`98.45%` 总 CPU（推理 `28.07%`、采集拷贝 `13.94%`）、`VmRSS/VmHWM 27,076 KiB`、`68.60°C`，合并入 [profile_e4.json](../../../outputs/edgevision-pocket/E4/profile_e4.json)。
+
 [返回排障索引](INDEX.md) · [记录规则](../DEBUG.md)

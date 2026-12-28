@@ -36,6 +36,7 @@
 | **Stage E** 成果展示与控制台 | [E1](workorders/E1_POCKET_STUDIO_WEB_APP.md) | 零依赖 Web 控制台与成果看板（`web/` + `pocket_studio_bridge`）：实时画面/点选/安全云台死人开关/录像/30m 曲线 | `L3-high` + `L4-high` 审计 | 离线 Mock 保底开箱即用 | ✅ 已完成（[E1 评审](reviews/E1_POCKET_STUDIO_REVIEW.md)：74/74 单测、`L4-high` 7 项安全加固闭环、X5 实机只读冒烟 `30.15 FPS`/JPEG `34 KB`/串口 `99.89%`/`403` 联锁通过） |
 | **Stage E** | [E2](workorders/E2_LIVE_FOLLOW_AND_STUDIO_V2.md) | Studio v2：一键待机↔实时启停（`--standby`）、`VisualServo` 三态跟拍闭环、Sparkline/胶片条/录像列表/27 项筛选矩阵 | `L3-high` + `L4-high` 审计 | 失败回滚释放串口，默认 `OBSERVE` | ✅ 已完成（[E2 评审](reviews/E2_LIVE_FOLLOW_AND_STUDIO_V2_REVIEW.md)：89/89 单测、`L4-high` 5 项深层加固闭环、X5 5 阶段启停复启冒烟全过） |
 | **Stage E** | [E3](workorders/E3_PERF_MEM_OPT.md) | Cortex-A55 CPU/内存热点优化（整数清晰度、`FramePool` 复用池、持久 `JpegPublisher`、默认停写 `live.nv12`）与 Stage A–E debug 日志归档 | `L3-high` + `L4-high` 审计 | 精度/守恒退化即回退 | ✅ 已完成（[E3 评审](reviews/E3_PERF_MEM_REVIEW.md)：X5 CTest 22/22；主线程 CPU `62.78%→39.25%`、`record_bench` RSS `−6.2%`） |
+| **Stage E** | [E4](workorders/E4_VIDEO_EVAL_AND_NEON_OPT.md) | 4 段开源视频 BPU 检测/跟踪/交叉遮挡评测 + ARM64 NEON 融合后处理/单次 letterbox/NEON 旋转 + `schedutil` 核验 | `L3-high` + `L4-high` 审计 | Parity 或安全回放退化即回退 | ✅ 已完成（[E4 评审](reviews/E4_VIDEO_EVAL_AND_NEON_REVIEW.md)：CTest 23/23、Parity 159/159 IoU `0.999994`、`studio_bridge` 主线程 `39.25%→8.15%` / 总 `21.54%`、`record_bench` `98.45%` / `27,076 KiB`、`video_eval` 后处理 `1.87–2.04 ms`） |
 
 > **可选扩展（原 P8）**：光学 AF（须先证电动马达）、EIS（须先证高帧率原始 IMU）、手势录像与学习站，在 Stage D 后按求职目标择一推进。
 

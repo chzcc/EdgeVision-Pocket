@@ -51,8 +51,12 @@ public:
 };
 
 Nv12View packed_yolo_frame(const std::uint8_t* data, std::size_t size);
+void init_letterbox_nv12_padding_640x640(std::uint8_t* destination, std::size_t destination_size);
+bool copy_nv12_640x360_into_letterbox_640x640(Nv12View source, std::uint8_t* destination,
+                                            std::size_t destination_size);
 bool letterbox_nv12_640x360_to_640x640(Nv12View source, std::uint8_t* destination,
                                       std::size_t destination_size);
+bool rotate_nv12_180(const std::uint8_t* src, std::uint8_t* dst, int width, int height);
 void rotate_detections_180(std::vector<tracking::Detection>& detections);
 
 }  // namespace pocket::inference

@@ -96,6 +96,9 @@ struct BpuYoloDetector::Impl {
             throw std::runtime_error("unexpected 640x640 NV12 input layout");
         }
         check("allocate input", hbSysAllocCachedMem(&input.sysMem[0], yolo_input_bytes));
+        init_letterbox_nv12_padding_640x640(static_cast<std::uint8_t*>(input.sysMem[0].virAddr),
+                                           yolo_input_bytes);
+        check("input padding cache clean", hbSysFlushMem(&input.sysMem[0], HB_SYS_MEM_CACHE_CLEAN));
         check("hbDNNGetOutputCount", hbDNNGetOutputCount(&count, model));
         if (count != static_cast<int>(outputs.size())) throw std::runtime_error("expected six outputs");
         std::array<bool, 6> seen{};
@@ -138,8 +141,8 @@ BpuYoloResult BpuYoloDetector::detect(Nv12View frame) {
     }
     const auto start = Clock::now();
     auto& input = impl_->input;
-    if (!letterbox_nv12_640x360_to_640x640(frame, static_cast<std::uint8_t*>(input.sysMem[0].virAddr),
-                                         input.properties.alignedByteSize)) {
+    if (!copy_nv12_640x360_into_letterbox_640x640(frame, static_cast<std::uint8_t*>(input.sysMem[0].virAddr),
+                                                 yolo_input_bytes)) {
         throw std::runtime_error("invalid detection NV12 frame");
     }
     const auto padded = Clock::now();

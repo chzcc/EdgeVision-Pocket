@@ -399,14 +399,8 @@ public:
         const bool had_subject = selector_.current_observation().has_value();
         frame_ = std::move(frame);
         if (detector_) {
-            constexpr std::size_t area = width * height;
-            std::reverse_copy(frame_->nv12.begin(), frame_->nv12.begin() + area, upright_.begin());
-            // Copy each U/V pair as two bytes to preserve its order and allow unaligned storage.
-            constexpr auto pair_bytes = sizeof(std::uint16_t);
-            auto* chroma_end = frame_->nv12.data() + frame_->nv12.size();
-            for (std::size_t i = area; i < upright_.size(); i += pair_bytes) {
-                chroma_end -= pair_bytes;
-                std::memcpy(upright_.data() + i, chroma_end, pair_bytes);
+            if (!inference::rotate_nv12_180(frame_->nv12.data(), upright_.data(), width, height)) {
+                throw std::runtime_error("invalid Studio NV12 rotation");
             }
             auto result = detector_->detect(inference::packed_yolo_frame(upright_.data(), upright_.size()));
             infer_ms_ = result.infer_ms;
@@ -627,9 +621,9 @@ private:
     static constexpr std::uint64_t session_ = 1;
 };
 
-void command_input(Studio& studio, std::string& pending) {
+void command_input(Studio& studio, std::string& pending, int timeout_ms) {
     pollfd input{STDIN_FILENO, POLLIN, 0};
-    const auto ready = poll(&input, 1, 15);
+    const auto ready = poll(&input, 1, timeout_ms);
     if (ready < 0 && errno != EINTR) throw std::runtime_error("Studio command poll failed");
     if (ready <= 0) return;
     if (!(input.revents & (POLLIN | POLLHUP))) throw std::runtime_error("Studio command pipe failed");
@@ -664,10 +658,14 @@ int run(const Options& opts) {
         std::string pending;
         try {
             while (!interrupted.load(std::memory_order_relaxed) && !studio.quitting && !capture.failed.load() && std::cout) {
-                command_input(studio, pending);
-                if (studio.quitting) break;
+                bool processed_frame = false;
                 bool subject_lost = false;
-                if (auto frame = capture.frames.try_take()) subject_lost = studio.process(std::move(*frame));
+                if (auto frame = capture.frames.try_take()) {
+                    subject_lost = studio.process(std::move(*frame));
+                    processed_frame = true;
+                }
+                command_input(studio, pending, processed_frame ? 0 : 10);
+                if (studio.quitting) break;
                 const auto now = now_ns();
                 if (now >= due || subject_lost) {
                     studio.telemetry(now, capture.status(), false, subject_lost);

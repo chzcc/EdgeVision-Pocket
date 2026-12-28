@@ -32,5 +32,7 @@
 | [E2-LIFE-001](STAGE_AE_DEBUG_LESSONS.md#e2-life-001studio-standby--live-重复启停触发-lifecyclecsv-独占冲突) | Studio 重复启停触发 `lifecycle.csv` 独占冲突 | 已关闭（`d48bc90`，5 阶段冒烟过） | — | 内部案例 |
 | [P7-B-FD-001](STAGE_AE_DEBUG_LESSONS.md#p7-b-fd-001hbdnnbpu-首次初始化惰性打开-7-个进程级单例句柄) | `hbDNN/BPU` 首次初始化惰性持有 7 个单例 FD | 已定位边界（R2/R3 `13→13`） | — | 内部记录 |
 | [P7-PERF-001](STAGE_AE_DEBUG_LESSONS.md#p7-perf-001cortex-a55-cpu-与内存热点定位及-e3-ab-实测) | Cortex-A55 主线程/堆分配热点与 E3 A/B 实测 | 已关闭（主线程 `−37.5%`、RSS `−6.2%`） | — | 面试案例 |
+| [E4-NEON-001](STAGE_AE_DEBUG_LESSONS.md#e4-neon-001arm64-neon-内联函数拼写错误与-schedutil-降频导致实况满速-postprocess_ms-差异) | NEON `vcgtq_f32` 修正与 `schedutil` `300 MHz` 实测解释 | 已关闭（`video_eval` `1.87–2.04 ms`） | — | 面试案例 |
+| [E4-PROF-001](STAGE_AE_DEBUG_LESSONS.md#e4-prof-001record_bench-采样窗口踩到进程退出导致-cpu-记为-00) | `record_bench` 采样踩退出导致 CPU 误报 `0.0%` | 已修复并复测（`98.45%`） | — | 内部记录 |
 
 新条目按[记录规则](../DEBUG.md)编号，阶段笔记中保留原始相对路径。无新增事件时只在评审单注明。

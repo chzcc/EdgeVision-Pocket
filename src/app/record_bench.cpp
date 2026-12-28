@@ -316,7 +316,7 @@ private:
                         observed_ns = lease.received_ns();
                         if (with_bpu) {
                             detection = owned_frame(lease, pocket::inference::yolo_width,
-                                                    pocket::inference::yolo_height);
+                                                    pocket::inference::yolo_height, &detection_pool_);
                         }
                     }
                 }
@@ -364,6 +364,7 @@ private:
     X5Camera& camera_;
     VpuRecorder& recorder_;
     SnapshotBench* shots_;
+    pocket::common::FramePool detection_pool_{4, pocket::inference::yolo_frame_bytes};
     pocket::common::FramePool preview_pool_{8, record_bytes};
     pocket::common::LatestSlot<FramePtr> latest_;
     std::atomic<bool> stop_{false};

@@ -53,7 +53,8 @@ target_include_directories(pocket_yolo_postprocess PUBLIC src)
 add_library(pocket_modes STATIC src/modes/shoot_mode.cpp)
 target_include_directories(pocket_modes PUBLIC src)
 
-add_library(pocket_tracking STATIC src/tracking/byte_tracker.cpp src/tracking/subject_selector.cpp)
+add_library(pocket_tracking STATIC src/tracking/byte_tracker.cpp src/tracking/subject_selector.cpp
+    src/tracking/track_eval.cpp)
 target_include_directories(pocket_tracking PUBLIC src)
 target_link_libraries(pocket_tracking PUBLIC Threads::Threads)
 
@@ -113,6 +114,11 @@ if(POCKET_ENABLE_X5_SDK)
     target_link_libraries(pocket_vision_bench PRIVATE pocket_yolo_postprocess pocket_tracking
         pocket_x5_sensors "${x5_cam}" "${x5_vpf}" "${x5_hbmem}" "${x5_dnn}")
 
+    add_executable(pocket_video_eval src/app/video_eval.cpp src/inference/bpu_yolo.cpp)
+    target_include_directories(pocket_video_eval SYSTEM PRIVATE "${x5_dnn_include}")
+    target_link_libraries(pocket_video_eval PRIVATE pocket_yolo_postprocess pocket_tracking
+        pocket_imaging pocket_servo "${x5_dnn}" "${x5_hbmem}")
+
     target_sources(pocket_p7b_bench PRIVATE src/media/x5_camera.cpp src/inference/bpu_yolo.cpp)
     target_compile_definitions(pocket_p7b_bench PRIVATE POCKET_HAS_X5_SDK=1)
     target_include_directories(pocket_p7b_bench SYSTEM PRIVATE "${x5_dnn_include}")
@@ -154,6 +160,10 @@ if(BUILD_TESTING)
     add_executable(test_tracker_identity tests/identity/test_tracker_identity.cpp)
     target_link_libraries(test_tracker_identity PRIVATE pocket_tracking)
     add_test(NAME tracker_identity COMMAND test_tracker_identity)
+
+    add_executable(test_track_eval tests/identity/test_track_eval.cpp)
+    target_link_libraries(test_track_eval PRIVATE pocket_tracking)
+    add_test(NAME track_eval COMMAND test_track_eval)
 
     add_executable(test_visual_servo tests/servo/test_visual_servo.cpp)
     target_link_libraries(test_visual_servo PRIVATE pocket_servo pocket_tracking)

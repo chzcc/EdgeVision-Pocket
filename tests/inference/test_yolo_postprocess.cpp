@@ -1,6 +1,7 @@
 #include "inference/yolo_postprocess.hpp"
 #include "tracking/byte_tracker.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -48,10 +49,26 @@ void check_letterbox() {
     y[stride - 1] = 199;
     uv[stride - 1] = 199;
     Nv12View source{{y.data(), y.size(), stride}, {uv.data(), uv.size(), stride}};
-    expect(letterbox_nv12_640x360_to_640x640(source, output.data(), output.size()), "valid letterbox");
     constexpr std::size_t pad = yolo_pad_rows * yolo_side;
+    init_letterbox_nv12_padding_640x640(output.data(), output.size() - 1);
+    init_letterbox_nv12_padding_640x640(nullptr, output.size());
+    expect(std::all_of(output.begin(), output.end(), [](auto value) { return value == 0; }), "invalid padding no-op");
+    init_letterbox_nv12_padding_640x640(output.data(), output.size());
     expect(output.front() == 125 && output[pad - 1] == 125 && output[y_end - pad] == 125,
            "Y padding");
+    expect(output[pad] == 0 && output[y_end - pad - 1] == 0 && output[y_end + pad / 2] == 0 &&
+           output[output.size() - pad / 2 - 1] == 0, "padding leaves active pixels untouched");
+    output[0] = 19;
+    output[y_end - pad] = 20;
+    output[y_end] = 21;
+    output.back() = 22;
+    expect(copy_nv12_640x360_into_letterbox_640x640(source, output.data(), output.size()), "copy strided content");
+    expect(output.front() == 19 && output[y_end - pad] == 20 && output[y_end] == 21 && output.back() == 22,
+           "content copy leaves padding untouched");
+    std::vector<std::uint8_t> legacy(yolo_input_bytes);
+    expect(letterbox_nv12_640x360_to_640x640(source, legacy.data(), legacy.size()), "valid letterbox");
+    init_letterbox_nv12_padding_640x640(output.data(), output.size());
+    expect(output == legacy, "split letterbox matches the wrapper");
     expect(output[pad] == 70 && output[pad + yolo_side] == 70 &&
            output[y_end - pad - 1] == 70, "Y stride and placement");
     expect(output[y_end] == 128 && output[y_end + pad / 2 - 1] == 128 &&
@@ -60,11 +77,44 @@ void check_letterbox() {
            output[output.size() - pad / 2 - 1] == 91, "UV stride and placement");
     source.uv.size = 1;
     expect(!letterbox_nv12_640x360_to_640x640(source, output.data(), output.size()), "short UV");
+    expect(!copy_nv12_640x360_into_letterbox_640x640(source, output.data(), output.size()), "short UV for copy");
+    expect(output == legacy, "invalid copy and wrapper leave the destination unchanged");
+}
+
+void check_rotation(int width, int height) {
+    const auto area = static_cast<std::size_t>(width * height);
+    const auto bytes = area * 3 / 2;
+    std::vector<std::uint8_t> source(bytes + 2, 17);
+    std::vector<std::uint8_t> rotated(bytes + 2, 19);
+    auto* const input = source.data() + 1;
+    auto* const output = rotated.data() + 1;
+    for (std::size_t i = 0; i < area; ++i) input[i] = static_cast<std::uint8_t>((i * 73) % 251);
+    for (std::size_t i = 0; i < area / 2; i += 2) {
+        input[area + i] = static_cast<std::uint8_t>((i / 2) % 123);
+        input[area + i + 1] = static_cast<std::uint8_t>(128 + (i / 2) % 127);
+    }
+    expect(rotate_nv12_180(input, output, width, height), "valid unaligned NV12 rotation");
+    for (std::size_t i = 0; i < area; ++i) expect(output[i] == input[area - 1 - i], "reversed Y");
+    for (std::size_t i = 0; i < area / 2; i += 2) {
+        expect(output[area + i] == input[bytes - 2 - i] && output[area + i + 1] == input[bytes - 1 - i],
+               "reversed UV pairs preserve U and V");
+    }
+    expect(rotated.front() == 19 && rotated.back() == 19, "rotation respects destination boundaries");
+    expect(!rotate_nv12_180(input, output, width - 1, height) &&
+           !rotate_nv12_180(input, output, width, height - 1) &&
+           !rotate_nv12_180(input, output, 0, height) &&
+           !rotate_nv12_180(input, output, width, -2) &&
+           !rotate_nv12_180(input, input, width, height) &&
+           !rotate_nv12_180(input, input + 1, width, height) &&
+           !rotate_nv12_180(input + 1, input, width, height) &&
+           !rotate_nv12_180(nullptr, output, width, height) &&
+           !rotate_nv12_180(input, nullptr, width, height), "invalid rotations are rejected");
 }
 
 void check_decode() {
     Fixture fixture;
     fixture.candidate(0, 12, 30, 3, 2);
+    fixture.buffers[0][(30 * 80 + 12) * 80 + 7] = 3;  // Class 0 wins ties with later classes.
     fixture.candidate(0, 13, 30, 2, 2);  // Suppressed by the higher score.
     fixture.candidate(0, 65, 30, 6, 2, true);
     const auto threshold = static_cast<float>(std::log(0.35 / 0.65));
@@ -101,19 +151,54 @@ void check_decode() {
     invalid = fixture.views;
     --invalid[5].size;
     expect(process.decode(invalid).status == YoloResult::Status::invalid_tensor, "short tensor");
-    fixture.buffers[0].back() = std::numeric_limits<float>::quiet_NaN();
-    auto rejected = process.decode(fixture.views);
-    expect(rejected.status == YoloResult::Status::nonfinite_tensor && rejected.detections.empty(),
-           "NaN class outside candidates");
-    fixture.buffers[0].back() = -10;
-    fixture.buffers[5].back() = std::numeric_limits<float>::infinity();
-    rejected = process.decode(fixture.views);
-    expect(rejected.status == YoloResult::Status::nonfinite_tensor && rejected.detections.empty(),
-           "infinite DFL outside candidates");
+}
+
+void check_nonfinite() {
+    Fixture fixture;
+    fixture.candidate(0, 0, 0, 3, 2);
+    const YoloPostProcess process;
+    const auto infinity = std::numeric_limits<float>::infinity();
+    const auto nan = std::numeric_limits<float>::quiet_NaN();
+    // Finite signed-zero and subnormal values must pass and preserve class-0 tie-breaking.
+    {
+        Fixture finite;
+        const auto subnormal = std::numeric_limits<float>::denorm_min();
+        finite.candidate(0, 5, 5, 0.0f, 2);
+        finite.buffers[0][(5 * 80 + 5) * 80 + 0] = -0.0f;
+        finite.buffers[0][(5 * 80 + 5) * 80 + 1] = 0.0f;
+        finite.buffers[0][(5 * 80 + 5) * 80 + 2] = subnormal;
+        finite.buffers[0][(5 * 80 + 5) * 80 + 3] = -subnormal;
+        finite.buffers[1][0] = -0.0f;
+        finite.buffers[1][1] = subnormal;
+        const auto ok_result = process.decode(finite.views);
+        expect(ok_result.status == YoloResult::Status::ok, "signed zero and subnormals stay finite");
+    }
+    for (std::size_t tensor = 0; tensor < fixture.buffers.size(); ++tensor) {
+        const auto& original = fixture.buffers[tensor];
+        std::vector<float> shifted(original.size() + 1);
+        std::copy(original.begin(), original.end(), shifted.begin() + 1);
+        auto views = fixture.views;
+        views[tensor].data = shifted.data() + 1;
+        const auto channels = static_cast<std::size_t>(views[tensor].shape[3]);
+        const std::array<std::size_t, 6> indices{0, 15, 16, channels - 1, channels, original.size() - 1};
+        for (auto index : indices) {
+            for (auto invalid : {nan, infinity, -infinity}) {
+                shifted[1 + index] = invalid;
+                const auto result = process.decode(views);
+                expect(result.status == YoloResult::Status::nonfinite_tensor && result.detections.empty(),
+                       "nonfinite class or DFL rejected at SIMD/cell/tensor boundary");
+                shifted[1 + index] = original[index];
+            }
+        }
+    }
 }
 }  // namespace
 
 int main() {
     check_letterbox();
+    check_rotation(640, 360);
+    check_rotation(18, 6);
     check_decode();
+    check_nonfinite();
+    std::cout << "yolo_postprocess: letterbox, NV12 rotation, decode parity and nonfinite rejection passed\n";
 }
