@@ -30,7 +30,7 @@
 | **Stage C** | [C2](workorders/C2_OFFLINE_COMPOSITION_AND_QUALITY.md) | 眼线构图（50%/35% + 肩部兜底 1.5s 失效）+ 纯 Y 平面清晰度/15×15 AFM 聚合 | `L3-med` | 无关键点退人体框，无 AFM 用 Y 梯度 | ✅ 离线通过（Release+ASan 16/16，已修复时钟回退兜底锁存；待接实拍） |
 | **Stage C** | [C3](workorders/C3_VPU_RECORD_AND_SNAPSHOT.md) | X5 VPU 硬编码 1080p ≥25 FPS 无框录像（连录 10m、启停 10/10）+ 停稳抓拍 ≥18/20，慢盘不拖控制 | `L3-high` + `L4-high` 审计 | 无 ISP 时 720p 单列演示 | ✅ 已完成（[C3 评审](reviews/C3_VPU_RECORD_SNAPSHOT_REVIEW.md)：10/10、600s `30.018 FPS`/误差 `0.061%`/FD `105→105`、抓拍 `18/20`；Docker 19/19） |
 | **Stage D** 增稳与可靠性 | [D1](workorders/D_OFFLINE_MODES_FAULTS_AND_TOOLS.md) | `ModeManager` 6 向切换 30/30 + 纯标准库增稳/构图评测器 + X5 预检脚本 | `L3-med` + `L1-med` | 缺基座测量/支架则止于台架 | ✅ 离线通过（待 X5 实机增稳数据与预检） |
-| **Stage D** | [D2](workorders/D_OFFLINE_MODES_FAULTS_AND_TOOLS.md) | 6 类故障×10 轮 = 60/60 + FIFO-4 vs `LatestSlot` 帧龄 P95（226.7 → 126.7 ms） | 0-Token + `L4-high` | 手持未过则发布固定机位 v1.0 | ✅ 离线通过（Release+ASan 17/17；待 X5 30m 实机/2h 长稳） |
+| **Stage D** | [D2](workorders/D_OFFLINE_MODES_FAULTS_AND_TOOLS.md) | 6 类故障×10 轮 = 60/60 + FIFO-4 vs `LatestSlot` 帧龄 P95（226.7 → 126.7 ms） | 0-Token + `L4-high` | 手持未过则发布固定机位 v1.0 | ✅ 实机 30m 长稳已过（[P7-C 评审](reviews/P7C_30MIN_SOAK_REVIEW.md)；偏航已回正至 `+0.18°`；模拟 2h 与 B2 实物标定按范围延期） |
 | **Stage C/D** | [D3](workorders/D3_UNIFIED_POCKET_APP.md) | 整机单进程 `pocket_app` + 3 轮端到端演示 + P5-C 录像开关 A/B（3+3×60 s）+ X5 三门禁 20/20 | `L3-high` + `L4-high` 审计 | 录像退化即隔离或降级 | ✅ 已完成（[D3 评审](reviews/D3_UNIFIED_APP_REVIEW.md)：3/3 演示、36,000/36,000 控制 0 超 20ms、30.017 FPS、X5 三门禁 20/20） |
 
 > **可选扩展（原 P8）**：光学 AF（须先证电动马达）、EIS（须先证高帧率原始 IMU）、手势录像与学习站，在 Stage D 后按求职目标择一推进。
