@@ -73,4 +73,12 @@
 - **`[BUG]` 现象**：首轮 `e4_profile.py` 在 `sleep(5)` 后采样 `30 s`（共 `35 s`），`pocket_record_bench --record 30` 已在 `t1` 前退出，分支回退 `u1,s1 = u0,s0` 导致 `cpu_pct_total` 误报 `0.0%`。
 - **修复**：改为 `4..24 s` 稳态采样窗口（独立脚本 `e4_rb_profile.py`）并断言采样结束时进程仍存活，复测获得真实稳态数据：`98.45%` 总 CPU（推理 `28.07%`、采集拷贝 `13.94%`）、`VmRSS/VmHWM 27,076 KiB`、`68.60°C`，合并入 [profile_e4.json](../../../outputs/edgevision-pocket/E4/profile_e4.json)。
 
+---
+
+## E5-PERF-001　`HorizonEstimator` 并发帧预算实测与 GCC 11/12 `std::optional` `-O3` 误报
+
+- **状态**：已记录边界（[E5 评审](../reviews/E5_INTEGRATION_AND_PERF_R3_REVIEW.md)）
+- **`[NOTE]` 帧预算取舍**：E5 在 X5 单机同会话将 `HorizonEstimator` 从 `10.48 ms` 降至 `7.21 ms`（`−31.2%`），但与 BPU（`10.17 ms`）、后处理（`2.32 ms`）和 EIS（`2.27 ms`）**全同步**跑在 `pocket_app` 单视觉线程时，并发 `horizon_ms` 达 `14.24 ms`，使 `vision_fps` 降至 `21.73 FPS`（`superseded=17`）；100 Hz 控制线程完全隔离未受影响（`248/248`、`>20 ms = 0`）。生产默认应保持 `--horizon` 按需开启或降频至 5–10 Hz / 旁路线程。
+- **`[NOTE]` GCC 11/12 误报**：X5 GCC `11.2.0` 与 Docker GCC `12.2.0` 在 `-O3` 下均对既存 `gate.hpp` 和 `gesture_record.cpp` 触发 `-Werror=maybe-uninitialized`（GCC PR104982）。当前以 `-Wno-maybe-uninitialized` 绕过（ASan Debug 全严格零抑制通过），后续可替换为显式 `bool + value` 成员消除对编译选项的依赖。
+
 [返回排障索引](INDEX.md) · [记录规则](../DEBUG.md)

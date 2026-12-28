@@ -120,6 +120,7 @@ bool report_horizon(std::ostream& json, const fs::path& out) {
     constexpr std::array<double, 4> angles{0, 5, -8, 12};
     std::vector<stabilization::ImageAngleRow> rows;
     std::vector<std::uint8_t> plane(width * height);
+    stabilization::HorizonEstimator estimator;
     double max_error = 0, total_us = 0;
     std::size_t valid = 0;
     for (double angle : angles) {
@@ -128,8 +129,9 @@ bool report_horizon(std::ostream& json, const fs::path& out) {
             for (int x = 0; x < width; ++x)
                 plane[y * width + x] = y >= height * 0.5 + slope * (x - width * 0.5) ? 220 : 24;
         }
+        if (rows.empty()) estimator.estimate_y_plane(plane.data(), width, height, width);
         const auto begin = std::chrono::steady_clock::now();
-        const auto estimate = stabilization::estimate_horizon_y_plane(plane.data(), width, height, width);
+        const auto estimate = estimator.estimate_y_plane(plane.data(), width, height, width);
         const double cpu_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - begin).count();
         if (estimate.valid) {
             ++valid;
@@ -174,6 +176,7 @@ bool report_eis(std::ostream& json) {
          << ", \"min_retain_w\": " << result.min_retain_w << ", \"min_retain_h\": " << result.min_retain_h
          << ", \"black_border_pixels\": " << result.black_border_pixels
          << ", \"avg_cpu_us\": " << result.avg_cpu_us
+         << ", \"avg_crop_us\": " << result.avg_crop_us
          << ", \"subject_motion_ignored\": " << result.subject_motion_ignored << "},\n";
     return result.rms_reduction_ratio >= 0.20 && result.min_retain_w >= 0.85 && result.min_retain_h >= 0.85 &&
         result.black_border_pixels == 0 && result.subject_motion_ignored;

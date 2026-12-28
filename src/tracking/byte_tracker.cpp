@@ -134,17 +134,23 @@ private:
 // Rectangular shortest augmenting path form of the Hungarian algorithm.
 // There is one dummy column per row. Its penalty makes feasible match count
 // take precedence over total IoU cost, and forbidden edges cost more than a dummy.
-template <class Cost>
-std::vector<std::size_t> assign(std::size_t rows, std::size_t real_columns, Cost cost) {
+template <class Workspace, class Cost>
+const std::vector<std::size_t>& assign(Workspace& ws, std::size_t rows, std::size_t real_columns, Cost cost) {
     const auto columns = real_columns + rows;
     const double dummy = static_cast<double>(rows) + 1;
-    std::vector<double> u(rows + 1), v(columns + 1), distance(columns + 1);
-    std::vector<std::size_t> owner(columns + 1), previous(columns + 1);
-    std::vector<bool> visited(columns + 1);
+    auto& [u, v, distance, owner, previous, visited, matches] = ws;
+    u.assign(rows + 1, 0.0);
+    v.assign(columns + 1, 0.0);
+    owner.assign(columns + 1, 0);
+    distance.resize(columns + 1);
+    previous.resize(columns + 1);
+    visited.resize(columns + 1);
+    matches.assign(rows, real_columns);
     for (std::size_t row = 1; row <= rows; ++row) {
         owner[0] = row;
         std::fill(distance.begin(), distance.end(), std::numeric_limits<double>::infinity());
-        std::fill(visited.begin(), visited.end(), false);
+        std::fill(previous.begin(), previous.end(), 0);
+        std::fill(visited.begin(), visited.end(), 0);
         std::size_t column = 0;
         do {
             visited[column] = true;
@@ -180,7 +186,6 @@ std::vector<std::size_t> assign(std::size_t rows, std::size_t real_columns, Cost
             column = next;
         } while (column);
     }
-    std::vector<std::size_t> matches(rows, real_columns);
     for (std::size_t j = 1; j <= real_columns; ++j) {
         if (owner[j]) matches[owner[j] - 1] = j - 1;
     }
@@ -211,7 +216,28 @@ struct ByteTracker::Track {
     }
 };
 
-ByteTracker::ByteTracker(ByteTrackConfig config) : config_(config) {
+struct ByteTracker::Workspace {
+    std::vector<const Detection*> high, low;
+    std::vector<Track*> confirmed, tentative;
+    struct Assignment {
+        std::vector<double> u, v, distance;
+        std::vector<std::size_t> owner, previous;
+        std::vector<std::uint8_t> visited;
+        std::vector<std::size_t> matches;
+
+        void clear() {
+            u.clear();
+            v.clear();
+            distance.clear();
+            owner.clear();
+            previous.clear();
+            visited.clear();
+            matches.clear();
+        }
+    } assignment;
+};
+
+ByteTracker::ByteTracker(ByteTrackConfig config) : config_(config), ws_(std::make_unique<Workspace>()) {
     const auto probability = [](float value) { return value >= 0 && value <= 1; };
     if (!probability(config.track_high_thresh) || !probability(config.track_low_thresh) ||
         !probability(config.new_track_thresh) || !probability(config.match_thresh) ||
@@ -228,6 +254,12 @@ std::vector<TrackedObject> ByteTracker::update(const std::vector<Detection>& det
     last_update_ns_ = now_ns;
     ++frame_;
     removed_.clear();
+    auto& [high, low, confirmed, tentative, assignment] = *ws_;
+    high.clear();
+    low.clear();
+    confirmed.clear();
+    tentative.clear();
+    assignment.clear();
     // Expire before association so a returning detection cannot revive an old ID.
     tracks_.erase(std::remove_if(tracks_.begin(), tracks_.end(), [&](const Track& track) {
         if (now_ns - track.last_seen_ns <= config_.max_time_lost_ns) return false;
@@ -235,7 +267,6 @@ std::vector<TrackedObject> ByteTracker::update(const std::vector<Detection>& det
         return true;
     }), tracks_.end());
 
-    std::vector<const Detection*> high, low;
     for (const auto& detection : detections) {
         const auto b = box(detection);
         if (!std::isfinite(detection.score) || detection.score < config_.track_low_thresh ||
@@ -244,7 +275,6 @@ std::vector<TrackedObject> ByteTracker::update(const std::vector<Detection>& det
         (detection.score >= config_.track_high_thresh ? high : low).push_back(&detection);
     }
 
-    std::vector<Track*> confirmed, tentative;
     for (auto& track : tracks_) {
         ++track.object.age;
         track.filter.predict(track.last_seen + 1 != frame_);
@@ -254,7 +284,7 @@ std::vector<TrackedObject> ByteTracker::update(const std::vector<Detection>& det
     const auto associate = [&](const std::vector<Track*>& candidates, std::vector<const Detection*>& boxes,
                                double max_cost) {
         if (candidates.empty() || boxes.empty()) return;
-        const auto matches = assign(candidates.size(), boxes.size(),
+        const auto& matches = assign(ws_->assignment, candidates.size(), boxes.size(),
             [&](std::size_t row, std::size_t column, double forbidden) {
                 const auto& track = *candidates[row];
                 const auto& detection = *boxes[column];
@@ -275,6 +305,8 @@ std::vector<TrackedObject> ByteTracker::update(const std::vector<Detection>& det
     }), confirmed.end());
     associate(confirmed, low, 1.0 - config_.low_match_thresh);
     associate(tentative, high, std::min(0.7, static_cast<double>(config_.match_thresh)));
+    confirmed.clear();
+    tentative.clear();
 
     tracks_.erase(std::remove_if(tracks_.begin(), tracks_.end(), [&](const Track& track) {
         if (track.last_seen == frame_) return false;
@@ -290,6 +322,9 @@ std::vector<TrackedObject> ByteTracker::update(const std::vector<Detection>& det
                            frame_, now_ns, frame_ == 1 || config_.min_hits == 1});
     }
     std::vector<TrackedObject> active;
+    active.reserve(std::count_if(tracks_.begin(), tracks_.end(), [&](const Track& track) {
+        return track.confirmed && track.last_seen == frame_;
+    }));
     for (const auto& track : tracks_) {
         if (track.confirmed && track.last_seen == frame_) active.push_back(track.object);
     }

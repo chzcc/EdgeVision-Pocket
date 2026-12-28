@@ -23,12 +23,13 @@ double slope(double angle) {
     return std::tan(angle * (std::acos(-1.0) / 180));
 }
 
-std::vector<std::uint8_t> edge(double angle) {
-    std::vector<std::uint8_t> plane(stride * height, 255);
+std::vector<std::uint8_t> edge(double angle, int img_width = width, int img_height = height,
+                               int img_stride = stride) {
+    std::vector<std::uint8_t> plane(img_stride * img_height, 255);
     const double gradient = slope(angle);
-    for (int y = 0; y < height; ++y) {
-        for (int x = 0; x < width; ++x)
-            plane[y * stride + x] = y >= height * 0.5 + gradient * (x - width * 0.5) ? 220 : 24;
+    for (int y = 0; y < img_height; ++y) {
+        for (int x = 0; x < img_width; ++x)
+            plane[y * img_stride + x] = y >= img_height * 0.5 + gradient * (x - img_width * 0.5) ? 220 : 24;
     }
     return plane;
 }
@@ -68,6 +69,23 @@ void horizon_cases() {
     check(!estimate_horizon_y_plane(nullptr, width, height, stride).valid, "null plane passed");
     check(!estimate_horizon_y_plane(plane.data(), width, height, width - 1).valid, "bad stride passed");
     check(!estimate_horizon_y_plane(plane.data(), width, -1, stride).valid, "bad height passed");
+}
+
+void reused_horizon_cases() {
+    stabilization::HorizonEstimator estimator;
+    constexpr int small_width = 157, small_height = 91, small_stride = 163;
+    const auto wide = edge(5.0);
+    const auto small = edge(-8.0, small_width, small_height, small_stride);
+    const auto steep = edge(40.0, small_width, small_height, small_stride);
+    const auto first = estimator.estimate_y_plane(wide.data(), width, height, stride);
+    const auto resized = estimator.estimate_y_plane(small.data(), small_width, small_height, small_stride);
+    check(resized.valid && std::abs(resized.roll_deg + 8) <= 1.0, "resized horizon estimate was inaccurate");
+    check(!estimator.estimate_y_plane(steep.data(), small_width, small_height, small_stride).valid,
+          "reused estimator accepted a steep 40 deg edge");
+    const auto restored = estimator.estimate_y_plane(wide.data(), width, height, stride);
+    check(first.valid && restored.valid && first.roll_deg == restored.roll_deg &&
+          first.edge_pixels == restored.edge_pixels && first.confidence == restored.confidence,
+          "resizing left stale horizon state");
 }
 
 void focus_cases() {
@@ -149,6 +167,7 @@ void speed_profile_cases() {
 int main() {
     try {
         horizon_cases();
+        reused_horizon_cases();
         focus_cases();
         speed_profile_cases();
     } catch (const std::exception& error) {

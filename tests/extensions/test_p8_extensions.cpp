@@ -88,9 +88,11 @@ void eis_cases() {
     const auto bench = run_p8b_eis_bench();
     check(bench.rms_reduction_ratio >= 0.20 && bench.min_retain_w >= 0.85 && bench.min_retain_h >= 0.85 &&
           bench.black_border_pixels == 0 && bench.subject_motion_ignored, "EIS background bench failed");
+    check(bench.avg_crop_us >= 0.0, "EIS crop timing was negative");
     std::cout << "eis_rms_reduction_ratio=" << bench.rms_reduction_ratio
               << " min_retain_w=" << bench.min_retain_w << " min_retain_h=" << bench.min_retain_h
-              << " black_border_pixels=" << bench.black_border_pixels << " avg_cpu_us=" << bench.avg_cpu_us << '\n';
+              << " black_border_pixels=" << bench.black_border_pixels << " avg_cpu_us=" << bench.avg_cpu_us
+              << " avg_crop_us=" << bench.avg_crop_us << '\n';
 
     EisStabilizer stabilizer({1.0, 0.15, 16});
     for (const int width : {1, 13, 640, 641}) {
@@ -146,6 +148,41 @@ void eis_cases() {
           !stabilizer.estimate_background_shift(foreground_only.data(), foreground_only.data(), side, side, side,
                                                 top_band).valid,
           "EIS used foreground texture inside the exclusion");
+}
+
+void eis_nv12_cases() {
+    const eis::EisStabilizer stabilizer;
+    constexpr int width = 4, height = 4;
+    constexpr int bytes = width * height * 3 / 2;
+    const std::array<std::uint8_t, bytes> input{
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        31, 101, 32, 102, 33, 103, 34, 104,
+    };
+    std::array<std::uint8_t, bytes> resized{};
+    const eis::EisCropWindow win{2, 2, 2, 2};
+    check(stabilizer.crop_and_resize_nv12(input.data(), width, height, win, resized.data()) &&
+          resized == std::array<std::uint8_t, bytes>{11, 11, 12, 12, 11, 11, 12, 12, 15, 15, 16, 16, 15, 15, 16, 16,
+                                                      34, 104, 34, 104, 34, 104, 34, 104},
+          "NV12 crop changed Y or UV bytes or left a black border");
+    check(stabilizer.crop_and_resize_nv12(input.data(), width, height, {1, 1, 3, 3}, resized.data()) &&
+          resized == std::array<std::uint8_t, bytes>{6, 7, 7, 8, 10, 11, 11, 12, 10, 11, 11, 12, 14, 15, 15, 16,
+                                                      31, 101, 32, 102, 33, 103, 34, 104},
+          "odd NV12 crop origin did not use the matching chroma cells");
+    std::array<std::uint8_t, 2 * bytes> buffer{};
+    auto* base = buffer.data();
+    check(stabilizer.crop_and_resize_nv12(base, width, height, win, base + bytes),
+          "NV12 rejected adjacent buffers");
+    check(!stabilizer.crop_and_resize_nv12(base, width, height, win, base) &&
+          !stabilizer.crop_and_resize_nv12(base, width, height, win, base + bytes - 1) &&
+          !stabilizer.crop_and_resize_nv12(base + 1, width, height, win, base),
+          "NV12 accepted overlapping buffers");
+    const eis::EisCropWindow even_crop{0, 0, 2, 2};
+    check(!stabilizer.crop_and_resize_nv12(input.data(), 3, height, even_crop, resized.data()) &&
+          !stabilizer.crop_and_resize_nv12(input.data(), width, 3, even_crop, resized.data()) &&
+          !stabilizer.crop_and_resize_nv12(input.data(), width, height, {3, 0, 2, 2}, resized.data()) &&
+          !stabilizer.crop_and_resize_nv12(nullptr, width, height, win, resized.data()) &&
+          !stabilizer.crop_and_resize_nv12(input.data(), width, height, win, nullptr),
+          "NV12 accepted an invalid layout");
 }
 
 void gesture_cases() {
@@ -231,6 +268,7 @@ int main() {
     try {
         af_cases();
         eis_cases();
+        eis_nv12_cases();
         gesture_cases();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

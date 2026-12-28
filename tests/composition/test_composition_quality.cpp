@@ -1,6 +1,7 @@
 #include "composition/framing_anchor.hpp"
 #include "quality/sharpness.hpp"
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -109,6 +110,63 @@ void sharpness() {
     }
 }
 
+void sharpness_exact_cases() {
+    constexpr int height = 13;
+    const auto check_roi = [&](int width, int stride, Rect roi) {
+        Plane pixels(stride * height, 0xff);
+        std::uint32_t random = 123456;
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                random = 1664525u * random + 1013904223u;
+                pixels[y * stride + x] = static_cast<std::uint8_t>(random >> 24);
+            }
+        }
+        const auto sample = [&](int x, int y) { return static_cast<int>(pixels[y * stride + x]); };
+        std::int64_t sum_y = 0, sum_y2 = 0, sum_lap = 0, sum_lap2 = 0, grad_sum = 0;
+        for (int y = 0; y < roi.h; ++y) {
+            for (int x = 0; x < roi.w; ++x) {
+                const int col = roi.x + x, row = roi.y + y;
+                const int value = sample(col, row);
+                sum_y += value;
+                sum_y2 += value * value;
+                if (x == 0 || y == 0 || x == roi.w - 1 || y == roi.h - 1) continue;
+                constexpr int lap_kernel[3][3]{{0, 1, 0}, {1, -4, 1}, {0, 1, 0}};
+                constexpr int sobel[3][3]{{-1, 0, 1}, {-2, 0, 2}, {-1, 0, 1}};
+                int lap = 0, gx = 0, gy = 0;
+                for (int dy = 0; dy < 3; ++dy) {
+                    for (int dx = 0; dx < 3; ++dx) {
+                        const int pixel = sample(col + dx - 1, row + dy - 1);
+                        lap += pixel * lap_kernel[dy][dx];
+                        gx += pixel * sobel[dy][dx];
+                        gy += pixel * sobel[dx][dy];
+                    }
+                }
+                sum_lap += lap;
+                sum_lap2 += lap * lap;
+                grad_sum += gx * gx + gy * gy;
+            }
+        }
+        const auto variance = [](std::int64_t sum, std::int64_t squares, int count) {
+            return static_cast<double>(count * squares - sum * sum) / (static_cast<double>(count) * count);
+        };
+        const int inner = (roi.w - 2) * (roi.h - 2);
+        const double lap = variance(sum_lap, sum_lap2, inner);
+        const double contrast = std::sqrt(variance(sum_y, sum_y2, roi.w * roi.h));
+        const auto result = SharpnessEvaluator::evaluate_y_plane(pixels.data(), width, height, stride, roi);
+        CHECK(result.laplacian_var == lap);
+        CHECK(result.tenengrad_mean == static_cast<double>(grad_sum) / inner);
+        CHECK(result.contrast_std == contrast);
+        const SharpnessThresholds thresholds;
+        const auto expected = contrast < thresholds.low_texture_std ? SharpnessLabel::LowTexture :
+            lap < thresholds.blur_laplacian_var ? SharpnessLabel::BlurSuspect : SharpnessLabel::Sharp;
+        CHECK(result.label == expected);
+    };
+    for (const int width : {3, 7, 15, 17, 640}) {
+        check_roi(width, width, {0, 0, width, height});
+        check_roi(width + 7, width + 14, {3, 2, width, height - 3});
+    }
+}
+
 void afm_and_statistics() {
     std::array<double, 225> grid{};
     grid[0] = 1;
@@ -138,5 +196,6 @@ void afm_and_statistics() {
 int main() {
     framing();
     sharpness();
+    sharpness_exact_cases();
     afm_and_statistics();
 }

@@ -1,3 +1,4 @@
+#include "common/frame_pool.hpp"
 #include "common/latest_slot.hpp"
 #include "inference/bpu_yolo.hpp"
 #include "media/x5_camera.hpp"
@@ -23,7 +24,6 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
-#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -141,7 +141,7 @@ Usage usage() {
 }
 
 struct Frame {
-    std::unique_ptr<PackedFrame> bytes;
+    pocket::record::FramePtr pixels;
     std::uint32_t id = 0;
     std::uint64_t timestamp = 0;
     std::uint64_t receive_ns = 0;
@@ -149,21 +149,31 @@ struct Frame {
     double capture_ms = 0;
 };
 
-void pack(const X5Camera::FrameLease& lease, PackedFrame& destination) {
+void pack(const X5Camera::FrameLease& lease, std::uint8_t* destination) {
     const auto view = lease.nv12();
-    auto* output = destination.data();
-    for (const auto& plane : {view.y, view.uv}) {
-        const int rows = output == destination.data() ? yolo_height : yolo_height / 2;
-        for (int row = 0; row < rows; ++row) {
-            std::memcpy(output, plane.data + row * plane.stride, yolo_width);
-            output += yolo_width;
-        }
+    constexpr auto area = static_cast<std::size_t>(yolo_width) * yolo_height;
+    if (view.y.stride == yolo_width && view.uv.stride == yolo_width &&
+        view.y.size >= yolo_frame_bytes && view.uv.data == view.y.data + area) {
+        std::memcpy(destination, view.y.data, yolo_frame_bytes);
+        return;
     }
+    const auto copy_plane = [](pocket::inference::Nv12Plane plane, int rows, std::uint8_t* out) {
+        if (plane.stride == yolo_width) {
+            std::memcpy(out, plane.data, rows * yolo_width);
+        } else {
+            for (int row = 0; row < rows; ++row) {
+                std::memcpy(out + row * yolo_width, plane.data + row * plane.stride, yolo_width);
+            }
+        }
+    };
+    copy_plane(view.y, yolo_height, destination);
+    copy_plane(view.uv, yolo_height / 2, destination + area);
 }
 
 using Slot = pocket::common::LatestSlot<Frame>;
 
 void capture(X5Camera& camera, Slot& slot, Clock::time_point deadline) {
+    pocket::common::FramePool pool{4, yolo_frame_bytes};
     auto last_detection = Clock::now();
     auto last_preview = last_detection;
     while (!interrupted.load(std::memory_order_relaxed) && Clock::now() < deadline) {
@@ -177,12 +187,13 @@ void capture(X5Camera& camera, Slot& slot, Clock::time_point deadline) {
                 frame.timestamp = lease.source_timestamp();
                 frame.receive_ns = lease.received_ns();
                 // Return SDK buffers on the capture thread before publishing the bounded copy.
-                frame.bytes.reset(new PackedFrame);
-                pack(lease, *frame.bytes);
+                frame.pixels = pool.acquire(frame.id, frame.receive_ns, [&](std::uint8_t* destination) {
+                    pack(lease, destination);
+                });
             }
         }
         frame.capture_ms = ms(frame.capture_start, Clock::now());
-        if (frame.bytes && !slot.publish(std::move(frame))) break;
+        if (frame.pixels && !slot.publish(std::move(frame))) break;
         {
             auto preview = camera.acquire(X5Camera::Stream::preview, 40);
             if (preview) last_preview = Clock::now();
@@ -241,7 +252,7 @@ void write_frame(std::ostream& output, std::uint64_t sequence, const Frame& fram
     output << "}\n";
 }
 
-void save_nv12(const fs::path& path, const PackedFrame& frame) {
+void save_nv12(const fs::path& path, const std::vector<std::uint8_t>& frame) {
     auto file = output_file(path, std::ios::binary);
     file.write(reinterpret_cast<const char*>(frame.data()), frame.size());
     file.close();
@@ -298,7 +309,8 @@ int live(int seconds, const fs::path& directory, bool parity_samples, bool rotat
         try {
             pocket::tracking::ByteTracker tracker;
             while (slot.take(frame)) {
-                const auto view = packed_yolo_frame(frame.bytes->data(), frame.bytes->size());
+                const auto& bytes = frame.pixels->nv12;
+                const auto view = packed_yolo_frame(bytes.data(), bytes.size());
                 auto result = detector.detect(view);
                 const auto track_start = Clock::now();
                 if (rotate) rotate_detections_180(result.detections);
@@ -311,13 +323,13 @@ int live(int seconds, const fs::path& directory, bool parity_samples, bool rotat
                     timings[stage].push_back(frame_ms[stage]);
                 }
                 write_frame(events, ++frames, frame, result.detections, tracks);
-                if (frames == 1) save_nv12(directory / "first.nv12", *frame.bytes);
+                if (frames == 1) save_nv12(directory / "first.nv12", bytes);
                 if (parity_samples && samples < parity_count && Clock::now() >= next_sample) {
-                    save_nv12(samples_dir / sample_name(samples++), *frame.bytes);
+                    save_nv12(samples_dir / sample_name(samples++), bytes);
                     next_sample += sample_step;
                 }
             }
-            if (frame.bytes) save_nv12(directory / "last.nv12", *frame.bytes);
+            if (frame.pixels) save_nv12(directory / "last.nv12", frame.pixels->nv12);
             events.flush();
         } catch (...) {
             failure = std::current_exception();

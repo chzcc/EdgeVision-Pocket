@@ -44,6 +44,9 @@ public:
     // Source is strided; destination is packed. The caller owns non-overlapping buffers.
     bool crop_and_resize_y_plane(const std::uint8_t* src, int width, int height, int stride,
                                  const EisCropWindow& win, std::uint8_t* dst) const;
+    // Both buffers are packed NV12 and must not overlap.
+    bool crop_and_resize_nv12(const std::uint8_t* src, int width, int height,
+                              const EisCropWindow& win, std::uint8_t* dst) const;
 
 private:
     EisConfig config_;
@@ -62,6 +65,7 @@ struct EisBenchResult {
     int black_border_pixels = 0;
     double avg_cpu_us = 0.0;
     bool subject_motion_ignored = false;
+    double avg_crop_us = 0.0;
 };
 
 EisBenchResult run_p8b_eis_bench();

@@ -2,10 +2,11 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
-#include <ctime>
 #include <limits>
+#include <stdexcept>
 #include <vector>
 
 namespace pocket::eis {
@@ -53,7 +54,7 @@ std::optional<Offset> match_patch(const std::uint8_t* prev, const std::uint8_t* 
                                   int width, int height, int stride, Offset anchor, int radius,
                                   const Exclusion& excluded) {
     if (excluded.overlaps_patch(anchor.x, anchor.y)) return std::nullopt;
-    std::array<int, patch_side * patch_side> reference{};
+    std::array<std::uint8_t, patch_side * patch_side> reference{};
     const auto* source = patch_start(prev, anchor.x, anchor.y, stride);
     for (int row = 0; row < patch_side; ++row) {
         for (int col = 0; col < patch_side; ++col) {
@@ -77,9 +78,10 @@ std::optional<Offset> match_patch(const std::uint8_t* prev, const std::uint8_t* 
             int cost = 0;
             for (int row = 0; row < patch_side; ++row) {
                 const auto* pixels = candidate + static_cast<std::ptrdiff_t>(row) * stride;
-                for (int col = 0; col < patch_side; ++col) {
-                    cost += std::abs(reference[row * patch_side + col] - pixels[col]);
-                }
+                const auto* ref = reference.data() + row * patch_side;
+                cost += std::abs(ref[0] - pixels[0]) + std::abs(ref[1] - pixels[1]) +
+                        std::abs(ref[2] - pixels[2]) + std::abs(ref[3] - pixels[3]) +
+                        std::abs(ref[4] - pixels[4]);
                 if (cost > best_cost) break;
             }
             if (cost < best_cost) {
@@ -102,6 +104,32 @@ int crop_margin(int dimension, double ratio) {
 
 int resize_coordinate(int out, int from, int to) {
     return static_cast<int>((2 * static_cast<std::int64_t>(out) + 1) * from / (2LL * to));
+}
+
+bool valid_window(const EisCropWindow& win, int width, int height) {
+    return win.x >= 0 && win.y >= 0 && win.w > 0 && win.h > 0 &&
+        win.w <= width && win.h <= height && win.x <= width - win.w && win.y <= height - win.h;
+}
+
+template<int sample_bytes>
+void resize_plane(const std::uint8_t* src, int width, int height, int stride,
+                  const EisCropWindow& win, std::uint8_t* dst, std::vector<int>& x_map) {
+    const int cols = width / sample_bytes;
+    const int rows = height / sample_bytes;
+    // For UV, project each output chroma cell's center in luma coordinates,
+    // then select its containing source chroma cell. This also handles odd crop origins.
+    for (int x = 0; x < cols; ++x) {
+        x_map[x] = (win.x + resize_coordinate(x, win.w, cols)) / sample_bytes * sample_bytes;
+    }
+    for (int y = 0; y < rows; ++y) {
+        const int source_y = (win.y + resize_coordinate(y, win.h, rows)) / sample_bytes;
+        const auto* row = src + static_cast<std::ptrdiff_t>(source_y) * stride;
+        auto* out = dst + static_cast<std::ptrdiff_t>(y) * width;
+        for (int x = 0; x < cols; ++x) {
+            out[sample_bytes * x] = row[x_map[x]];
+            if constexpr (sample_bytes == 2) out[2 * x + 1] = row[x_map[x] + 1];
+        }
+    }
 }
 
 std::uint8_t pattern(int x, int y) {
@@ -193,30 +221,45 @@ EisCropWindow EisStabilizer::update(EisMotion shift, int width, int height) {
 bool EisStabilizer::crop_and_resize_y_plane(const std::uint8_t* src, int width, int height, int stride,
                                            const EisCropWindow& win, std::uint8_t* dst) const {
     if (src == nullptr || dst == nullptr || src == dst || !valid_plane(width, height, stride) ||
-        win.x < 0 || win.y < 0 || win.w <= 0 || win.h <= 0 ||
-        win.w > width || win.h > height || win.x > width - win.w || win.y > height - win.h) return false;
+        !valid_window(win, width, height)) return false;
+    std::vector<int> x_map(width);
+    resize_plane<1>(src, width, height, stride, win, dst, x_map);
+    return true;
+}
 
-    for (int y = 0; y < height; ++y) {
-        const int source_y = win.y + resize_coordinate(y, win.h, height);
-        const auto* row = src + static_cast<std::ptrdiff_t>(source_y) * stride + win.x;
-        auto* out = dst + static_cast<std::ptrdiff_t>(y) * width;
-        for (int x = 0; x < width; ++x) out[x] = row[resize_coordinate(x, win.w, width)];
-    }
+bool EisStabilizer::crop_and_resize_nv12(const std::uint8_t* src, int width, int height,
+                                        const EisCropWindow& win, std::uint8_t* dst) const {
+    if (src == nullptr || dst == nullptr || width % 2 || height % 2 ||
+        !valid_plane(width, height, width) || !valid_window(win, width, height)) return false;
+    const auto area = static_cast<std::ptrdiff_t>(width) * height;
+    if (area / 2 > std::numeric_limits<std::ptrdiff_t>::max() - area) return false;
+    const auto from = reinterpret_cast<std::uintptr_t>(src);
+    const auto to = reinterpret_cast<std::uintptr_t>(dst);
+    const auto bytes = static_cast<std::uintmax_t>(area + area / 2);
+    const auto upper = std::max(to, from);
+    if (bytes - 1 > std::numeric_limits<std::uintptr_t>::max() - upper ||
+        upper - std::min(to, from) < bytes) return false;
+
+    std::vector<int> x_map(width);
+    resize_plane<1>(src, width, height, width, win, dst, x_map);
+    resize_plane<2>(src + area, width, height, width, win, dst + area, x_map);
     return true;
 }
 
 EisBenchResult run_p8b_eis_bench() {
+    using Clock = std::chrono::steady_clock;
+    using Microseconds = std::chrono::duration<double, std::micro>;
     constexpr int width = 640, height = 360, frames = 120;
     EisBenchResult result{};
     result.subject_motion_ignored = true;
     EisStabilizer stabilizer;
     std::vector<std::uint8_t> clean_prev(width * height), clean_curr(width * height);
     std::vector<std::uint8_t> subject_prev(width * height), subject_curr(width * height);
+    std::vector<std::uint8_t> resized(width * height);
     quality::Rect previous_roi{};
     Offset previous_pan{};
     std::array<double, 2> last_pre{}, last_post{}, last_pre_delta{}, last_post_delta{};
-    double pre_energy = 0.0, post_energy = 0.0, cpu_ticks = 0.0;
-    int timed_frames = 0;
+    double pre_energy = 0.0, post_energy = 0.0, update_us = 0.0, crop_us = 0.0;
     for (int frame = 0; frame < frames; ++frame) {
         const int jitter = frame % 2 == 0 ? 6 : -6;
         const Offset pan{frame / 4 + jitter, frame / 8 - jitter};
@@ -237,21 +280,22 @@ EisBenchResult run_p8b_eis_bench() {
             window = stabilizer.update({}, width, height);
         } else {
             const auto masked_roi = cover(previous_roi, roi);
-            const auto start = std::clock();
+            const auto start = Clock::now();
             const auto shift = stabilizer.estimate_background_shift(subject_prev.data(), subject_curr.data(),
                                                                     width, height, width, masked_roi);
             window = stabilizer.update(shift, width, height);
-            const auto stop = std::clock();
-            if (start != static_cast<std::clock_t>(-1) && stop >= start) {
-                cpu_ticks += static_cast<double>(stop - start);
-                ++timed_frames;
-            }
+            update_us += Microseconds(Clock::now() - start).count();
             const auto clean = stabilizer.estimate_background_shift(clean_prev.data(), clean_curr.data(),
                                                                     width, height, width);
             result.subject_motion_ignored = result.subject_motion_ignored && shift.valid && clean.valid &&
                 shift.dx_px == clean.dx_px && shift.dy_px == clean.dy_px &&
                 shift.dx_px == pan.x - previous_pan.x && shift.dy_px == pan.y - previous_pan.y;
         }
+        const auto crop_start = Clock::now();
+        if (!stabilizer.crop_and_resize_y_plane(subject_curr.data(), width, height, width, window, resized.data())) {
+            throw std::logic_error("EIS produced an invalid bench crop");
+        }
+        crop_us += Microseconds(Clock::now() - crop_start).count();
         result.min_retain_w = std::min(result.min_retain_w, window.retain_w_ratio);
         result.min_retain_h = std::min(result.min_retain_h, window.retain_h_ratio);
         const int inside_w = std::min(width, window.x + window.w) - std::max(0, window.x);
@@ -283,7 +327,8 @@ EisBenchResult run_p8b_eis_bench() {
     result.pre_hf_rms = high_frequency_rms(pre_energy, frames - 2);
     result.post_hf_rms = high_frequency_rms(post_energy, frames - 2);
     result.rms_reduction_ratio = 1.0 - result.post_hf_rms / result.pre_hf_rms;
-    if (timed_frames > 0) result.avg_cpu_us = cpu_ticks * 1'000'000.0 / CLOCKS_PER_SEC / timed_frames;
+    result.avg_cpu_us = update_us / (frames - 1);
+    result.avg_crop_us = crop_us / frames;
     return result;
 }
 

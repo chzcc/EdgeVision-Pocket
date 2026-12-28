@@ -1,9 +1,13 @@
 #include "app/pocket_orchestrator.hpp"
+#include "calibration/calibration_loader.hpp"
+#include "common/frame_pool.hpp"
 #include "common/latest_slot.hpp"
+#include "eis/eis_stabilizer.hpp"
 #include "gimbal/codec.hpp"
 #include "inference/bpu_yolo.hpp"
 #include "media/x5_camera.hpp"
 #include "record/vpu_recorder.hpp"
+#include "stabilization/horizon_estimator.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -17,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
@@ -57,8 +62,12 @@ std::uint64_t mono_ns() {
 
 struct Options {
     fs::path out;
+    fs::path calibration;
+    std::optional<modes::SpeedProfile> speed;
     bool demo{};
     bool record{};
+    bool horizon{};
+    bool eis{};
 };
 
 Options options(int argc, char** argv) {
@@ -78,11 +87,25 @@ Options options(int argc, char** argv) {
             if (setting != "on" && setting != "off") throw std::invalid_argument("use --record on or off");
             result.record = setting == "on";
             has_record = true;
+        } else if (arg == "--calibration" && result.calibration.empty() && i + 1 < argc) {
+            const std::string_view path = argv[++i];
+            if (path.empty()) throw std::invalid_argument("--calibration requires a YAML path");
+            result.calibration = path;
+        } else if (arg == "--speed" && !result.speed && i + 1 < argc) {
+            const std::string_view setting = argv[++i];
+            if (setting == "slow") result.speed = modes::SpeedProfile::Slow;
+            else if (setting == "standard") result.speed = modes::SpeedProfile::Standard;
+            else if (setting == "fast") result.speed = modes::SpeedProfile::Fast;
+            else throw std::invalid_argument("use --speed slow, standard or fast");
+        } else if (arg == "--horizon" && !result.horizon) {
+            result.horizon = true;
+        } else if (arg == "--eis" && !result.eis) {
+            result.eis = true;
         } else {
             throw std::invalid_argument("invalid argument: " + std::string(arg));
         }
     }
-    if (result.demo == ab || has_record != ab || result.out.empty() || !fs::create_directory(result.out))
+    if (result.demo == ab || has_record != ab || result.out.empty())
         throw std::invalid_argument("select --demo or --ab-seconds 60 --record on|off and a new --out directory");
     return result;
 }
@@ -295,17 +318,29 @@ private:
     std::thread peer_, worker_;
 };
 
-FramePtr copy_frame(const X5Camera::FrameLease& lease, int width, int height, bool copy_pixels) {
-    auto frame = std::make_shared<Frame>(Frame{lease.frame_id(), lease.received_ns(), {}});
-    if (!copy_pixels) return frame;
+FramePtr copy_frame(common::FramePool& pool, const X5Camera::FrameLease& lease, int width, int height) {
     const auto pixels = lease.nv12();
-    const auto area = static_cast<std::size_t>(width) * height;
-    frame->nv12.resize(area * 3 / 2);
-    for (int row = 0; row < height; ++row)
-        std::memcpy(frame->nv12.data() + row * width, pixels.y.data + row * pixels.y.stride, width);
-    for (int row = 0; row < height / 2; ++row)
-        std::memcpy(frame->nv12.data() + area + row * width, pixels.uv.data + row * pixels.uv.stride, width);
-    return frame;
+    const auto row_bytes = static_cast<std::size_t>(width);
+    const auto area = row_bytes * height;
+    const auto bytes = area + area / 2;
+    const auto copy_plane = [row_bytes](Nv12Plane plane, int rows, std::uint8_t* dest) {
+        if (plane.stride == row_bytes) {
+            std::memcpy(dest, plane.data, row_bytes * rows);
+        } else {
+            for (int row = 0; row < rows; ++row) {
+                std::memcpy(dest + row * row_bytes, plane.data + row * plane.stride, row_bytes);
+            }
+        }
+    };
+    return pool.acquire(lease.frame_id(), lease.received_ns(), [&](std::uint8_t* dest) {
+        if (pixels.y.stride == row_bytes && pixels.uv.stride == row_bytes &&
+            pixels.y.size >= bytes && pixels.uv.data == pixels.y.data + area) {
+            std::memcpy(dest, pixels.y.data, bytes);
+        } else {
+            copy_plane(pixels.y, height, dest);
+            copy_plane(pixels.uv, height / 2, dest + area);
+        }
+    });
 }
 
 struct FramePair { FramePtr detection, preview; };
@@ -335,13 +370,18 @@ private:
                 bool published = false;
                 {
                     const auto lease = camera.acquire(X5Camera::Stream::detection, 80);
-                    if (lease) detection.push_back(copy_frame(lease, yolo_width, yolo_height, true));
+                    if (lease) detection.push_back(copy_frame(detection_pool_, lease, yolo_width, yolo_height));
                     else complete = false;
                 }
                 {
                     const auto lease = camera.acquire(X5Camera::Stream::preview, 80);
-                    if (lease) preview.push_back(copy_frame(lease, record_width, record_height, copy_preview));
-                    else complete = false;
+                    if (!lease) {
+                        complete = false;
+                    } else if (copy_preview) {
+                        preview.push_back(copy_frame(preview_pool_, lease, record_width, record_height));
+                    } else {
+                        preview.push_back(std::make_shared<Frame>(Frame{lease.frame_id(), lease.received_ns(), {}}));
+                    }
                 }
                 while (!detection.empty() && !preview.empty()) {
                     const auto delta = preview.front()->id - detection.front()->id;
@@ -371,14 +411,27 @@ private:
         latest.stop();
     }
 
+    common::FramePool detection_pool_{4, yolo_frame_bytes};
+    common::FramePool preview_pool_{6, record_bytes};
     std::atomic<bool> stopping_{false};
     std::thread thread_;
 };
 
-OrchestratorConfig app_config() {
+OrchestratorConfig app_config(const fs::path& calibration_path) {
     OrchestratorConfig config{};
     config.intrinsics = {yolo_width, yolo_height, 420, 420, 320, 180, {}, "D3-PTY-only"};
     config.direction = {1, 1};
+    if (!calibration_path.empty()) {
+        // Match the repository's IMX415 640x360 calibration profile and input orientation.
+        auto loaded = calibration::load_calibration_yaml(calibration_path.string(),
+            "nominal_imx415_fl28_640x360", true, false);
+        if (!loaded.ok || !loaded.config) throw std::invalid_argument(loaded.error);
+        if (loaded.config->intrinsics.width != yolo_width || loaded.config->intrinsics.height != yolo_height) {
+            throw std::invalid_argument("calibration dimensions must match the 640x360 detection stream");
+        }
+        config.intrinsics = std::move(loaded.config->intrinsics);
+        config.direction = loaded.config->direction;
+    }
     config.anchor.mode = composition::AnchorMode::BboxBaseline;
     config.servo.expected_calibration_id = config.intrinsics.calibration_id;
     config.gate.allowed = {true, true};
@@ -461,18 +514,21 @@ void write_control(std::ostream& out, const ControlStats& stats, double seconds)
 }
 
 int run(const Options& opts) {
+    auto settings = app_config(opts.calibration);
+    if (!fs::create_directory(opts.out)) throw std::invalid_argument("--out must be a new directory");
     auto config = output(opts.out / "config.json");
     config << "{\"control\":\"PTY XF-A5\",\"hz\":100,\"detection\":[640,360],"
               "\"preview\":[1920,1080],\"demo\":" << (opts.demo ? "true" : "false")
            << ",\"ab_record\":" << (opts.record ? "true" : "false")
            << ",\"subject_source\":\"" << (opts.demo ? "scripted_boxes_live_frames" : "bpu_yolo11n")
-           << "\",\"calibration\":\"D3-PTY-only\"}\n";
+           << "\",\"calibration\":\"" << settings.intrinsics.calibration_id << "\"}\n";
     config.close();
     auto events = output(opts.out / "events.jsonl");
     BpuYoloDetector detector(model);
     X5Camera camera((opts.out / "lifecycle.csv").string(), {record_width, record_height});
     auto session = mono_ns();
-    PocketOrchestrator app(app_config(), session, session);
+    PocketOrchestrator app(std::move(settings), session, session);
+    if (opts.speed) app.set_speed_profile(*opts.speed);
     PtyControl control(app);
     VpuRecorder recorder;
     Capture capture(camera, opts.demo || opts.record);
@@ -488,6 +544,14 @@ int run(const Options& opts) {
     unsigned startup_frames = 0, step = 0, shots = 0;
     bool ambiguous = false, expired = false, acknowledged = false, restarted = false;
     std::vector<double> bpu, postprocess, orchestrator;
+    std::vector<double> horizon_ms, eis_ms;
+    std::size_t horizon_valid_frames = 0;
+    double eis_min_retain = 1.0;
+    stabilization::HorizonEstimator horizon;
+    static_assert(!eis::EisStabilizer::feeds_back_to_gimbal);
+    eis::EisStabilizer eis_stabilizer;
+    FramePtr eis_previous;
+    std::vector<std::uint8_t> eis_output(opts.eis ? yolo_frame_bytes : 0);
     FramePair pair;
     const PocketOrchestrator::WriteShot save = [&](const std::string& name, const Frame& frame) {
         return write_snapshot(opts.out / name, frame);
@@ -540,7 +604,36 @@ int run(const Options& opts) {
         const auto done = mono_ns();
         write_event(events, event);
         if (recording) recorder.offer(pair.preview);
-        if (start && now >= start) {
+        const bool in_window = start && now >= start;
+        if (opts.horizon) {
+            const auto horizon_begin = mono_ns();
+            const auto estimate = horizon.estimate_y_plane(low.nv12.data(), yolo_width, yolo_height, yolo_width);
+            const auto horizon_end = mono_ns();
+            if (in_window) {
+                horizon_ms.push_back((horizon_end - horizon_begin) / 1e6);
+                horizon_valid_frames += estimate.valid;
+            }
+        }
+        if (opts.eis) {
+            const auto eis_begin = mono_ns();
+            eis::EisMotion shift{};
+            if (eis_previous) {
+                shift = eis_stabilizer.estimate_background_shift(eis_previous->nv12.data(), low.nv12.data(),
+                    yolo_width, yolo_height, yolo_width);
+            }
+            const auto crop = eis_stabilizer.update(shift, yolo_width, yolo_height);
+            if (!eis_stabilizer.crop_and_resize_nv12(low.nv12.data(), yolo_width, yolo_height, crop,
+                                                   eis_output.data())) {
+                throw std::runtime_error("EIS produced an invalid detection stream crop");
+            }
+            const auto eis_end = mono_ns();
+            eis_previous = pair.detection;
+            if (in_window) {
+                eis_ms.push_back((eis_end - eis_begin) / 1e6);
+                eis_min_retain = std::min({eis_min_retain, crop.retain_w_ratio, crop.retain_h_ratio});
+            }
+        }
+        if (in_window) {
             bpu.push_back(result.infer_ms);
             postprocess.push_back(result.postprocess_ms);
             orchestrator.push_back((done - begin) / 1e6);
@@ -592,6 +685,16 @@ int run(const Options& opts) {
     write_percentiles(summary, percentiles(postprocess));
     summary << ",\"orchestrator_ms\":";
     write_percentiles(summary, percentiles(orchestrator));
+    if (opts.horizon) {
+        summary << ",\"horizon_ms\":";
+        write_percentiles(summary, percentiles(std::move(horizon_ms)));
+        summary << ",\"horizon_valid_frames\":" << horizon_valid_frames;
+    }
+    if (opts.eis) {
+        summary << ",\"eis_ms\":";
+        write_percentiles(summary, percentiles(std::move(eis_ms)));
+        summary << ",\"eis_min_retain\":" << eis_min_retain;
+    }
     rusage usage{};
     sys_ok(getrusage(RUSAGE_SELF, &usage), "getrusage");
     const auto cpu_percent = elapsed > 0 ? 100.0 * (cpu_end - cpu_start) / CLOCKS_PER_SEC / elapsed : 0;

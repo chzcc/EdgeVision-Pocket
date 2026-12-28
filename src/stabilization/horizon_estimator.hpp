@@ -18,6 +18,15 @@ struct HorizonEstimate {
 };
 
 // Positive roll means the edge slopes down toward the right in image coordinates.
+class HorizonEstimator {
+public:
+    HorizonEstimate estimate_y_plane(const std::uint8_t* y_plane, int width, int height, int stride,
+                                     std::optional<quality::Rect> exclude_roi = std::nullopt);
+
+private:
+    std::vector<float> down_, tmp_, smooth_;
+};
+
 HorizonEstimate estimate_horizon_y_plane(const std::uint8_t* y_plane, int width, int height,
                                           int stride, std::optional<quality::Rect> exclude_roi = std::nullopt);
 

@@ -4,6 +4,7 @@
 #include "tracking/detection.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace pocket::tracking {
@@ -42,7 +43,9 @@ public:
 
 private:
     struct Track;
+    struct Workspace;
     ByteTrackConfig config_;
+    std::unique_ptr<Workspace> ws_;
     std::vector<Track> tracks_;
     std::vector<TrackedObject> removed_;
     std::uint64_t frame_ = 0;
