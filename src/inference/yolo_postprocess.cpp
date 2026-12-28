@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 
 namespace pocket::inference {
 namespace {
@@ -78,9 +80,15 @@ YoloResult YoloPostProcess::decode(const std::array<YoloTensorView, 6>& tensors)
             return {YoloResult::Status::invalid_tensor, {}};
         }
     }
+    static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == sizeof(std::uint32_t));
     for (const auto& tensor : tensors) {
-        if (!std::all_of(tensor.data, tensor.data + tensor.size,
-                         [](float value) { return std::isfinite(value); })) {
+        std::uint32_t nonfinite = 0;
+        for (std::size_t i = 0; i < tensor.size; ++i) {
+            std::uint32_t bits = 0;
+            std::memcpy(&bits, tensor.data + i, sizeof(bits));
+            nonfinite |= static_cast<std::uint32_t>((bits & 0x7F800000u) == 0x7F800000u);
+        }
+        if (nonfinite != 0) {
             return {YoloResult::Status::nonfinite_tensor, {}};
         }
     }
