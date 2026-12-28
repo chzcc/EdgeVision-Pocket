@@ -5,18 +5,24 @@ const scene = $("scene").getContext("2d");
 const hud = $("hud").getContext("2d");
 const stream = $("stream");
 const rotate = $("rotate");
-const view = {mode: null, telemetry: null, epoch: -1, state: "OBSERVE", ready: false};
+const view = {mode: null, telemetry: null, epoch: -1, state: "OBSERVE", ready: false, live: null, online: false};
 const tracks = new Map();
 const directions = [...document.querySelectorAll(".dpad button")];
 const width = 640;
 const height = 360;
 let motion = null;
+let follow = null;
 let sequence = 0;
 let telemetryAt = 0;
 let checkingStream = false;
 let retryStreamAt = 0;
-let snapshotUrl = null;
+const snapshots = [];
+const perfHistory = [], axisHistory = [];
 let armEpoch = null;
+let livePending = false;
+let revoking = false;
+let recordPending = false;
+let snapshotPending = false;
 
 async function request(path, body, options = {}) {
   const response = await fetch(path, {
@@ -49,12 +55,53 @@ function syncGimbal(state, epoch, ready = view.ready) {
   view.ready = ready;
   const observing = state === "OBSERVE";
   if (state !== "ARMED" || motion?.epoch !== epoch) discardMotion();
+  if (follow && (follow.epoch !== epoch || (state !== "FOLLOW" && (state !== "ARMED" || follow.accepted)))) {
+    discardFollow();
+  }
+  const enabled = view.online && view.live === "LIVE" && !livePending && !revoking;
+  const manual = enabled && state === "ARMED" && !follow;
   $("gimbal-state").textContent = state;
   $("gimbal-state").dataset.active = !observing;
   $("arm").textContent = observing ? "解锁台架" : "撤销授权";
-  $("arm").disabled = observing && !ready;
-  $("recenter").disabled = state !== "ARMED";
-  directions.forEach(button => { button.disabled = state !== "ARMED"; });
+  $("arm").disabled = !enabled || (observing && !ready);
+  $("recenter").disabled = !manual;
+  directions.forEach(button => { button.disabled = !manual; });
+  $("follow").setAttribute("aria-pressed", Boolean(follow) || state === "FOLLOW");
+  $("follow").disabled = !enabled || !(follow || state === "FOLLOW" ||
+    (manual && !motion && ready && view.telemetry?.camera.fresh && view.telemetry.subject_id != null));
+}
+
+function closeStream() {
+  stream.hidden = true;
+  stream.removeAttribute("src");
+}
+
+function syncLive(state) {
+  const changed = state !== view.live;
+  view.live = state;
+  const live = state === "LIVE";
+  $("live-toggle").textContent = live ? "停止实时画面" : "开启实时画面";
+  $("live-toggle").disabled = !view.online || livePending;
+  $("standby-card").hidden = state !== "STANDBY";
+  $("standby-start").disabled = !view.online || livePending;
+  $("standby-guide").textContent = view.mode === "mock" ? "开启模拟画面，体验选角与视觉跟拍" : "板子与云台已上电？点击开启实时画面";
+  $("view-mode").hidden = $("view-subject").hidden = !live;
+  $("snapshot").disabled = !view.online || !live || livePending || snapshotPending || !view.telemetry?.camera.fresh;
+  $("record").disabled = !view.online || !live || livePending || recordPending ||
+    !(view.telemetry?.camera.fresh || view.telemetry?.record.active);
+  $("cancel").disabled = !view.online || !live || livePending;
+  if (!live) {
+    closeStream();
+    $("servo-hud").hidden = $("rec-clock").hidden = true;
+  }
+  if (changed) {
+    if (!live) {
+      perfHistory.length = axisHistory.length = 0;
+      sparkline("perf-spark", perfHistory, [[0, 40], [0, 35]]);
+      sparkline("axis-spark", axisHistory, [[-25, 25], [-15, 15]]);
+    }
+    void refreshRecordings();
+  }
 }
 
 const telemetryFields = [
@@ -83,14 +130,19 @@ const telemetryValues = telemetryFields.map(([label]) => {
 });
 
 function showTelemetry(data) {
+  if (data.gimbal.epoch < view.epoch) return;
   if (view.mode !== data.mode) {
     view.mode = data.mode;
     rotate.checked = view.mode === "x5";
     stream.classList.toggle("flipped", rotate.checked);
   }
+  const wasRecording = view.telemetry?.record.active;
   view.telemetry = data;
-  $("mode").textContent = data.mode === "x5" ? "X5 LIVE" : "OFFLINE MOCK";
-  $("connection").textContent = data.mode === "mock" ? "本地模拟 · 100 Hz 云台状态" :
+  view.online = true;
+  syncLive(data.live_state);
+  $("mode").textContent = data.live_state === "STANDBY" ? "STANDBY" : data.mode === "x5" ? "X5 LIVE" : "OFFLINE MOCK";
+  $("connection").textContent = data.live_state === "STANDBY" ? "实时画面待机" :
+    data.mode === "mock" ? "本地模拟 · 100 Hz 云台状态" :
     data.camera.fresh ? "X5 媒体桥接在线 · 100 Hz UART" : "等待 X5 媒体桥接";
   $("view-mode").textContent = data.mode === "mock" ? "MOCK / CANVAS" :
     stream.hidden ? "X5 / 等待画面" : "X5 / MJPEG";
@@ -109,8 +161,23 @@ function showTelemetry(data) {
   const active = data.record.active;
   $("record").dataset.recording = active;
   $("record-label").textContent = active ? "停止录像" : "开始录像";
+  $("rec-clock").hidden = !active;
+  if (active) {
+    const seconds = Math.floor(data.record.elapsed_s || 0);
+    $("rec-clock").textContent = `REC ${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
+  } else if (wasRecording) {
+    void refreshRecordings();
+  }
   const g = data.gimbal;
   syncGimbal(g.state, g.epoch, g.ready);
+  const plan = data.servo;
+  const servoLabel = $("servo-hud");
+  servoLabel.hidden = subject == null || !data.camera.fresh || !plan || plan.status === "idle";
+  if (!servoLabel.hidden) {
+    const mode = g.state === "FOLLOW" ? "FOLLOW" : "DRY-RUN";
+    servoLabel.textContent = `${mode} · Δ ${number(plan.yaw_err_deg, 1, "°")} / ${number(plan.pitch_err_deg, 1, "°")} · ${number(plan.planned_yaw_dps)} / ${number(plan.planned_pitch_dps)} °/s`;
+    servoLabel.title = `${plan.status} · ${plan.calibration_id} · 标称内参`;
+  }
   $("yaw-angle").textContent = number(g.mtr_yaw, 2, "°");
   $("pitch-angle").textContent = number(g.mtr_pitch, 2, "°");
   $("yaw-limit").value = g.mtr_yaw ?? 0;
@@ -122,10 +189,20 @@ function showTelemetry(data) {
     "dead-man timeout": "心跳已超时，授权已撤销。", "encoder soft limit": "编码器软限位，授权已撤销。",
     "recenter timed out": "6 秒内未进入回中容差。", "emergency stop": "急停已撤权。",
     "feedback or bridge lost": "反馈或桥接丢失，授权已撤销。", "missed UART tick": "UART 漏 tick，授权已撤销。",
+    "follow observation unavailable": "跟拍观测失效，授权已撤销。", "subject changed": "主角已变更，授权已撤销。",
   };
   $("gimbal-note").textContent = g.state === "RECENTERING" ? "回中中 · 90 90 00" :
+    g.state === "FOLLOW" ? "视觉跟拍中 · ±6 °/s" :
     reasons[g.reason] || (g.recenter_result === "centered" && !g.reason ? "已回中 · |mtr_yaw| ≤ 1.5°" : "按住点动，松开归零。");
   telemetryFields.forEach(([, value], index) => { telemetryValues[index].textContent = value(data); });
+  if (view.live === "LIVE") {
+    perfHistory.push([data.camera.fresh ? data.camera.capture_fps : null, data.bpu.enabled ? data.bpu.bpu_ms : null]);
+    axisHistory.push([g.ready ? g.mtr_yaw : null, g.ready ? g.mtr_pitch : null]);
+    if (perfHistory.length > 60) perfHistory.shift();
+    if (axisHistory.length > 60) axisHistory.shift();
+    sparkline("perf-spark", perfHistory, [[0, 40], [0, 35]]);
+    sparkline("axis-spark", axisHistory, [[-25, 25], [-15, 15]]);
+  }
   for (const id of tracks.keys()) if (!ids.includes(id)) tracks.delete(id);
   for (const track of data.tracks) {
     const entry = tracks.get(track.track_id);
@@ -134,14 +211,43 @@ function showTelemetry(data) {
   }
 }
 
+function sparkline(id, values, ranges) {
+  const canvas = $(id);
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width, h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+  ctx.strokeStyle = "#333e48";
+  ctx.beginPath();
+  ctx.moveTo(0, h / 2);
+  ctx.lineTo(w, h / 2);
+  ctx.stroke();
+  ["#c5ee8f", "#8de3df"].forEach((color, series) => {
+    const [low, high] = ranges[series];
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    let gap = true;
+    values.forEach((value, i) => {
+      if (!Number.isFinite(value[series])) { gap = true; return; }
+      const x = (60 - values.length + i) * (w - 2) / 59 + 1;
+      const y = h - 3 - Math.max(0, Math.min(1, (value[series] - low) / (high - low))) * (h - 6);
+      if (gap) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+      gap = false;
+    });
+    ctx.stroke();
+  });
+}
+
 async function probeStream() {
-  if (view.mode !== "x5" || !view.telemetry?.camera.fresh || checkingStream || !stream.hidden || Date.now() < retryStreamAt) return;
+  if (view.mode !== "x5" || view.live !== "LIVE" || !view.telemetry?.camera.fresh ||
+      checkingStream || !stream.hidden || Date.now() < retryStreamAt) return;
   checkingStream = true;
   retryStreamAt = Date.now() + 1800;
   try {
     const response = await request("/api/stream.mjpg", undefined, {signal: AbortSignal.timeout(1500)});
     await response.body.cancel();
-    stream.src = `/api/stream.mjpg?t=${Date.now()}`;
+    if (view.live === "LIVE" && view.online && !livePending) stream.src = `/api/stream.mjpg?t=${Date.now()}`;
   } catch {
     stream.hidden = true;
   } finally {
@@ -149,8 +255,8 @@ async function probeStream() {
   }
 }
 
-stream.addEventListener("load", () => { stream.hidden = false; });
-stream.addEventListener("error", () => { stream.hidden = true; stream.removeAttribute("src"); });
+stream.addEventListener("load", () => { stream.hidden = view.live !== "LIVE"; });
+stream.addEventListener("error", closeStream);
 rotate.addEventListener("change", () => stream.classList.toggle("flipped", rotate.checked));
 
 async function pollTelemetry() {
@@ -158,16 +264,16 @@ async function pollTelemetry() {
     const response = await request("/api/telemetry", undefined, {signal: AbortSignal.timeout(900)});
     showTelemetry(await response.json());
     telemetryAt = performance.now();
-    if (!view.telemetry.camera.fresh && view.mode === "x5") {
-      stream.hidden = true;
-      stream.removeAttribute("src");
-    }
+    if (!view.telemetry.camera.fresh && view.mode === "x5") closeStream();
     void probeStream();
   } catch {
     $("connection").textContent = "遥测已断开";
-    if (motion || view.state !== "OBSERVE") void revoke("disarm", true);
-    view.ready = false;
-    $("arm").disabled = true;
+    view.online = false;
+    telemetryAt = 0;
+    closeStream();
+    if (motion || follow || view.state !== "OBSERVE") void revoke("disarm", true);
+    syncLive(view.live);
+    syncGimbal(view.state, view.epoch, false);
   } finally {
     setTimeout(pollTelemetry, document.hidden ? 350 : 100);
   }
@@ -234,9 +340,28 @@ function displayBox(t) {
   return rotate.checked ? {x1: 1 - t.x2, y1: 1 - t.y2, x2: 1 - t.x1, y2: 1 - t.y1} : t;
 }
 
+function drawErrorVector(anchor, refX, refY) {
+  const [x, y] = anchor.map((value, i) => (rotate.checked ? 1 - value : value) * (i ? height : width));
+  const angle = Math.atan2(y - refY, x - refX);
+  hud.strokeStyle = "#c5ee8f";
+  hud.lineWidth = 1.5;
+  if (Math.hypot(x - refX, y - refY) > 6) {
+    hud.beginPath();
+    hud.moveTo(refX, refY);
+    hud.lineTo(x, y);
+    for (const side of [-1, 1]) {
+      hud.moveTo(x, y);
+      hud.lineTo(x - 9 * Math.cos(angle + side * 0.45), y - 9 * Math.sin(angle + side * 0.45));
+    }
+    hud.stroke();
+  }
+  ellipse(hud, "#c5ee8f", x, y, 3, 3);
+}
+
 function drawFrame() {
   const data = view.telemetry;
-  const fresh = performance.now() - telemetryAt < 1200 && data?.camera.fresh;
+  const live = view.live === "LIVE";
+  const fresh = live && view.online && performance.now() - telemetryAt < 1200 && data?.camera.fresh;
   for (const {next, draw} of tracks.values()) {
     for (const key of ["x1", "x2", "y1", "y2"]) {
       draw[key] = view.mode === "mock" ? draw[key] + 0.30 * (next[key] - draw[key]) : next[key];
@@ -245,7 +370,7 @@ function drawFrame() {
   }
   scene.clearRect(0, 0, width, height);
   hud.clearRect(0, 0, width, height);
-  if (view.mode === "mock") {
+  if (fresh && view.mode === "mock") {
     scene.save();
     if (rotate.checked) {
       scene.translate(width, height);
@@ -253,22 +378,32 @@ function drawFrame() {
     }
     mockScene();
     scene.restore();
-  } else if (stream.hidden) {
+  } else if (live && stream.hidden) {
     fill(scene, "#12191f", 0, 0, width, height);
     scene.fillStyle = "#a4aeb7";
     scene.font = "15px sans-serif";
     scene.textAlign = "center";
-    scene.fillText("等待 X5 实时画面", width / 2, height / 2);
+    scene.fillText("等待实时画面", width / 2, height / 2);
   }
   if (fresh) {
-    const line = (data.framing.reference_y ?? 0.35) * height;
+    const upright = rotate.checked === (view.mode === "x5");
+    const ref = data.framing.reference_y ?? 0.35;
+    const line = (upright ? ref : 1 - ref) * height;
+    const center = width / 2;
     hud.strokeStyle = "#e4edeb90";
+    hud.lineWidth = 1;
     hud.setLineDash([5, 5]);
     hud.beginPath();
     hud.moveTo(18, line);
     hud.lineTo(width - 18, line);
     hud.stroke();
     hud.setLineDash([]);
+    hud.beginPath();
+    hud.moveTo(center - 9, line);
+    hud.lineTo(center + 9, line);
+    hud.moveTo(center, line - 9);
+    hud.lineTo(center, line + 9);
+    hud.stroke();
     hud.font = "11px monospace";
     hud.fillStyle = "#e5ece8";
     hud.fillText("眼线参考", 19, line - 6);
@@ -286,10 +421,7 @@ function drawFrame() {
       hud.fillStyle = color;
       hud.fillText(label, x + 5, Math.max(12, y - 4));
     }
-    if (data.framing.anchor) {
-      const [x, y] = data.framing.anchor.map(v => rotate.checked ? 1 - v : v);
-      ellipse(hud, "#c5ee8f", x * width, y * height, 3, 3);
-    }
+    if (data.framing.anchor) drawErrorVector(data.framing.anchor, center, line);
   }
   requestAnimationFrame(drawFrame);
 }
@@ -305,6 +437,58 @@ function discardMotion() {
   motion = null;
 }
 
+function discardFollow() {
+  if (!follow) return;
+  clearInterval(follow.timer);
+  follow = null;
+}
+
+async function followHeartbeat(command) {
+  if (follow !== command || command.busy) return;
+  command.busy = true;
+  try {
+    const result = await post("gimbal/follow", {enable: true, epoch: command.epoch, sequence: ++sequence},
+      {signal: AbortSignal.timeout(350)});
+    if (follow !== command) return;
+    command.accepted = result.gimbal_state === "FOLLOW";
+    syncGimbal(result.gimbal_state, result.epoch);
+  } catch (error) {
+    if (follow === command) {
+      notice(error.message, true);
+      void revoke("disarm", true);
+    }
+  } finally {
+    command.busy = false;
+  }
+}
+
+async function toggleFollow() {
+  if (follow || view.state === "FOLLOW") {
+    const epoch = view.epoch;
+    discardFollow();
+    revoking = true;
+    syncGimbal("OBSERVE", epoch, false);
+    try {
+      const result = await post("gimbal/follow", {enable: false, epoch, sequence: ++sequence},
+        {keepalive: true, signal: AbortSignal.timeout(450)});
+      syncGimbal(result.gimbal_state, result.epoch, false);
+    } catch (error) {
+      revoking = false;
+      void revoke("disarm", true);
+      notice(error.message, true);
+    } finally {
+      revoking = false;
+    }
+  } else if (!$("follow").disabled) {
+    discardMotion();
+    const command = {epoch: view.epoch, busy: false, accepted: false, timer: null};
+    follow = command;
+    syncGimbal(view.state, view.epoch);
+    command.timer = setInterval(() => void followHeartbeat(command), 150);
+    void followHeartbeat(command);
+  }
+}
+
 async function jog(command, yaw, pitch) {
   return post("gimbal/jog", {yaw_dps: yaw, pitch_dps: pitch, epoch: command.epoch, sequence: ++sequence},
     {signal: AbortSignal.timeout(350), keepalive: !yaw && !pitch});
@@ -315,7 +499,7 @@ async function heartbeat(command) {
   command.busy = true;
   try {
     const result = await jog(command, command.yaw, command.pitch);
-    syncGimbal(result.gimbal_state, result.epoch);
+    if (motion === command) syncGimbal(result.gimbal_state, result.epoch);
   } catch (error) {
     if (motion === command) {
       notice(error.message, true);
@@ -327,12 +511,13 @@ async function heartbeat(command) {
 }
 
 function press(button) {
-  if (motion || view.state !== "ARMED") return;
+  if (motion || follow || button.disabled || view.state !== "ARMED") return;
   const speed = Number($("speed").value);
   const command = {button, yaw: speed * Number(button.dataset.yaw), pitch: speed * Number(button.dataset.pitch),
     epoch: view.epoch, busy: false, timer: null};
   motion = command;
   button.classList.add("held");
+  syncGimbal(view.state, view.epoch);
   command.timer = setInterval(() => void heartbeat(command), 150);
   void heartbeat(command);
 }
@@ -341,6 +526,7 @@ function release(button) {
   if (!motion || motion.button !== button) return;
   const command = motion;
   discardMotion();
+  syncGimbal(view.state, view.epoch);
   void jog(command, 0, 0).catch(() => {
     if (view.epoch === command.epoch) void revoke("disarm", true);
   });
@@ -348,16 +534,49 @@ function release(button) {
 
 async function revoke(action, quiet = false) {
   discardMotion();
+  discardFollow();
+  if (revoking && action === "disarm") return;
+  revoking = true;
   const stamp = view.epoch;
   syncGimbal("OBSERVE", stamp, false);
   try {
-    const result = await post(`gimbal/${action}`, {}, {keepalive: true});
+    const result = await post(`gimbal/${action}`, {}, {keepalive: true, signal: AbortSignal.timeout(900)});
     syncGimbal(result.gimbal_state, result.epoch, false);
     if (action === "estop" && !quiet) notice("急停已撤权，主角选择已清除。");
   } catch (error) {
     if (!quiet) notice(error.message, true);
+  } finally {
+    revoking = false;
   }
 }
+
+async function toggleLive() {
+  if (livePending || !view.online) return;
+  const stopping = view.live === "LIVE";
+  livePending = true;
+  if (stopping) {
+    discardMotion();
+    discardFollow();
+    closeStream();
+  }
+  syncLive(view.live);
+  syncGimbal(view.state, view.epoch, false);
+  try {
+    const result = await post(stopping ? "live/stop" : "live/start");
+    const data = await (await request("/api/telemetry")).json();
+    syncGimbal(result.gimbal_state, result.epoch, false);
+    showTelemetry(data);
+  } catch (error) {
+    notice(error.message, true);
+  } finally {
+    livePending = false;
+    syncLive(view.live);
+    syncGimbal(view.state, view.epoch);
+  }
+}
+$("live-toggle").addEventListener("click", () => void toggleLive());
+$("standby-start").addEventListener("click", () => void toggleLive());
+$("follow").addEventListener("click", () => void toggleFollow());
 
 for (const button of directions) {
   button.addEventListener("pointerdown", event => {
@@ -383,9 +602,11 @@ $("arm").addEventListener("click", () => {
   }
 });
 $("arm-dialog").addEventListener("close", async () => {
-  if ($("arm-dialog").returnValue !== "confirm") return;
+  const epoch = armEpoch;
+  armEpoch = null;
+  if ($("arm-dialog").returnValue !== "confirm" || $("arm").disabled || epoch !== view.epoch) return;
   try {
-    const result = await post("gimbal/arm", {confirm: true, epoch: armEpoch});
+    const result = await post("gimbal/arm", {confirm: true, epoch});
     syncGimbal(result.gimbal_state, result.epoch);
     notice("已解锁台架点动。");
   } catch (error) { notice(error.message, true); }
@@ -398,21 +619,43 @@ $("recenter").addEventListener("click", async () => {
   } catch (error) { notice(error.message, true); }
 });
 $("estop").addEventListener("click", () => void revoke("estop"));
+const arrowButtons = {ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right"};
 document.addEventListener("keydown", event => {
-  if (event.repeat || (event.code !== "Space" && event.code !== "Escape")) return;
-  event.preventDefault();
-  if ($("arm-dialog").open) $("arm-dialog").close("cancel");
-  if (event.code === "Escape" && $("snapshot-dialog").open) $("snapshot-dialog").close();
-  void revoke("estop");
+  if (event.code === "Space" || event.code === "Escape") {
+    event.preventDefault();
+    if (event.repeat) return;
+    if ($("arm-dialog").open) $("arm-dialog").close("cancel");
+    if (event.code === "Escape" && $("snapshot-dialog").open) $("snapshot-dialog").close();
+    void revoke("estop");
+    return;
+  }
+  if (event.defaultPrevented || $("live").hidden || $("arm-dialog").open || $("snapshot-dialog").open ||
+      event.target.matches("input, select, textarea, [contenteditable]") ||
+      event.ctrlKey || event.altKey || event.metaKey) return;
+  const arrow = arrowButtons[event.code];
+  if (arrow && view.state === "ARMED") {
+    event.preventDefault();
+    if (!event.repeat) press(document.querySelector(`.dpad .${arrow}`));
+  } else if (!event.repeat) {
+    if (event.code === "KeyF") { rotate.checked = !rotate.checked; rotate.dispatchEvent(new Event("change")); }
+    if (event.code === "KeyS") $("snapshot").click();
+    if (event.code === "KeyR" && view.state === "ARMED") $("recenter").click();
+  }
+});
+document.addEventListener("keyup", event => {
+  const arrow = arrowButtons[event.code];
+  if (arrow && motion?.button.classList.contains(arrow)) release(motion.button);
 });
 function leaveControls() {
-  if (view.state !== "OBSERVE" || motion) void revoke("disarm", true);
+  if ($("arm-dialog").open) $("arm-dialog").close("cancel");
+  if (view.state !== "OBSERVE" || motion || follow) void revoke("disarm", true);
 }
 window.addEventListener("blur", leaveControls);
 window.addEventListener("pagehide", leaveControls);
 document.addEventListener("visibilitychange", () => { if (document.hidden) leaveControls(); });
 
 async function selectSubject(body) {
+  if (follow || view.state === "FOLLOW") void revoke("disarm", true);
   try {
     const data = await post("subject/select", body);
     notice(`已选择主角 #${data.subject_id}。`);
@@ -433,6 +676,7 @@ $("subject-track").addEventListener("change", event => {
 });
 $("cancel").addEventListener("click", async () => {
   discardMotion();
+  discardFollow();
   try {
     const data = await post("subject/cancel");
     syncGimbal(data.gimbal_state, data.epoch);
@@ -440,29 +684,76 @@ $("cancel").addEventListener("click", async () => {
   } catch (error) { notice(error.message, true); }
 });
 $("record").addEventListener("click", async () => {
-  $("record").disabled = true;
+  recordPending = true;
+  syncLive(view.live);
   try {
     const data = await post(`record/${view.telemetry?.record.active ? "stop" : "start"}`);
     notice(data.recording ? (data.simulated ? "模拟录制中。" : "VPU 1080p 录像已启动。") :
       (data.simulated ? "模拟录像已结束。" : `录像已结束，已编码 ${data.encoded ?? 0} 帧。`));
+    if (!data.recording) void refreshRecordings();
   } catch (error) { notice(error.message, true); }
-  finally { $("record").disabled = false; }
+  finally { recordPending = false; syncLive(view.live); }
 });
+
+let recordingsQuery = 0;
+async function refreshRecordings() {
+  const query = ++recordingsQuery;
+  try {
+    const files = await (await request("/api/recordings", undefined, {signal: AbortSignal.timeout(900)})).json();
+    if (query !== recordingsQuery) return;
+    const entries = files.map(file => {
+      const row = node("li");
+      row.append(node("span", file.name), node("span",
+        `${(file.bytes / 1024).toFixed(1)} KiB · ${new Date(file.mtime_s * 1000).toLocaleString()}`));
+      return row;
+    });
+    $("recordings").replaceChildren(...(entries.length ? entries : [node("li", "暂无录像")]));
+  } catch {
+    if (query === recordingsQuery) $("recordings").replaceChildren(node("li", "暂时无法读取录像列表"));
+  }
+}
+$("recording-panel").addEventListener("toggle", () => {
+  if ($("recording-panel").open) void refreshRecordings();
+});
+
+function previewSnapshot(shot) {
+  $("snapshot-image").src = shot.url;
+  $("snapshot-image").classList.toggle("flipped", shot.flipped);
+  $("snapshot-download").href = shot.url;
+  $("snapshot-download").download = `pocket-snapshot-${shot.stamp.toISOString().replace(/[:.]/g, "-")}.${shot.ext}`;
+  if (!$("snapshot-dialog").open) $("snapshot-dialog").showModal();
+}
+
+function renderSnapshots() {
+  $("filmstrip").hidden = snapshots.length === 0;
+  $("snapshots").replaceChildren(...snapshots.map(shot => {
+    const button = node("button");
+    button.type = "button";
+    const image = node("img");
+    image.src = shot.url;
+    image.alt = "";
+    image.classList.toggle("flipped", shot.flipped);
+    button.append(image, node("span", `${shot.stamp.toLocaleTimeString()} · Y ${number(shot.sharpness)}`));
+    button.addEventListener("click", () => previewSnapshot(shot));
+    return button;
+  }));
+}
+
 $("snapshot").addEventListener("click", async () => {
+  snapshotPending = true;
+  syncLive(view.live);
+  const shot = {stamp: new Date(), flipped: rotate.checked, sharpness: view.telemetry?.sharpness.laplacian_var};
   try {
     const response = await request("/api/snapshot");
     const blob = await response.blob();
-    snapshotUrl = URL.createObjectURL(blob);
-    $("snapshot-image").src = snapshotUrl;
-    $("snapshot-image").classList.toggle("flipped", rotate.checked);
-    $("snapshot-download").href = snapshotUrl;
-    $("snapshot-download").download = `pocket-snapshot.${blob.type === "image/jpeg" ? "jpg" : "svg"}`;
-    $("snapshot-dialog").showModal();
+    shot.ext = blob.type === "image/jpeg" ? "jpg" : "svg";
+    shot.url = URL.createObjectURL(blob);
+    snapshots.unshift(shot);
+    if (snapshots.length > 6) URL.revokeObjectURL(snapshots.pop().url);
+    renderSnapshots();
+    previewSnapshot(shot);
   } catch (error) { notice(error.message, true); }
-});
-$("snapshot-dialog").addEventListener("close", () => {
-  if (snapshotUrl) URL.revokeObjectURL(snapshotUrl);
-  snapshotUrl = null;
+  finally { snapshotPending = false; syncLive(view.live); }
 });
 
 function node(tag, text, className) {
@@ -530,6 +821,26 @@ async function showcase() {
       const item = node("article", "", "panel");
       item.append(node("strong", state), node("h2", title), node("p", note));
       return item;
+    }));
+    const filter = $("acceptance-filter");
+    const renderMatrix = () => {
+      const selected = data.matrix.filter(entry => filter.value === "all" || entry.filters.includes(filter.value));
+      $("acceptance").replaceChildren(...selected.map(entry => {
+        const row = node("tr");
+        const id = node("th", entry.id);
+        id.scope = "row";
+        row.append(id, node("td", entry.title), node("td", entry.evidence), node("td", entry.result));
+        return row;
+      }));
+    };
+    filter.addEventListener("change", renderMatrix);
+    renderMatrix();
+    $("questions").replaceChildren(...data.questions.map(item => {
+      const details = node("details");
+      details.setAttribute("name", "engineering-questions");
+      details.append(node("summary", item.question), node("p", item.answer),
+        node("p", item.sources.map(path => path.split("/").pop()).join(" · "), "muted mono"));
+      return details;
     }));
   } catch (error) {
     showcaseLoaded = false;

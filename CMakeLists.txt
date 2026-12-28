@@ -128,7 +128,7 @@ if(POCKET_ENABLE_X5_SDK)
         src/inference/bpu_yolo.cpp src/record/vpu_recorder.cpp)
     target_include_directories(pocket_studio_bridge SYSTEM PRIVATE "${x5_dnn_include}")
     target_link_libraries(pocket_studio_bridge PRIVATE pocket_record pocket_yolo_postprocess
-        pocket_tracking pocket_imaging pocket_x5_sensors "${x5_cam}" "${x5_vpf}" "${x5_hbmem}"
+        pocket_tracking pocket_imaging pocket_servo pocket_x5_sensors "${x5_cam}" "${x5_vpf}" "${x5_hbmem}"
         "${x5_dnn}" "${x5_multimedia}" JPEG::JPEG)
 endif()
 

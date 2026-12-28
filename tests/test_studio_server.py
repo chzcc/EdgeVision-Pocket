@@ -1,18 +1,21 @@
 import binascii
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
+from pathlib import Path
 import struct
+import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree
 
 from web.gimbal_controller import (ControlError, DEAD_MAN_NS, Feedback, GimbalController,
                                    PERIOD_NS, RECENTER_NS, decode_feedback, request_frame)
-from web.server import Studio, StudioServer
+from web.server import FRAME_FRESH_NS, Studio, StudioServer, main, servo_telemetry
 
 
 class StudioServerTest(unittest.TestCase):
@@ -32,6 +35,7 @@ class StudioServerTest(unittest.TestCase):
         cls.thread.join()
 
     def setUp(self):
+        self.studio.start_live()
         self.studio.gimbal.disarm()
         self.studio.cancel()
         self.studio.record(False)
@@ -173,6 +177,217 @@ class StudioServerTest(unittest.TestCase):
         code, _, _ = self.request("/api/gimbal/arm", {"confirm": True}, {"Origin": "https://example.invalid"})
         self.assertEqual(code, 403)
         self.assertFalse(self.studio.status()["armed"])
+
+    def request_follow(self, epoch, sequence=1, enable=True, **extra):
+        return self.request("/api/gimbal/follow", dict(enable=enable, epoch=epoch, sequence=sequence, **extra))
+
+    def wait_for_gimbal(self, predicate):
+        due = time.monotonic() + 0.85
+        while True:
+            gimbal = self.studio.gimbal.snapshot()
+            if predicate(gimbal) or time.monotonic() >= due:
+                return gimbal
+            time.sleep(0.005)
+
+    def test_live_stop_and_idempotent_restart(self):
+        epoch = self.arm()["epoch"]
+        self.request("/api/subject/select", {"track_id": 7})
+        self.request("/api/record/start", {})
+        self.assertEqual(self.request_follow(epoch)[0], 200)
+        code, _, data = self.request("/api/live/stop", {})
+        self.assertEqual((code, data["live_state"], data["gimbal_state"], data["recording"]),
+                         (200, "STANDBY", "OBSERVE", False))
+        self.assertEqual(self.request("/api/live/stop", {})[2]["epoch"], data["epoch"])
+        telemetry = self.request("/api/telemetry")[2]
+        self.assertEqual((telemetry["live_state"], telemetry["standby_supported"], telemetry["bridge_connected"],
+                          telemetry["subject_id"]), ("STANDBY", True, False, None))
+        self.assertEqual(telemetry["gimbal"]["ctrl_hex"], "90 90 00")
+        for action in ("arm", "jog", "recenter", "follow"):
+            self.assertEqual(self.request(f"/api/gimbal/{action}", {})[0], 403)
+        self.assertEqual(self.request("/api/record/start", {})[0], 409)
+        self.assertEqual(self.request("/api/recordings")[2], [])
+        self.assertEqual(self.request("/api/milestones")[0], 200)
+        code, _, live = self.request("/api/live/start", {})
+        self.assertEqual((code, live["live_state"], live["gimbal_state"]), (200, "LIVE", "OBSERVE"))
+        self.assertGreater(live["epoch"], data["epoch"])
+        self.assertEqual(self.request("/api/live/start", {})[2]["epoch"], live["epoch"])
+        self.assertEqual(self.studio.gimbal.snapshot()["nonzero_cmds"], 0)
+
+    def test_follow_requires_arm_subject_current_epoch_and_sequence(self):
+        self.assertEqual(self.request_follow(self.studio.gimbal.snapshot()["epoch"])[0], 403)
+        epoch = self.arm()["epoch"]
+        self.assertEqual(self.request_follow(epoch)[0], 403)
+        epoch = self.arm()["epoch"]
+        self.request("/api/subject/select", {"track_id": 7})
+        self.assertEqual(self.request_follow(epoch - 1)[0], 409)
+        self.assertEqual(self.request_follow(epoch, 2)[2]["gimbal_state"], "FOLLOW")
+        self.assertEqual(self.request_follow(epoch, 2)[0], 409)
+        self.assertEqual(self.request_follow(epoch, 1)[0], 409)
+        self.assertEqual(self.request("/api/gimbal/jog", self.jog_body(4, 0))[0], 403)
+        self.assertEqual(self.request("/api/gimbal/recenter", {})[0], 403)
+        self.assertEqual(self.request_follow(epoch, 3, enable=False)[2]["gimbal_state"], "OBSERVE")
+        self.assertEqual(self.studio.gimbal.snapshot()["ctrl_hex"], "90 90 00")
+
+    def test_follow_uses_server_plan_and_expires_without_http(self):
+        self.request("/api/subject/select", {"track_id": 12})
+        epoch = self.arm()["epoch"]
+        self.assertEqual(self.request("/api/telemetry")[2]["servo"]["status"], "active")
+        with patch.object(self.studio.gimbal, "follow_plan", return_value=(48, -23)):
+            code, _, data = self.request_follow(epoch, yaw_dps=-5, pitch_dps=5)
+            self.assertEqual((code, data["gimbal_state"]), (200, "FOLLOW"))
+            gimbal = self.wait_for_gimbal(lambda g: g["nonzero_cmds"] > 0)
+            self.assertEqual((gimbal["yaw_dps"], gimbal["pitch_dps"], gimbal["roll_dps"], gimbal["ctrl_hex"]),
+                             (6, -6, 0, "90 90 90"))
+            gimbal = self.wait_for_gimbal(lambda g: g["state"] == "OBSERVE")
+            self.assertEqual((gimbal["state"], gimbal["ctrl_hex"], gimbal["reason"]),
+                             ("OBSERVE", "90 90 00", "dead-man timeout"))
+            self.assertEqual(self.request_follow(epoch, 2)[0], 403)
+
+    def test_mock_follow_moves_the_simulated_view(self):
+        self.request("/api/subject/select", {"track_id": 12})
+        initial = self.request("/api/telemetry")[2]
+        epoch = self.arm()["epoch"]
+        self.assertEqual(self.request_follow(epoch)[0], 200)
+        gimbal = self.wait_for_gimbal(lambda g: g["mtr_yaw"] > 0.2)
+        self.assertGreater(gimbal["mtr_yaw"], 0.2)
+        latest = self.request("/api/telemetry")[2]
+        self.assertEqual(latest["gimbal"]["state"], "FOLLOW")
+        self.assertEqual(latest["servo"]["calibration_id"], "nominal_imx415_fl28_640x360")
+        self.assertTrue(latest["servo"]["nominal"])
+        self.assertNotEqual(latest["framing"]["anchor"], initial["framing"]["anchor"])
+
+    def test_follow_cancel_estop_and_disarm_zero_both_axes(self):
+        for path in ("/api/subject/cancel", "/api/gimbal/estop", "/api/gimbal/disarm"):
+            with self.subTest(path=path):
+                self.request("/api/subject/select", {"track_id": 7})
+                epoch = self.arm()["epoch"]
+                self.assertEqual(self.request_follow(epoch)[0], 200)
+                self.assertEqual(self.request(path, {})[2]["gimbal_state"], "OBSERVE")
+                gimbal = self.studio.gimbal.snapshot()
+                self.assertEqual((gimbal["yaw_dps"], gimbal["pitch_dps"], gimbal["nonzero_cmds"]), (0, 0, 0))
+                self.assertEqual(self.request_follow(epoch, 2)[0], 403)
+
+    def test_recordings_only_list_h264_files_and_basenames(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "shot.h264").write_bytes(b"example")
+            (root / "shot.json").write_bytes(b"{}")
+            (root / "directory.h264").mkdir()
+            with patch.object(self.studio, "record_dir", root):
+                code, _, items = self.request("/api/recordings")
+                self.assertEqual(code, 200)
+                self.assertEqual(items, [dict(name="shot.h264", bytes=7, mtime_s=(root / "shot.h264").stat().st_mtime)])
+            with patch.object(self.studio, "record_dir", root / "missing"):
+                self.assertEqual(self.request("/api/recordings")[2], [])
+
+    def test_milestones_matrix_and_interview_questions(self):
+        data = self.request("/api/milestones")[2]
+        self.assertEqual([row["id"] for row in data["matrix"]], [f"P{p}-{part}" for p in range(9) for part in "ABC"])
+        self.assertEqual({kind for row in data["matrix"] for kind in row["filters"]}, {"hardware", "offline", "pending"})
+        self.assertEqual(len(data["questions"]), 4)
+        self.assertTrue(all(row["question"] and row["answer"] and row["sources"] for row in data["questions"]))
+
+
+class StudioLifecycleTest(unittest.TestCase):
+    def test_standby_command_line_keeps_both_modes_closed(self):
+        for mode in ("mock", "x5"):
+            with self.subTest(mode=mode), patch("web.server.signal.signal"), patch("web.server.sys.platform", "linux"), \
+                    patch("web.server.StudioServer") as http, patch("web.server.SerialPort") as port, \
+                    patch("web.server.Bridge") as bridge:
+                server = http.return_value.__enter__.return_value
+                server.server_port = 0
+                server.serve_forever.side_effect = lambda: self.assertEqual(server.studio.status()["live_state"], "STANDBY")
+                args = ["--mode", mode, "--standby"]
+                if mode == "x5":
+                    args += ["--bridge", "unused", "--record-dir", "unused"]
+                self.assertEqual(main(args), 0)
+                port.assert_not_called()
+                bridge.assert_not_called()
+                self.assertIsNone(server.studio.gimbal.worker)
+
+    def test_x5_startup_failure_rolls_back_both_resources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for failed_stage in ("port", "spawn", "ready", "worker"):
+                with self.subTest(stage=failed_stage):
+                    studio = Studio(mode="x5", standby=True, record_dir=Path(directory))
+                    with patch("web.server.SerialPort") as port, patch("web.server.Bridge") as bridge, \
+                            patch.object(GimbalController, "start") as worker:
+                        if failed_stage == "port":
+                            port.side_effect = OSError("port unavailable")
+                        elif failed_stage == "spawn":
+                            bridge.side_effect = OSError("spawn failed")
+                        elif failed_stage == "ready":
+                            bridge.return_value.wait_ready.side_effect = ControlError(503, "no frames")
+                        else:
+                            worker.side_effect = RuntimeError("thread unavailable")
+                        with self.assertRaises(ControlError) as failure:
+                            studio.start_live()
+                        self.assertEqual(failure.exception.status, 503)
+                        self.assertEqual(port.return_value.close.call_count, int(failed_stage != "port"))
+                        self.assertEqual(bridge.return_value.close.call_count, int(failed_stage in ("ready", "worker")))
+                        self.assertEqual(studio.status()["live_state"], "STANDBY")
+                        self.assertIsNone(studio.bridge)
+
+    def test_x5_stop_order_with_active_recording(self):
+        with tempfile.TemporaryDirectory() as directory, patch("web.server.SerialPort") as port, \
+                patch("web.server.Bridge") as bridge:
+            calls = Mock()
+            calls.attach_mock(port, "open_port")
+            calls.attach_mock(bridge, "start_bridge")
+            media = bridge.return_value
+            media.wait.side_effect = [{"recording": True}, {"recording": False}]
+            studio = Studio(mode="x5", standby=True, start_worker=False, record_dir=Path(directory))
+            self.addCleanup(studio.close)
+            self.assertEqual(studio.start_live()["gimbal_state"], "OBSERVE")
+            self.assertTrue(studio.record(True)["recording"])
+            self.assertEqual(studio.stop_live()["live_state"], "STANDBY")
+            operations = [call[0] for call in calls.mock_calls]
+            self.assertLess(operations.index("open_port"), operations.index("start_bridge"))
+            commands = [call.args[0] for call in media.send.call_args_list]
+            self.assertEqual(commands, ["record_start", "cancel", "record_stop"])
+            self.assertLess(operations.index("start_bridge().close"), operations.index("open_port().close"))
+            port.return_value.close.assert_called_once()
+
+    def test_concurrent_x5_start_opens_only_one_port_and_bridge(self):
+        with tempfile.TemporaryDirectory() as directory, patch("web.server.SerialPort") as port, \
+                patch("web.server.Bridge") as bridge, ThreadPoolExecutor(max_workers=2) as pool:
+            studio = Studio(mode="x5", standby=True, start_worker=False, record_dir=Path(directory))
+            entered, release = threading.Event(), threading.Event()
+
+            def wait_ready():
+                entered.set()
+                self.assertTrue(release.wait(2))
+
+            bridge.return_value.wait_ready.side_effect = wait_ready
+            bridge.return_value.wait.return_value = {"recording": False}
+            try:
+                first = pool.submit(studio.start_live)
+                self.assertTrue(entered.wait(2))
+                second = pool.submit(studio.start_live)
+                release.set()
+                self.assertEqual(first.result(timeout=2)["epoch"], second.result(timeout=2)["epoch"])
+                port.assert_called_once()
+                bridge.assert_called_once()
+            finally:
+                release.set()
+                studio.close()
+
+    def test_real_follow_plan_rejects_stale_or_reselected_observations(self):
+        studio = Studio(standby=True)
+        bridge = Mock()
+        now = 1_000_000_000
+        studio.subject_id, studio.subject_epoch = 7, 2
+        bridge.latest = dict(camera=dict(fresh=True, frame_pts_ns=now - FRAME_FRESH_NS),
+                             subject_id=7, subject_epoch=2, tracks=[{"track_id": 7}],
+                             framing={"anchor": [0.4, 0.3]},
+                             servo=servo_telemetry("active", yaw_rate=3, pitch_rate=-2))
+        self.assertEqual(studio._follow_plan(bridge, now, Feedback()), (3, -2))
+        self.assertIsNone(studio._follow_plan(bridge, now + 1, Feedback()))
+        studio.subject_epoch = 3
+        self.assertIsNone(studio._follow_plan(bridge, now, Feedback()))
+        studio.subject_epoch = 2
+        bridge.latest["tracks"].append({"track_id": 7})
+        self.assertIsNone(studio._follow_plan(bridge, now, Feedback()))
 
 
 class GimbalControllerTest(unittest.TestCase):
@@ -332,6 +547,55 @@ class GimbalControllerTest(unittest.TestCase):
         self.advance()
         self.assertEqual(port.sent[-1], request_frame())
         self.assertEqual(self.gimbal.snapshot()["state"], "OBSERVE")
+
+    def test_follow_rejects_late_heartbeat_at_exact_deadline(self):
+        self.gimbal.follow_plan = lambda now, feedback: (1, 2)
+        self.arm()
+        epoch = self.gimbal.snapshot()["epoch"]
+        self.gimbal.follow(True, epoch=epoch, sequence=1)
+        self.advance(DEAD_MAN_NS - 1)
+        self.assertEqual(self.gimbal.snapshot()["yaw_dps"], 1)
+        self.now += 1
+        with self.assertRaises(ControlError) as failure:
+            self.gimbal.follow(True, epoch=epoch, sequence=2)
+        self.assertEqual(failure.exception.status, 403)
+        self.assertEqual((self.gimbal.snapshot()["state"], self.gimbal.snapshot()["ctrl_hex"]),
+                         ("OBSERVE", "90 90 00"))
+
+    def test_follow_tick_revokes_on_loss_or_encoder_limit(self):
+        for failure in ("loss", "yaw", "pitch"):
+            with self.subTest(failure=failure):
+                self.gimbal.follow_plan = lambda now, feedback: (4, -3)
+                self.gimbal.feedback = Feedback(cam_yaw=179)
+                self.arm()
+                epoch = self.gimbal.snapshot()["epoch"]
+                self.gimbal.follow(True, epoch=epoch, sequence=1)
+                self.advance()
+                self.assertEqual(self.gimbal.output, (4, -3))
+                if failure == "loss":
+                    self.gimbal.follow_plan = lambda now, feedback: None
+                elif failure == "yaw":
+                    self.gimbal.feedback = Feedback(mtr_yaw=25)
+                else:
+                    self.gimbal.feedback = Feedback(mtr_pitch=15)
+                self.advance()
+                self.assertEqual((self.gimbal.state, self.gimbal.output, self.gimbal.ctrl_hex),
+                                 ("OBSERVE", (0, 0), "90 90 00"))
+
+    def test_follow_rejects_feedback_at_30_ms_or_with_fault(self):
+        port = Mock()
+        for feedback, age in ((Feedback(), 30_000_000), (Feedback(hw_err=1), 0), (Feedback(mode=3), 0)):
+            with self.subTest(feedback=feedback, age=age):
+                self.gimbal = GimbalController(port, clock=lambda: self.now, follow_plan=lambda now, fb: (2, 1))
+                self.gimbal.feedback = Feedback()
+                self.gimbal.feedback_ns = self.now
+                self.arm()
+                self.gimbal.feedback = feedback
+                self.gimbal.feedback_ns = self.now - age
+                with self.assertRaises(ControlError) as result:
+                    self.gimbal.follow(True, epoch=self.gimbal.epoch, sequence=1)
+                self.assertEqual(result.exception.status, 403)
+                self.assertEqual((self.gimbal.state, self.gimbal.output), ("OBSERVE", (0, 0)))
 
 
 if __name__ == "__main__":

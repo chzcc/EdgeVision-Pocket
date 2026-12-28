@@ -33,6 +33,7 @@
 | **Stage D** | [D2](workorders/D_OFFLINE_MODES_FAULTS_AND_TOOLS.md) | 6 类故障×10 轮 = 60/60 + FIFO-4 vs `LatestSlot` 帧龄 P95（226.7 → 126.7 ms） | 0-Token + `L4-high` | 手持未过则发布固定机位 v1.0 | ✅ 实机 30m 长稳已过（[P7-C 评审](reviews/P7C_30MIN_SOAK_REVIEW.md)；偏航已回正至 `+0.18°`；模拟 2h 与 B2 实物标定按范围延期） |
 | **Stage C/D** | [D3](workorders/D3_UNIFIED_POCKET_APP.md) | 整机单进程 `pocket_app` + 3 轮端到端演示 + P5-C 录像开关 A/B（3+3×60 s）+ X5 三门禁 20/20 | `L3-high` + `L4-high` 审计 | 录像退化即隔离或降级 | ✅ 已完成（[D3 评审](reviews/D3_UNIFIED_APP_REVIEW.md)：3/3 演示、36,000/36,000 控制 0 超 20ms、30.017 FPS、X5 三门禁 20/20） |
 | **Stage E** 成果展示与控制台 | [E1](workorders/E1_POCKET_STUDIO_WEB_APP.md) | 零依赖 Web 控制台与成果看板（`web/` + `pocket_studio_bridge`）：实时画面/点选/安全云台死人开关/录像/30m 曲线 | `L3-high` + `L4-high` 审计 | 离线 Mock 保底开箱即用 | ✅ 已完成（[E1 评审](reviews/E1_POCKET_STUDIO_REVIEW.md)：74/74 单测、`L4-high` 7 项安全加固闭环、X5 实机只读冒烟 `30.15 FPS`/JPEG `34 KB`/串口 `99.89%`/`403` 联锁通过） |
+| **Stage E** | [E2](workorders/E2_LIVE_FOLLOW_AND_STUDIO_V2.md) | Studio v2：一键待机↔实时启停（`--standby`）、`VisualServo` 三态跟拍闭环、Sparkline/胶片条/录像列表/27 项筛选矩阵 | `L3-high` + `L4-high` 审计 | 失败回滚释放串口，默认 `OBSERVE` | ✅ 已完成（[E2 评审](reviews/E2_LIVE_FOLLOW_AND_STUDIO_V2_REVIEW.md)：89/89 单测、`L4-high` 5 项深层加固闭环、X5 5 阶段启停复启冒烟全过） |
 
 > **可选扩展（原 P8）**：光学 AF（须先证电动马达）、EIS（须先证高帧率原始 IMU）、手势录像与学习站，在 Stage D 后按求职目标择一推进。
 

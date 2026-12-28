@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,20 @@ else:
 WEB = Path(__file__).resolve().parent
 STATIC = {"/": ("index.html", "text/html"), "/styles.css": ("styles.css", "text/css"),
           "/app.js": ("app.js", "text/javascript")}
+FRAME_FRESH_NS = 150_000_000
+MOCK_FRAME_NS = 1_000_000_000 // 30
+NOMINAL_FOCAL_PX = 322.0
+CALIBRATION_ID = "nominal_imx415_fl28_640x360"
+
+
+def servo_telemetry(status="idle", yaw=0.0, pitch=0.0, yaw_rate=0.0, pitch_rate=0.0):
+    return dict(status=status, calibration_id=CALIBRATION_ID, nominal=True,
+                yaw_err_deg=yaw, pitch_err_deg=pitch, planned_yaw_dps=yaw_rate, planned_pitch_dps=pitch_rate)
+
+
+def fresh_frame(camera, now):
+    stamp = camera.get("frame_pts_ns")
+    return camera.get("fresh") and type(stamp) is int and 0 <= now - stamp <= FRAME_FRESH_NS
 
 
 def finite_unit(value):
@@ -43,6 +58,7 @@ class Bridge:
         self.condition = threading.Condition()
         self.latest = {}
         self.observed = 0.0
+        self.eof = False
         self.serial = 0
         self.pending = {}
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
@@ -75,13 +91,20 @@ class Bridge:
         finally:
             with self.condition:
                 self.observed = 0.0
+                self.eof = True
                 self.condition.notify_all()
 
     def connected(self):
         return time.monotonic() - self.observed < 0.5 and self.process.poll() is None
 
     def ready(self):
-        return self.connected() and self.latest.get("camera", {}).get("fresh", False)
+        return self.connected() and fresh_frame(self.latest.get("camera", {}), time.perf_counter_ns())
+
+    def wait_ready(self):
+        with self.condition:
+            self.condition.wait_for(lambda: self.ready() or self.eof, timeout=8)
+            if not self.ready():
+                raise ControlError(503, "media bridge did not produce a fresh frame")
 
     def send(self, command, fields=None, *, reply=True):
         with self.condition:
@@ -102,8 +125,7 @@ class Bridge:
     def wait(self, ident, timeout=2.0):
         with self.condition:
             try:
-                ok = self.condition.wait_for(lambda: self.pending[ident] is not None
-                                             or self.process.poll() is not None, timeout)
+                ok = self.condition.wait_for(lambda: self.pending[ident] is not None or self.eof, timeout)
                 result = self.pending[ident] if ok else None
             finally:
                 self.pending.pop(ident)
@@ -133,52 +155,226 @@ class Bridge:
             self.send("quit", reply=False)
         except ControlError:
             pass
-        self.process.stdin.close()
+        rc = None
         try:
-            self.process.wait(timeout=8)
-        except subprocess.TimeoutExpired:
-            self.process.terminate()
+            self.process.stdin.close()
+        finally:
             try:
-                self.process.wait(timeout=4)
+                rc = self.process.wait(timeout=8)
             except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
-        self.reader.join()
+                self.process.terminate()
+                try:
+                    rc = self.process.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    rc = self.process.wait()
+            self.reader.join()
+        return rc
 
 
 class Studio:
-    def __init__(self, bridge=None, port=None, record_dir=None, *, start_worker=True):
+    def __init__(self, bridge=None, port=None, record_dir=None, *, start_worker=True,
+                 mode=None, standby=False, bridge_command=None, runtime=None):
         self.bridge, self.record_dir = bridge, record_dir
-        self.mode = "x5" if bridge else "mock"
+        self.mode = mode or ("x5" if bridge else "mock")
+        self.bridge_command, self.runtime = bridge_command, runtime
+        self.session_seq = 0
+        self.last_stop_mono = None
+        self.last_stop_error = None
+        self.start_worker = start_worker
         self.start = time.monotonic()
+        self.lifecycle = threading.RLock()
+        self.closed = False
+        self.live_state = "STANDBY" if standby or (self.mode == "x5" and bridge is None) else "LIVE"
+        self.live_barrier_ns = -1
+        self.stop_requested = False
         self.subject_lock = threading.Lock()
         self.subject_id = None
+        self.subject_epoch = None
         self.subject_generation = 0
         self.subject_barrier = -1
         self.record_lock = threading.Lock()
-        self.mock_record_started = None
-        self.gimbal = GimbalController(port, live_ready=bridge.ready if bridge else lambda: True)
-        if start_worker:
+        self.record_started = None
+        self.mock_lock = threading.Lock()
+        self.mock_key = self.mock_sample = None
+        self.mock_active = False
+        self.gimbal = self._controller(port, bridge)
+        if self.live_state == "STANDBY":
+            self.gimbal.feedback = None
+            if not standby:
+                self.start_live()
+        elif start_worker:
             self.gimbal.start()
 
-    def _mock_tracks(self):
-        age = time.monotonic() - self.start
+    def _controller(self, port, bridge, epoch=0):
+        return GimbalController(port, live_ready=lambda: self.live_state == "LIVE" and not self.stop_requested
+                                and (bridge.ready() if bridge else self.mode == "mock"),
+                                follow_plan=lambda now, feedback: self._follow_plan(bridge, now, feedback),
+                                initial_epoch=epoch)
+
+    def start_live(self):
+        with self.lifecycle:
+            if self.closed:
+                raise ControlError(503, "Studio is shutting down")
+            if self.live_state == "LIVE":
+                return self.status()
+            port = bridge = controller = None
+            try:
+                if self.mode == "x5":
+                    if self.last_stop_mono is not None:
+                        cooldown = 1.0 - (time.monotonic() - self.last_stop_mono)
+                        if cooldown > 0:
+                            time.sleep(cooldown)
+                    port = SerialPort()
+                    self.record_dir.mkdir(parents=True, exist_ok=True)
+                    self.session_seq += 1
+                    session_runtime = None
+                    if self.runtime is not None:
+                        session_runtime = self.runtime / f"session-{self.session_seq}"
+                        session_runtime.mkdir(parents=True, exist_ok=False)
+                    command = list(self.bridge_command) if self.bridge_command is not None else None
+                    if command is not None and session_runtime is not None and "--runtime-dir" in command:
+                        idx = command.index("--runtime-dir")
+                        command[idx + 1] = str(session_runtime)
+                    bridge = Bridge(command, session_runtime)
+                    bridge.wait_ready()
+                controller = self._controller(port, bridge, self.gimbal.snapshot()["epoch"] + 1)
+                if self.start_worker:
+                    controller.start()
+            except BaseException as exc:
+                try:
+                    if controller:
+                        controller.quiesce()
+                    if bridge:
+                        bridge.close()
+                finally:
+                    if port:
+                        port.close()
+                if isinstance(exc, (OSError, RuntimeError, ValueError, subprocess.SubprocessError)):
+                    raise ControlError(503, "could not start live media and gimbal") from exc
+                raise
+            self.bridge, self.gimbal = bridge, controller
+            self.live_barrier_ns = time.perf_counter_ns()
+            self.live_state = "LIVE"
+            return self.status()
+
+    def stop_live(self):
+        with self.lifecycle:
+            if self.live_state == "STANDBY":
+                return self.status()
+            self.stop_requested = True
+            errors = []
+            try:
+                self.gimbal.disarm("live stopped")
+                ack, cancel_err = self.cancel()
+                if not ack and cancel_err:
+                    errors.append(f"cancel: {cancel_err}")
+                try:
+                    self.record(False)
+                except ControlError as exc:
+                    errors.append(f"record_stop: {exc}")
+            finally:
+                try:
+                    self.gimbal.quiesce("live stopped")
+                    if self.bridge:
+                        rc = self.bridge.close()
+                        if rc not in (0, None):
+                            errors.append(f"bridge_exit={rc}")
+                finally:
+                    try:
+                        self.gimbal.close()
+                    finally:
+                        self.bridge = None
+                        self.record_started = None
+                        self.last_stop_mono = time.monotonic()
+                        self.last_stop_error = "; ".join(errors) if errors else None
+                        self.live_state = "STANDBY"
+                        self.stop_requested = False
+            result = self.status()
+            result["clean_shutdown"] = self.last_stop_error is None
+            if self.last_stop_error:
+                result["stop_error"] = self.last_stop_error
+            return result
+
+    def _mock_tracks(self, feedback, age):
+        # Model scene motion in the same upright camera coordinates as the servo.
+        dx = NOMINAL_FOCAL_PX * math.radians(feedback.mtr_yaw) / 640 if feedback else 0
+        dy = NOMINAL_FOCAL_PX * math.radians(feedback.mtr_pitch) / 360 if feedback else 0
         tracks = []
         for ident, center, offset, top in ((7, 0.42, 0.0, 0.2), (12, 0.72, 1.5, 0.27)):
-            x = center + 0.055 * math.sin(age * 0.6 + offset)
+            x = center + 0.055 * math.sin(age * 0.6 + offset) - dx
             tracks.append(dict(track_id=ident, score=0.97 if ident == 7 else 0.89,
-                               x1=x - 0.095, y1=top, x2=x + 0.095, y2=0.87))
+                               x1=x - 0.095, y1=top - dy, x2=x + 0.095, y2=0.87 - dy))
         return tracks
 
-    def _system(self):
+    def _mock_observation(self, now, feedback):
+        frame = now // MOCK_FRAME_NS
+        with self.mock_lock:
+            subject, generation = self.subject_id, self.subject_generation
+            key = (frame, generation, subject)
+            if key == self.mock_key:
+                return self.mock_sample
+            if self.mock_key is None or self.mock_key[1:] != key[1:]:
+                self.mock_active = False
+            tracks = self._mock_tracks(feedback, frame * MOCK_FRAME_NS / 1e9 - self.start)
+            selected = next((track for track in tracks if track["track_id"] == subject), None)
+            framing = dict(reference_y=0.35, anchor=None, source="mock")
+            servo = servo_telemetry()
+            if selected:
+                x, y = (selected["x1"] + selected["x2"]) / 2, selected["y1"] + 0.10
+                framing["anchor"] = [x, y]
+                yaw = math.degrees(math.atan2(x * 640 - 320, NOMINAL_FOCAL_PX))
+                pitch = math.degrees(math.atan2(126 - 180, NOMINAL_FOCAL_PX)
+                                     - math.atan2(y * 360 - 180, NOMINAL_FOCAL_PX))
+                magnitude = math.hypot(yaw, pitch)
+                self.mock_active = magnitude > 0.8 if self.mock_active else magnitude >= 1.8
+                if self.mock_active:
+                    yaw_rate = math.copysign(math.floor(abs(yaw * 22) + 0.5), yaw) / 10
+                    pitch_rate = math.copysign(math.floor(abs(pitch * 20) + 0.5), pitch) / 10
+                    servo = servo_telemetry("active", yaw, pitch, max(-6, min(6, yaw_rate)),
+                                            max(-6, min(6, pitch_rate)))
+                else:
+                    servo = servo_telemetry("in_deadzone", yaw, pitch)
+            else:
+                self.mock_active = False
+            camera = dict(width=640, height=360, capture_fps=30, frame_id=frame,
+                          frame_pts_ns=frame * MOCK_FRAME_NS, fresh=True)
+            self.mock_key = key
+            self.mock_sample = (camera, tracks, subject if selected else None, framing, servo)
+            return self.mock_sample
+
+    def _follow_plan(self, bridge, now, feedback):
+        if bridge:
+            latest = bridge.latest
+            camera = latest.get("camera", {})
+            servo = latest.get("servo", {})
+            subject = latest.get("subject_id")
+            if (subject is None or subject != self.subject_id or self.subject_epoch is None
+                    or latest.get("subject_epoch") != self.subject_epoch
+                    or not latest.get("framing", {}).get("anchor")
+                    or sum(track.get("track_id") == subject for track in latest.get("tracks", [])) != 1):
+                return None
+        else:
+            camera, _, subject, _, servo = self._mock_observation(now, feedback)
+        if (subject is None or not fresh_frame(camera, now)
+                or servo.get("calibration_id") != CALIBRATION_ID):
+            return None
+        if servo.get("status") == "in_deadzone":
+            return (0.0, 0.0)
+        if servo.get("status") != "active":
+            return None
+        rates = servo.get("planned_yaw_dps"), servo.get("planned_pitch_dps")
+        return rates if all(type(rate) is int or type(rate) is float and math.isfinite(rate) for rate in rates) else None
+
+    def _system(self, bridge):
         path = self.record_dir or WEB
         try:
             free = shutil.disk_usage(path).free // (1024 * 1024)
         except OSError:
             free = None
         stats = dict(fd=None, rss_kib=None, temp_c=None, disk_mib=free)
-        if self.bridge:
-            proc = Path("/proc") / str(self.bridge.process.pid)
+        if bridge:
+            proc = Path("/proc") / str(bridge.process.pid)
             try:
                 stats["fd"] = sum(1 for _ in (proc / "fd").iterdir())
                 rss = next(row for row in (proc / "status").read_text().splitlines() if row.startswith("VmRSS:"))
@@ -193,45 +389,52 @@ class Studio:
         return stats
 
     def telemetry(self):
-        if self.bridge:
-            latest = self.bridge.latest if self.bridge.connected() else {}
-            camera = latest.get("camera", {})
+        now = time.perf_counter_ns()
+        live_state, bridge, controller = self.live_state, self.bridge, self.gimbal
+        connected = live_state == "LIVE" and bool(bridge and bridge.connected())
+        servo = servo_telemetry()
+        if live_state == "STANDBY":
+            camera, bpu, tracks, subject, framing, sharpness = {"fresh": False}, {}, [], None, {}, {}
+            record = {"active": False}
+        elif self.mode == "x5":
+            latest = bridge.latest if connected else {}
+            camera = dict(latest.get("camera", {}))
+            camera["fresh"] = bool(fresh_frame(camera, time.perf_counter_ns()))
             tracks = latest.get("tracks", []) if camera.get("fresh") else []
             bpu = latest.get("bpu", {})
             record = latest.get("record", {"active": False})
             with self.subject_lock:
-                subject = self.subject_id if tracks and latest.get("subject_id") == self.subject_id else None
+                subject = self.subject_id if (tracks and latest.get("subject_id") == self.subject_id
+                                              and latest.get("subject_epoch") == self.subject_epoch) else None
             framing = latest.get("framing", {})
             if subject is None:
                 framing = {"reference_y": framing.get("reference_y", 0.35)}
+            else:
+                servo = latest.get("servo", servo)
             sharpness = latest.get("sharpness", {}) if camera.get("fresh") else {}
         else:
             age = time.monotonic() - self.start
-            camera = dict(width=640, height=360, capture_fps=30, frame_id=int(age * 30), fresh=True)
+            camera, tracks, subject, framing, servo = self._mock_observation(now, controller.feedback)
             bpu = dict(bpu_ms=14 + 0.7 * math.sin(age), enabled=True)
-            tracks = self._mock_tracks()
-            with self.subject_lock:
-                subject = self.subject_id
-            selected = next((track for track in tracks if track["track_id"] == subject), None)
-            framing = dict(reference_y=0.35, anchor=None, source="mock")
-            if selected:
-                framing["anchor"] = [(selected["x1"] + selected["x2"]) / 2, selected["y1"] + 0.10]
             sharpness = dict(laplacian_var=112 + 4 * math.sin(age), label="sharp")
-            started = self.mock_record_started
-            record = dict(active=started is not None, simulated=True)
-            if started is not None:
-                record["elapsed_s"] = time.monotonic() - started
+            record = dict(active=False, simulated=True)
+        started = self.record_started
+        if live_state == "LIVE" and started is not None and (self.mode == "mock" or connected):
+            record = {**record, "active": True, "elapsed_s": time.monotonic() - started}
         return dict(mode=self.mode, camera=camera, bpu=bpu, tracks=tracks, subject_id=subject,
-                    framing=framing, sharpness=sharpness, system=self._system(),
-                    gimbal=self.gimbal.snapshot(), record=record)
+                    framing=framing, servo=servo, sharpness=sharpness, system=self._system(bridge),
+                    gimbal=controller.snapshot(), record=record, live_state=live_state,
+                    standby_supported=True, bridge_connected=connected)
 
     def status(self):
         gimbal = self.gimbal.snapshot()
-        recording = (self.bridge.connected() and self.bridge.latest.get("record", {}).get("active", False)
-                     if self.bridge else self.mock_record_started is not None)
+        bridge, live_state = self.bridge, self.live_state
+        connected = live_state == "LIVE" and bool(bridge and bridge.connected())
+        recording = (live_state == "LIVE" and (connected or self.mode == "mock")
+                     and self.record_started is not None)
         return dict(mode=self.mode, uptime_s=time.monotonic() - self.start, recording=recording,
                     armed=gimbal["armed"], gimbal_state=gimbal["state"], epoch=gimbal["epoch"],
-                    bridge_connected=bool(self.bridge and self.bridge.connected()))
+                    live_state=live_state, standby_supported=True, bridge_connected=connected)
 
     def select_subject(self, body, stamp):
         track_id = body.get("track_id")
@@ -245,61 +448,106 @@ class Studio:
                 raise ControlError(400, "x and y must be normalized coordinates")
             fields = {"x": x, "y": y}
         with self.subject_lock:
+            if self.live_state != "LIVE" or self.stop_requested:
+                raise ControlError(409, "live media is in standby")
+            if stamp <= self.live_barrier_ns:
+                raise ControlError(409, "stale live session request")
             if stamp <= self.subject_barrier:
                 raise ControlError(409, "stale subject selection")
+            self.gimbal.cancel_follow(stamp)
             self.subject_barrier = stamp
             self.subject_generation += 1
             generation = self.subject_generation
-            if self.bridge:
-                if not self.bridge.ready():
+            self.subject_id = None
+            self.subject_epoch = None
+            bridge = self.bridge
+            if bridge:
+                if not bridge.ready():
                     raise ControlError(503, "camera is unavailable")
-                self.subject_id = None
-                command_id = self.bridge.send("select", fields)
+                command_id = bridge.send("select", fields)
             else:
-                matches = [track["track_id"] for track in self._mock_tracks()
+                _, tracks, _, _, _ = self._mock_observation(time.perf_counter_ns(), self.gimbal.feedback)
+                matches = [track["track_id"] for track in tracks
                            if (track["track_id"] == track_id if track_id is not None else hit(track, x, y))]
                 if len(matches) != 1:
                     raise ControlError(409, "no unique visible subject")
                 self.subject_id = matches[0]
                 return {"subject_id": self.subject_id}
-        result = self.bridge.wait(command_id)
+        result = bridge.wait(command_id)
         with self.subject_lock:
             if generation != self.subject_generation:
                 raise ControlError(409, "subject selection was revoked")
+            self.subject_epoch = result["subject_epoch"]
             self.subject_id = result["subject_id"]
             return {"subject_id": self.subject_id}
 
     def cancel(self):
         with self.subject_lock:
-            self.subject_barrier = time.perf_counter_ns()
+            now = time.perf_counter_ns()
+            self.gimbal.cancel_follow(now)
+            self.subject_barrier = now
             self.subject_generation += 1
             self.subject_id = None
-            if self.bridge:
+            self.subject_epoch = None
+            bridge = self.bridge
+            if bridge:
                 try:
-                    self.bridge.send("cancel", reply=False)
+                    bridge.send("cancel", reply=False)
                 except ControlError as exc:
                     return False, str(exc)
             return True, None
 
-    def record(self, active):
+    def record(self, active, stamp=None):
         with self.record_lock:
-            if self.bridge:
-                ident = self.bridge.send("record_start" if active else "record_stop")
-                result = self.bridge.wait(ident, timeout=5)
-                return {key: value for key, value in result.items() if key not in ("type", "id", "ok")}
-            if active and self.mock_record_started is None:
-                self.mock_record_started = time.monotonic()
+            if active and (self.live_state != "LIVE" or self.stop_requested
+                           or stamp is not None and stamp <= self.live_barrier_ns):
+                raise ControlError(409, "live media is in standby or the session has changed")
+            bridge = self.bridge
+            if bridge:
+                ident = bridge.send("record_start" if active else "record_stop")
+                result = bridge.wait(ident, timeout=5)
+                if result["recording"]:
+                    if self.record_started is None:
+                        self.record_started = time.monotonic()
+                else:
+                    self.record_started = None
+                return {key: value for key, value in result.items()
+                        if key not in ("type", "id", "ok", "subject_epoch")}
+            if active and self.record_started is None:
+                self.record_started = time.monotonic()
             if not active:
-                self.mock_record_started = None
+                self.record_started = None
             return dict(recording=active, simulated=True)
 
+    def recordings(self):
+        if self.live_state != "LIVE" or self.record_dir is None:
+            return []
+        items = []
+        try:
+            for path in self.record_dir.iterdir():
+                if path.suffix != ".h264":
+                    continue
+                try:
+                    info = path.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    items.append(dict(name=path.name, bytes=info.st_size, mtime_s=info.st_mtime))
+        except OSError:
+            return []
+        return sorted(items, key=lambda item: (item["mtime_s"], item["name"]), reverse=True)[:20]
+
     def _mock_image(self):
+        _, tracks, _, _, _ = self._mock_observation(time.perf_counter_ns(), self.gimbal.feedback)
         return [(int(t["x1"] * 640), int(t["y1"] * 360), int(t["x2"] * 640), int(t["y2"] * 360))
-                for t in self._mock_tracks()]
+                for t in tracks]
 
     def jpeg(self):
-        if self.bridge:
-            return self.bridge.jpeg()
+        if self.live_state != "LIVE" or self.stop_requested:
+            return None
+        if self.mode == "x5":
+            bridge = self.bridge
+            return bridge.jpeg() if bridge else None
         try:
             from PIL import Image, ImageDraw
         except ImportError:
@@ -323,10 +571,12 @@ class Studio:
             return output.getvalue()
 
     def snapshot(self):
+        if self.live_state != "LIVE" or self.stop_requested:
+            raise ControlError(409, "live media is in standby")
         jpeg = self.jpeg()
         if jpeg:
             return "image/jpeg", jpeg
-        if self.bridge:
+        if self.mode == "x5":
             raise ControlError(503, "waiting for a live JPEG frame")
         shapes = "".join(f'<rect x="{x1}" y="{y1}" width="{x2-x1}" height="{y2-y1}" rx="23" fill="#69684f"/>'
                          for x1, y1, x2, y2 in self._mock_image())
@@ -336,6 +586,23 @@ class Studio:
                                  '<path fill="#292e35" d="M0 285h640v75H0z"/>' + shapes + '</svg>').encode()
 
     def post(self, path, body, stamp):
+        if path == "/api/live/start":
+            return self.start_live()
+        if path == "/api/live/stop":
+            return self.stop_live()
+        if path == "/api/subject/select":
+            return self.select_subject(body, stamp)
+        if path in ("/api/record/start", "/api/record/stop"):
+            return self.record(path.endswith("/start"), stamp)
+        with self.lifecycle:
+            return self.control(path, body, stamp)
+
+    def control(self, path, body, stamp):
+        if path in ("/api/gimbal/arm", "/api/gimbal/jog", "/api/gimbal/follow", "/api/gimbal/recenter"):
+            if self.live_state != "LIVE":
+                raise ControlError(403, "live media is in standby")
+            if stamp <= self.live_barrier_ns:
+                raise ControlError(409, "stale live session request")
         if path == "/api/gimbal/arm":
             self.gimbal.arm(body.get("confirm"), stamp, body.get("epoch"))
         elif path in ("/api/gimbal/disarm", "/api/gimbal/estop", "/api/subject/cancel"):
@@ -359,18 +626,20 @@ class Studio:
             return {"yaw_dps": yaw, "pitch_dps": pitch, **self.status()}
         elif path == "/api/gimbal/recenter":
             self.gimbal.recenter(stamp, body.get("epoch"))
-        elif path == "/api/subject/select":
-            return self.select_subject(body, stamp)
-        elif path in ("/api/record/start", "/api/record/stop"):
-            return self.record(path.endswith("/start"))
+        elif path == "/api/gimbal/follow":
+            with self.subject_lock:
+                if body.get("enable") is True and stamp <= self.subject_barrier:
+                    raise ControlError(409, "stale follow request")
+                self.gimbal.follow(body.get("enable"), epoch=body.get("epoch"),
+                                   sequence=body.get("sequence"), received_ns=stamp)
         else:
             raise ControlError(404, "unknown endpoint")
         return self.status()
 
     def close(self):
-        self.gimbal.close()
-        if self.bridge:
-            self.bridge.close()
+        with self.lifecycle:
+            self.closed = True
+            self.stop_live()
 
 
 class StudioHandler(BaseHTTPRequestHandler):
@@ -415,16 +684,17 @@ class StudioHandler(BaseHTTPRequestHandler):
         if not self.server.streams.acquire(blocking=False):
             raise ControlError(503, "MJPEG stream capacity reached")
         try:
+            controller = studio.gimbal
             frame = studio.jpeg()
             if not frame:
                 raise ControlError(503, "MJPEG unavailable; use the Canvas preview")
             self.send_response(200)
             self._headers("multipart/x-mixed-replace; boundary=frame")
             self.end_headers()
-            while frame is not None and not studio.gimbal.stopping.is_set():
+            while frame is not None and not controller.stopping.is_set():
                 self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
                                  + str(len(frame)).encode() + b"\r\n\r\n" + frame + b"\r\n")
-                if studio.gimbal.stopping.wait(0.10):
+                if controller.stopping.wait(0.10):
                     break
                 frame = studio.jpeg()
             self.wfile.write(b"--frame--\r\n")
@@ -445,6 +715,8 @@ class StudioHandler(BaseHTTPRequestHandler):
                 self._json(200, studio.telemetry())
             elif path == "/api/milestones":
                 self._json(200, MILESTONES)
+            elif path == "/api/recordings":
+                self._json(200, studio.recordings())
             elif path == "/api/stream.mjpg":
                 self._stream(studio)
             elif path == "/api/snapshot":
@@ -464,17 +736,32 @@ class StudioHandler(BaseHTTPRequestHandler):
         try:
             self._check_origin()
             path = urlsplit(self.path).path
-            if path == "/api/gimbal/jog" and not self.server.studio.gimbal.snapshot()["armed"]:
+            studio = self.server.studio
+            raw_len = self.headers.get("Content-Length", "0")
+            try:
+                peek_len = int(raw_len)
+            except ValueError:
+                peek_len = -1
+            if 0 < peek_len <= 4096:
+                raw_body = self.rfile.read(peek_len)
+            else:
+                raw_body = b""
+            if studio.live_state == "STANDBY" and path in (
+                    "/api/gimbal/arm", "/api/gimbal/jog", "/api/gimbal/recenter", "/api/gimbal/follow"):
+                raise ControlError(403, "live media is in standby")
+            if path == "/api/record/start" and studio.live_state == "STANDBY":
+                raise ControlError(409, "live media is in standby")
+            if path == "/api/gimbal/jog" and not studio.gimbal.snapshot()["armed"]:
                 raise ControlError(403, "bench control is not armed")
-            length = int(self.headers.get("Content-Length", "0"))
+            length = peek_len
             if not 0 <= length <= 4096:
                 raise ControlError(400, "invalid JSON body length")
             if length and self.headers.get_content_type() != "application/json":
                 raise ControlError(415, "expected application/json")
-            body = json.loads(self.rfile.read(length)) if length else {}
+            body = json.loads(raw_body) if length else {}
             if not isinstance(body, dict):
                 raise ControlError(400, "expected a JSON object")
-            self._json(200, self.server.studio.post(path, body, stamp))
+            self._json(200, studio.post(path, body, stamp))
         except ControlError as exc:
             self._json(exc.status, {"error": str(exc)})
         except (ValueError, RecursionError):
@@ -500,6 +787,7 @@ def main(argv=None):
     parser.add_argument("--record-dir", type=Path)
     parser.add_argument("--model", type=Path)
     parser.add_argument("--no-bpu", action="store_true")
+    parser.add_argument("--standby", action="store_true", help="serve the website without opening live hardware")
     args = parser.parse_args(argv)
     if args.mode == "x5" and (not sys.platform.startswith("linux") or not args.bridge or not args.record_dir):
         parser.error("X5 mode requires Linux, --bridge and --record-dir")
@@ -510,32 +798,28 @@ def main(argv=None):
     signal.signal(signal.SIGTERM, stop)
     try:
         with StudioServer(args.port) as server, tempfile.TemporaryDirectory(prefix="pocket-studio-") as directory:
+            command = None
+            runtime = Path(directory)
+            record_dir = args.record_dir.resolve() if args.record_dir else None
             if args.mode == "x5":
-                record_dir = args.record_dir.resolve()
-                record_dir.mkdir(parents=True, exist_ok=True)
-                runtime = Path(directory)
                 command = [str(args.bridge.resolve()), "--runtime-dir", directory, "--record-dir", str(record_dir)]
                 if args.no_bpu:
                     command.append("--no-bpu")
                 if args.model:
                     command.extend(("--model", str(args.model.resolve())))
-                port = SerialPort()
-                try:
-                    bridge = Bridge(command, runtime)
-                except BaseException:
-                    port.close()
-                    raise
-                server.studio = Studio(bridge, port, record_dir)
-            else:
-                server.studio = Studio()
+            server.studio = Studio(mode=args.mode, record_dir=record_dir, standby=args.standby,
+                                   bridge_command=command, runtime=runtime)
             try:
                 print(f"Pocket Studio ({args.mode}) http://localhost:{server.server_port}", flush=True)
                 server.serve_forever()
             finally:
                 server.studio.close()
+            if server.studio.last_stop_error:
+                print(f"Pocket Studio shutdown warning: {server.studio.last_stop_error}", file=sys.stderr)
+                return 1
     except KeyboardInterrupt:
         return 0
-    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+    except (ControlError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"Pocket Studio: {exc}", file=sys.stderr)
         return 1
     return 0

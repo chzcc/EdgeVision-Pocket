@@ -1,5 +1,7 @@
+#include "calibration/camera_model.hpp"
 #include "common/latest_slot.hpp"
 #include "composition/framing_anchor.hpp"
+#include "control/visual_servo.hpp"
 #include "inference/bpu_yolo.hpp"
 #include "media/x5_camera.hpp"
 #include "quality/sharpness.hpp"
@@ -45,6 +47,10 @@ constexpr int width = inference::yolo_width;
 constexpr int height = inference::yolo_height;
 constexpr std::uint64_t fresh_ns = 150'000'000;
 constexpr std::uint64_t telemetry_ns = 100'000'000;
+constexpr char calibration_id[] = "nominal_imx415_fl28_640x360";
+// FL2.8 and the IMX415 1.45 um pixel pitch, scaled from 3840 px to 640 px.
+constexpr double nominal_focal_px = 322.0;
+static_assert(width == 640 && height == 360);
 std::atomic<bool> interrupted{false};
 static_assert(std::atomic<bool>::is_always_lock_free);
 
@@ -54,6 +60,25 @@ std::uint64_t now_ns() {
     timespec stamp{};
     if (clock_gettime(CLOCK_MONOTONIC, &stamp) != 0) throw std::runtime_error("clock_gettime failed");
     return static_cast<std::uint64_t>(stamp.tv_sec) * 1'000'000'000 + stamp.tv_nsec;
+}
+
+control::ServoConfig servo_config() {
+    control::ServoConfig config;
+    config.max_rate_ddeg_s = 60;
+    config.expected_calibration_id = calibration_id;
+    return config;
+}
+
+const char* servo_status(control::ServoStatus status) {
+    switch (status) {
+        case control::ServoStatus::Active: return "active";
+        case control::ServoStatus::InDeadzone: return "in_deadzone";
+        case control::ServoStatus::HoldUncalibrated: return "hold_uncalibrated";
+        case control::ServoStatus::HoldCalibMismatch: return "hold_calib_mismatch";
+        case control::ServoStatus::HoldStale: return "hold_stale";
+        case control::ServoStatus::HoldInvalidInput: return "hold_invalid_input";
+    }
+    return "hold_invalid_input";
 }
 
 struct Options {
@@ -325,7 +350,8 @@ public:
         selector_.reset_session(session_);
     }
 
-    void process(FramePtr frame) {
+    bool process(FramePtr frame) {
+        const bool had_subject = selector_.current_observation().has_value();
         frame_ = std::move(frame);
         const auto view = inference::packed_yolo_frame(frame_->nv12.data(), frame_->nv12.size());
         if (detector_) {
@@ -354,6 +380,7 @@ public:
             roi = {x, y, static_cast<int>(box.x2) - x, static_cast<int>(box.y2) - y};
         }
         sharpness_ = quality::SharpnessEvaluator::evaluate_y_plane(view.y.data, width, height, width, roi);
+        return had_subject && !selector_.current_observation();
     }
 
     void command(const std::string& line) {
@@ -369,7 +396,8 @@ public:
             else if (cmd == "record_stop") stop_recording();
             else throw std::invalid_argument("unknown media command");
             std::cout << "{\"type\":\"ack\",\"id\":" << id << ",\"ok\":true,\"recording\":"
-                      << recording_ << ",\"encoded\":" << record_stats_.encoded << ",\"subject_id\":";
+                      << recording_ << ",\"encoded\":" << record_stats_.encoded << ",\"subject_epoch\":"
+                      << selector_.epoch() << ",\"subject_id\":";
             subject_json(std::cout);
             std::cout << "}\n" << std::flush;
         } catch (const std::exception& error) {
@@ -398,7 +426,8 @@ public:
         std::ostringstream out;
         out << std::boolalpha << "{\"type\":\"telemetry\",\"camera\":{\"width\":" << width
             << ",\"height\":" << height << ",\"fresh\":" << fresh << ",\"capture_fps\":" << fps_
-            << ",\"frame_id\":" << (frame_ ? frame_->id : 0) << ",\"borrowed\":" << lease.borrowed
+            << ",\"frame_id\":" << (frame_ ? frame_->id : 0) << ",\"frame_pts_ns\":"
+            << (frame_ ? frame_->pts_ns : 0) << ",\"borrowed\":" << lease.borrowed
             << ",\"returned\":" << lease.returned << ",\"outstanding\":" << lease.outstanding
             << ",\"duplicate_returns\":" << lease.duplicate_returns << "},\"bpu\":{\"enabled\":"
             << (detector_ != nullptr) << ",\"bpu_ms\":" << infer_ms_ << "},\"tracks\":[";
@@ -411,13 +440,18 @@ public:
                 comma = ",";
             }
         }
-        const auto reference = composition::preset_reference_px(composition::FramingPreset::CenterEyeLine, width, height);
-        out << "],\"subject_id\":";
+        out << "],\"subject_epoch\":" << selector_.epoch() << ",\"subject_id\":";
         subject_json(out);
-        out << ",\"framing\":{\"reference_y\":" << reference.y / height << ",\"anchor\":";
+        out << ",\"framing\":{\"reference_y\":0.35,\"anchor\":";
         if (anchor_result_.valid) out << '[' << anchor_result_.anchor_px.x / width << ',' << anchor_result_.anchor_px.y / height << ']';
         else out << "null";
-        out << ",\"source\":\"bbox_baseline\"},\"sharpness\":{\"laplacian_var\":" << sharpness_.laplacian_var
+        out << ",\"source\":\"bbox_baseline\"},\"servo\":{\"status\":\"" << servo_status_
+            << "\",\"calibration_id\":\"" << calibration_id << "\",\"nominal\":true"
+            << ",\"yaw_err_deg\":" << servo_output_.yaw_err_deg
+            << ",\"pitch_err_deg\":" << servo_output_.pitch_err_deg
+            << ",\"planned_yaw_dps\":" << servo_output_.rates.yaw / 10.0
+            << ",\"planned_pitch_dps\":" << servo_output_.rates.pitch / 10.0
+            << "},\"sharpness\":{\"laplacian_var\":" << sharpness_.laplacian_var
             << ",\"tenengrad_mean\":" << sharpness_.tenengrad_mean << ",\"contrast_std\":" << sharpness_.contrast_std
             << ",\"label\":" << json_string(sharpness_label()) << "},\"record\":{\"active\":" << recording_
             << ",\"encoded\":" << record_stats_.encoded << ",\"error\":" << json_string(record_stats_.error) << "}}\n";
@@ -442,19 +476,36 @@ private:
     }
 
     void update_subject() {
-        const auto update = selector_.update(session_, selector_.epoch(), frame_->pts_ns, now_ns(), tracks_);
+        const auto now = now_ns();
+        const auto update = selector_.update(session_, selector_.epoch(), frame_->pts_ns, now, tracks_);
         if (update.observation) {
             anchor_result_ = anchor_.update({}, update.observation->box, frame_->pts_ns);
         } else {
             anchor_.reset();
             anchor_result_ = {};
         }
+        if (anchor_result_.valid) {
+            const auto point = anchor_result_.anchor_px;
+            // Tracking uses raw ISP coordinates. Plan in the upright preview coordinates.
+            servo_output_ = servo_.compute(camera_model_, {width - point.x, height - point.y},
+                                           {320.0, 126.0}, frame_->pts_ns, now, 0.0, 1.0f);
+            servo_status_ = servo_status(servo_output_.status);
+        } else {
+            reset_servo();
+        }
+    }
+
+    void reset_servo() {
+        servo_.reset();
+        servo_output_ = {};
+        servo_status_ = "idle";
     }
 
     void cancel() {
         selector_.cancel();
         anchor_.reset();
         anchor_result_ = {};
+        reset_servo();
     }
 
     void select_subject(const Fields& fields) {
@@ -506,6 +557,12 @@ private:
     tracking::SubjectSelector selector_;
     composition::FramingAnchor anchor_{{composition::AnchorMode::BboxBaseline}};
     composition::AnchorResult anchor_result_{};
+    // A3/P1-C raw background shifts right/up for positive yaw/pitch, respectively.
+    const calibration::CameraModel camera_model_{
+        {width, height, nominal_focal_px, nominal_focal_px, 320.0, 180.0, {}, calibration_id}, {1, -1}};
+    control::VisualServo servo_{servo_config()};
+    control::ServoOutput servo_output_{};
+    const char* servo_status_ = "idle";
     quality::SharpnessMetrics sharpness_{};
     std::vector<tracking::TrackedObject> tracks_;
     std::array<std::uint8_t, inference::yolo_frame_bytes> upright_{};
@@ -559,9 +616,10 @@ int run(const Options& opts) {
             while (!interrupted.load(std::memory_order_relaxed) && !studio.quitting && !capture.failed.load() && std::cout) {
                 command_input(studio, pending);
                 if (studio.quitting) break;
-                if (auto frame = capture.frames.try_take()) studio.process(std::move(*frame));
+                bool subject_lost = false;
+                if (auto frame = capture.frames.try_take()) subject_lost = studio.process(std::move(*frame));
                 const auto now = now_ns();
-                if (now >= due) {
+                if (now >= due || subject_lost) {
                     studio.telemetry(now, capture.status());
                     due = now + telemetry_ns;
                 }
