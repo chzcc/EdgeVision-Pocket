@@ -76,6 +76,9 @@ target_compile_definitions(pocket_replay PRIVATE POCKET_PLATFORM="${POCKET_PLATF
 target_link_libraries(pocket_replay PRIVATE pocket_core)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(pocket_p7b_bench src/app/p7b_bench.cpp)
+    target_link_libraries(pocket_p7b_bench PRIVATE pocket_core pocket_tracking pocket_app_core util)
+
     add_executable(pocket_uart src/gimbal/uart_worker.cpp)
     target_link_libraries(pocket_uart PRIVATE pocket_core)
     if(POCKET_PLATFORM STREQUAL "x5" AND POCKET_SANITIZER STREQUAL "none")
@@ -109,6 +112,12 @@ if(POCKET_ENABLE_X5_SDK)
     target_include_directories(pocket_vision_bench SYSTEM PRIVATE "${x5_dnn_include}")
     target_link_libraries(pocket_vision_bench PRIVATE pocket_yolo_postprocess pocket_tracking
         pocket_x5_sensors "${x5_cam}" "${x5_vpf}" "${x5_hbmem}" "${x5_dnn}")
+
+    target_sources(pocket_p7b_bench PRIVATE src/media/x5_camera.cpp src/inference/bpu_yolo.cpp)
+    target_compile_definitions(pocket_p7b_bench PRIVATE POCKET_HAS_X5_SDK=1)
+    target_include_directories(pocket_p7b_bench SYSTEM PRIVATE "${x5_dnn_include}")
+    target_link_libraries(pocket_p7b_bench PRIVATE pocket_yolo_postprocess pocket_x5_sensors
+        "${x5_cam}" "${x5_vpf}" "${x5_hbmem}" "${x5_dnn}")
 
     add_executable(pocket_record_bench src/app/record_bench.cpp src/media/x5_camera.cpp
         src/inference/bpu_yolo.cpp src/record/vpu_recorder.cpp)
@@ -152,6 +161,33 @@ if(BUILD_TESTING)
 
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         find_package(Python3 COMPONENTS Interpreter REQUIRED)
+        add_test(NAME p7b_bench_smoke COMMAND "${Python3_EXECUTABLE}" -B -c [=[
+import csv
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+with tempfile.TemporaryDirectory(prefix='p7b-smoke-') as out:
+    bench = sys.argv[1]
+    ab = Path(out) / 'ab'
+    faults = Path(out) / 'faults'
+    subprocess.run([bench, '--mode', 'ab', '--duration', '2', '--rounds', '1',
+                    '--out', str(ab)], check=True)
+    subprocess.run([bench, '--mode', 'faults', '--trials', '2', '--out', str(faults)], check=True)
+    with (ab / 'latency.csv').open() as report:
+        rows = list(csv.DictReader(report))
+        assert len(rows) == 4 and all(int(row['frames_produced']) == 60 and
+            int(row['frames_processed']) > 0 and int(row['tx_frames']) > 0 and
+            int(row['frames_produced']) == int(row['frames_processed']) +
+            int(row['overwritten_or_dropped']) + int(row['in_flight_remaining']) for row in rows), rows
+    with (faults / 'fault.csv').open() as report:
+        rows = list(csv.DictReader(report))
+        assert len(rows) == 12 and all(row['passed'] == '1' and row['post_revoke_nonzero'] == '0'
+            and row['recovered_state'] == 'OBSERVE' for row in rows), rows
+]=] $<TARGET_FILE:pocket_p7b_bench>)
+        set_tests_properties(p7b_bench_smoke PROPERTIES TIMEOUT 45)
+
         add_executable(test_gate tests/pty/test_gate.cpp)
         target_link_libraries(test_gate PRIVATE pocket_core)
         add_test(NAME gate COMMAND test_gate)
