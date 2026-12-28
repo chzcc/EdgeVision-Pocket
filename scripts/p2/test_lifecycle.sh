@@ -39,7 +39,21 @@ def rows(path):
         return list(csv.DictReader(file, strict=True))
 
 
-def supervise(child, directory, case):
+def snapshot(log, label):
+    flow = Path('/sys/class/vps/flow')
+    interrupts = {}
+    print(label, time.monotonic_ns(), file=log)
+    for line in Path('/proc/interrupts').read_text().splitlines():
+        fields = line.split()
+        if fields and fields[-1] in ('isp', 'isp_mi', 'isp_fe', 'vse'):
+            print(line, file=log)
+            interrupts[fields[-1]] = sum(int(value) for value in fields[1:] if value.isdigit())
+    for name in ('fps_stats', 'fmgr_stats', 'path_stat'):
+        print(name, (flow / name).read_text(), file=log)
+    return interrupts
+
+
+def supervise(child, directory, case, board):
     deadline = time.monotonic() + 20
     started = None
     sent = False
@@ -48,14 +62,16 @@ def supervise(child, directory, case):
             return 'interrupted'
         if time.monotonic() >= deadline:
             return 'timeout'
-        if case == 'sigterm' and not sent:
+        if case != 'fail-vin' and started is None:
             log = directory / 'lifecycle.csv'
-            if started is None and log.exists():
+            if log.exists() and log.stat().st_size:
                 if any(event['stage'] == 'preview_start' and event['rc'] == '0' for event in rows(log)):
                     started = time.monotonic()
-            if started is not None and time.monotonic() - started >= 1:
-                child.terminate()
-                sent = True
+                    time.sleep(0.4)
+                    snapshot(board, 'capture')
+        if case == 'sigterm' and not sent and started is not None and time.monotonic() - started >= 1:
+            child.terminate()
+            sent = True
         time.sleep(0.05)
     return 'term_not_sent' if case == 'sigterm' and not sent else ''
 
@@ -69,6 +85,9 @@ def verify(directory, case, expected):
     else:
         tail = [('flow_start', '0'), ('preview_start', '0'), ('flow_pause', '0'),
                 ('flow_stop_begin', '0'), ('flow_stop', '0')]
+        if not soft:
+            tail += [('unbind_isp_vse', '0'), ('unbind_vin_isp', '0')]
+        tail.append(('detach_camera', '0'))
         if soft:
             tail += [('vse_stop', '0'), ('vse_close', 'void')]
         else:
@@ -118,11 +137,12 @@ def run(case, expected):
         env['P2_FAIL_AFTER'] = 'vin'
     child = None
     reason = ''
-    with (directory / 'source.log').open('xb') as log:
+    with (directory / 'source.log').open('xb') as log, (directory / 'board.log').open('x') as board:
+        before = snapshot(board, 'before')
         try:
             child = subprocess.Popen([source, '-s', '11'], cwd=directory, env=env,
                                      stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
-            reason = supervise(child, directory, case)
+            reason = supervise(child, directory, case, board)
         except (OSError, csv.Error, KeyError) as error:
             print(error, file=sys.stderr)
             reason = 'launch_or_monitor'
@@ -138,6 +158,10 @@ def run(case, expected):
             # Each directory was created exclusively for this invocation.
             for image in directory.glob('*.nv12'):
                 image.unlink()
+            after = snapshot(board, 'after')
+            print('delta', {key: after[key] - before[key] for key in before}, file=board)
+            board.flush()
+            subprocess.run(['dmesg'], stdout=board, stderr=board)
     actual = child.returncode if child is not None else 'not_started'
     if not reason and actual != expected:
         reason = 'exit_code'
@@ -161,10 +185,15 @@ with Path('lifecycle.tsv').open('x', encoding='utf-8') as output:
     for case, expected in cases:
         if interrupted:
             break
+        if completed:
+            # Allow the IMX415 power cycle to settle between independent processes.
+            time.sleep(1)
         actual, reason = run(case, expected)
         completed += 1
         passed += not reason
         emit(case, expected, actual, 'FAIL' if reason else 'PASS', reason or '-')
+        if reason:
+            break
     status = 128 + interrupted if interrupted else int(passed != len(cases))
     emit('summary', 0, status, 'FAIL' if status else 'PASS',
          f'passed={passed} failed={completed - passed} skipped={len(cases) - completed}')

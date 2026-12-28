@@ -91,6 +91,7 @@ typedef struct {
     pipe_contex_t pipe;
     bool mem_open, camera_open, vin_open, isp_open, vse_open, flow_open, flow_started;
     bool soft_isp, input_allocated, vse_started;
+    bool vin_bound, isp_bound, camera_attached;
     hbn_vnode_image_t input;
     Branch vin;
     FILE *vin_log;
@@ -241,14 +242,20 @@ static bool open_pipeline(Pipeline *pipeline, const Branch *branches, bool injec
         rc = hbn_vnode_start(pipe->vse_node_handle);
         pipeline->vse_started = rc == 0;
         if (lifecycle(events, "vse_start", rc)) return false;
-    } else if (lifecycle(events, "flow_add_isp", hbn_vflow_add_vnode(pipe->vflow_fd, pipe->isp_node_handle)) ||
-               lifecycle(events, "flow_add_vse", hbn_vflow_add_vnode(pipe->vflow_fd, pipe->vse_node_handle)) ||
-               lifecycle(events, "vin_to_isp", hbn_vflow_bind_vnode(pipe->vflow_fd, pipe->vin_node_handle, 0,
-                                                                   pipe->isp_node_handle, 0)) ||
-               lifecycle(events, "isp_to_vse", hbn_vflow_bind_vnode(pipe->vflow_fd, pipe->isp_node_handle, 0,
-                                                                   pipe->vse_node_handle, 0))) return false;
-    if (lifecycle(events, "attach_camera", hbn_camera_attach_to_vin(pipe->cam_fd, pipe->vin_node_handle)) ||
-        stop_signal) return false;
+    } else {
+        if (lifecycle(events, "flow_add_isp", hbn_vflow_add_vnode(pipe->vflow_fd, pipe->isp_node_handle)) ||
+            lifecycle(events, "flow_add_vse", hbn_vflow_add_vnode(pipe->vflow_fd, pipe->vse_node_handle)))
+            return false;
+        rc = hbn_vflow_bind_vnode(pipe->vflow_fd, pipe->vin_node_handle, 0, pipe->isp_node_handle, 0);
+        pipeline->vin_bound = rc == 0;
+        if (lifecycle(events, "vin_to_isp", rc)) return false;
+        rc = hbn_vflow_bind_vnode(pipe->vflow_fd, pipe->isp_node_handle, 0, pipe->vse_node_handle, 0);
+        pipeline->isp_bound = rc == 0;
+        if (lifecycle(events, "isp_to_vse", rc)) return false;
+    }
+    rc = hbn_camera_attach_to_vin(pipe->cam_fd, pipe->vin_node_handle);
+    pipeline->camera_attached = rc == 0;
+    if (lifecycle(events, "attach_camera", rc) || stop_signal) return false;
     rc = hbn_vflow_start(pipe->vflow_fd);
     pipeline->flow_started = rc == 0;
     return lifecycle(events, "flow_start", rc) == 0;
@@ -268,6 +275,14 @@ static bool close_pipeline(Pipeline *pipeline) {
         ok &= lifecycle(events, "flow_stop_begin", 0) == 0;
         ok &= lifecycle(events, "flow_stop", hbn_vflow_stop(pipe->vflow_fd)) == 0;
     }
+    if (pipeline->isp_bound)
+        ok &= lifecycle(events, "unbind_isp_vse", hbn_vflow_unbind_vnode(
+            pipe->vflow_fd, pipe->isp_node_handle, 0, pipe->vse_node_handle, 0)) == 0;
+    if (pipeline->vin_bound)
+        ok &= lifecycle(events, "unbind_vin_isp", hbn_vflow_unbind_vnode(
+            pipe->vflow_fd, pipe->vin_node_handle, 0, pipe->isp_node_handle, 0)) == 0;
+    if (pipeline->camera_attached)
+        ok &= lifecycle(events, "detach_camera", hbn_camera_detach_from_vin(pipe->cam_fd)) == 0;
     if (pipeline->vse_started)
         ok &= lifecycle(events, "vse_stop", hbn_vnode_stop(pipe->vse_node_handle)) == 0;
     /* These SDK functions return void. Log completion of the call, without a status code. */

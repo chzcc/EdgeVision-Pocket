@@ -38,7 +38,7 @@ echo "$build"
 
 X5 开机后先执行 `systemctl is-active cam-service.service`。本机出现过 SSH 已连接而相机服务尚未启动的情况。等输出 active，确认相机空闲，再运行下列相机命令。若仍无帧，先从结果目录中的 capture.log、lifecycle.csv 和 pool.csv 判断卡在 ISP 初始化还是开流后的取帧。排障记录见 P2-B-002 和 P2-B-003。
 
-复测资源释放时，在 X5 的空目录中运行以下命令。需要部署同一版本的 test_lifecycle.sh，允许它独占相机约 70 秒。验证第 1 项失败注入、第 2 项 SIGTERM 和后续 10 个有效采集轮次。lifecycle.tsv 应记录 12 项通过。
+复测资源释放时，在 X5 的空目录中运行以下命令。部署同一版本的 test_lifecycle.sh，预留约 90 秒独占相机。验证第 1 项失败注入、第 2 项 SIGTERM 和后续 10 个有效采集轮次。lifecycle.tsv 应记录 12 项通过。
 
 ```bash
 umask 077
@@ -48,7 +48,11 @@ bash "$src/test_lifecycle.sh" "$build/source"
 python3 -B "$src/audit_lifecycle.py" "$work" >checked.json
 ```
 
-本版先检查 cam-service 已就绪。每轮关闭时先回收应用持有的帧、等待预览线程结束，调用 hbn_vflow_pause，成功后留出 160 ms，再调用 hbn_vflow_stop。等待时间约为本机 30 FPS 下的 5 个帧周期，是本次实测参数。查看 lifecycle.csv 中的 flow_pause、flow_stop_begin 和 flow_stop 可核对调用顺序与耗时。暂停失败时仍执行清理并记录错误。测试脚本逐轮启动新的采集进程，不复用上轮的相机句柄。
+每轮关闭时先归还帧并等待预览线程退出。hbn_vflow_pause 成功后等待 160 ms，再调用 hbn_vflow_stop。硬件 ISP 按 ISP→VSE、VIN→ISP 的顺序解绑，随后解除 camera 与 VIN 的连接。软件 ISP 只需解除相机连接，再停止独立 VSE。初始化中途失败时只清理已成功建立的连接。每个调用的返回码或 void 标记写入 lifecycle.csv。
+
+测试脚本逐轮启动新进程，遇到失败即停止。轮间等待 1 秒，给 IMX415 留出重新上电的时间。若 attach_camera 返回 -217，按 HB_CAM_SENSOR_POWERON_FAIL 检查传感器初始化。board.log 记录开流前、预览启动后和退出后的中断及队列状态，以及每轮中断增量和 dmesg。checked.json 中的 first_frame_ms 从 flow_start 成功到分支首帧接收计时。首帧前短暂出现 -43 时，结合两路帧数和中断增量判断是否持续无帧。
+
+现有 audit_capture.py 的关闭顺序检查要求 flow_stop 后直接关闭节点，新增解绑和 detach 会触发该检查。复核时用 audit_lifecycle.py 检查新顺序，并核对采集审计中的帧计数、配对与借还记录。
 
 独立审计会读取每轮的 frames.csv、pool.csv、lifecycle.csv 和总表。检查 checked.json 中 ok 为 true，rounds_passed 为 10，两路有效帧非零且借还相等。原始失败批次也可以用同一命令复算。
 

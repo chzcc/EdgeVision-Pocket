@@ -50,13 +50,15 @@ def check_events(directory, case, soft, errors):
         required += ["input_alloc", "input_layout", "vse_open", "vse_attr", "vse_input",
                      "vse_output_0", "vse_pool_0", "vse_output_1", "vse_pool_1", "flow_open",
                      "flow_add_vin", "vse_start", "attach_camera", "flow_start", "preview_start",
-                     "flow_pause", "flow_stop_begin", "flow_stop", "vse_stop", "vse_close",
+                     "flow_pause", "flow_stop_begin", "flow_stop", "detach_camera", "vse_stop", "vse_close",
                      "vin_close", "camera_close", "flow_close", "input_free", "memory_close", "exit"]
         if any(stage in stages for stage in ("isp_init", "isp_close", "flow_add_isp", "vin_to_isp", "isp_to_vse")):
             errors.append("hardware ISP events in software ISP lifecycle")
     else:
         pause = ["flow_pause", "flow_stop_begin"] if {"flow_pause", "flow_stop_begin"}.intersection(stages) else []
-        required += ["isp_init", "vse_open", "flow_open", "flow_start", "preview_start", *pause, "flow_stop",
+        required += ["isp_init", "vse_open", "flow_open", "vin_to_isp", "isp_to_vse", "attach_camera",
+                     "flow_start", "preview_start", *pause, "flow_stop", "unbind_isp_vse",
+                     "unbind_vin_isp", "detach_camera",
                      "vse_close", "isp_close", "vin_close", "camera_close", "flow_close", "memory_close", "exit"]
     if ([stage for stage in stages if stage in required] != required or stages[-1:] != ["exit"]
             or any(b < a for a, b in zip(times, times[1:]))
@@ -102,6 +104,8 @@ def check_branch(name, records, pool, timestamps, empty, errors):
             break
         if row["valid"] == "1" and row["release_rc"] == "0":
             last = release
+    values["first_frame_ms"] = (round((int(records[0]["rx_ns"]) - timestamps["flow_start"]) / 1e6, 6)
+                                if records and "flow_start" in timestamps else None)
     values["last_release_to_flow_stop_ms"] = round((stop - last) / 1e6, 6) if last and stop else None
     return values
 
