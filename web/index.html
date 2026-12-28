@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>EdgeVision Pocket Studio</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="EdgeVision Pocket Studio 首页"><span class="brand-icon" aria-hidden="true"></span><span>EdgeVision <strong>Pocket Studio</strong></span></a>
+    <nav aria-label="Studio 页面" role="tablist">
+      <button type="button" id="live-tab" role="tab" aria-selected="true" aria-controls="live">实时控制台 <small>Live Console</small></button>
+      <button type="button" id="showcase-tab" role="tab" aria-selected="false" aria-controls="showcase" tabindex="-1">阶段成果 <small>Stage Showcase</small></button>
+    </nav>
+    <span id="mode" class="mode">连接中</span>
+  </header>
+  <main>
+    <section id="live" role="tabpanel" aria-labelledby="live-tab">
+      <div class="page-heading">
+        <div><h1>实时控制台</h1><p id="connection">正在读取本地遥测</p></div>
+        <button type="button" id="estop" class="danger"><span aria-hidden="true">■</span> E-STOP 急停 <kbd>Esc</kbd></button>
+      </div>
+      <div class="console-grid">
+        <section class="panel monitor" aria-labelledby="preview-title">
+          <div class="panel-bar">
+            <div><h2 id="preview-title">相机预览</h2><span class="muted mono" id="resolution">640 × 360</span></div>
+            <label class="toggle"><input type="checkbox" id="rotate"> 180° 翻转</label>
+          </div>
+          <div class="viewfinder" id="viewfinder">
+            <img id="stream" alt="X5 相机实时画面" hidden>
+            <canvas id="scene" width="640" height="360" aria-label="相机视野"></canvas>
+            <canvas id="hud" width="640" height="360" aria-label="点选人体框锁定主角"></canvas>
+            <span id="view-mode" class="view-label">等待遥测</span>
+            <span id="view-subject" class="view-label subject">未锁定</span>
+          </div>
+          <div class="monitor-bar">
+            <div class="actions">
+              <button type="button" id="record"><span class="record-dot" aria-hidden="true"></span><span id="record-label">开始录像</span></button>
+              <button type="button" id="snapshot">抓拍</button>
+              <label for="subject-track" class="screen-reader">可选主角</label>
+              <select id="subject-track" aria-label="点选主角"><option value="">选择主角</option></select>
+              <button type="button" id="cancel">取消跟踪</button>
+            </div>
+            <span class="muted mono" id="sharpness">Y 清晰度 —</span>
+          </div>
+        </section>
+        <section class="panel gimbal" aria-labelledby="gimbal-title">
+          <div class="panel-bar"><h2 id="gimbal-title">台架云台</h2><span id="gimbal-state" class="state mono">OBSERVE</span></div>
+          <div class="gimbal-body">
+            <div class="axis">
+              <div><span>偏航 <small>mtr_yaw</small></span><output id="yaw-angle">—</output></div>
+              <meter id="yaw-limit" min="-25" max="25" low="-22" high="22" optimum="0" value="0" aria-label="偏航编码器软限位"></meter>
+              <div class="axis-labels"><span>−25°</span><span>0°</span><span>+25°</span></div>
+            </div>
+            <div class="axis">
+              <div><span>俯仰 <small>mtr_pitch</small></span><output id="pitch-angle">—</output></div>
+              <meter id="pitch-limit" min="-15" max="15" low="-13" high="13" optimum="0" value="0" aria-label="俯仰编码器软限位"></meter>
+              <div class="axis-labels"><span>−15°</span><span>0°</span><span>+15°</span></div>
+            </div>
+            <div class="dpad-row">
+              <div class="dpad" aria-label="按住移动，松开归零">
+                <button type="button" class="up" data-yaw="0" data-pitch="1" aria-label="俯仰正向" disabled>↑</button>
+                <button type="button" class="left" data-yaw="-1" data-pitch="0" aria-label="偏航负向" disabled>←</button>
+                <span class="dpad-center" aria-hidden="true">●</span>
+                <button type="button" class="right" data-yaw="1" data-pitch="0" aria-label="偏航正向" disabled>→</button>
+                <button type="button" class="down" data-yaw="0" data-pitch="-1" aria-label="俯仰负向" disabled>↓</button>
+              </div>
+              <div class="arm-actions">
+                <label class="speed">点动速度 <select id="speed"><option>2</option><option selected>4</option><option>6</option></select> °/s</label>
+                <button type="button" id="arm" class="accent" disabled>解锁台架</button>
+                <button type="button" id="recenter" disabled>偏航回中 0°</button>
+              </div>
+            </div>
+            <p id="gimbal-note" class="muted" aria-live="polite">按住点动，松开归零。</p>
+            <dl class="attitude">
+              <div><dt>cam_roll</dt><dd id="cam-roll">—</dd></div>
+              <div><dt>cam_pitch</dt><dd id="cam-pitch">—</dd></div>
+              <div><dt>cam_yaw <span>只读</span></dt><dd id="cam-yaw">—</dd></div>
+            </dl>
+            <p class="muted yaw-note">IMU 绝对偏航存在漂移，不用于闭环。</p>
+          </div>
+        </section>
+      </div>
+      <p id="notice" class="notice" role="status"></p>
+      <div class="telemetry" id="telemetry" aria-label="系统与串口遥测"></div>
+    </section>
+    <section id="showcase" role="tabpanel" aria-labelledby="showcase-tab" hidden>
+      <div class="page-heading"><div><h1>阶段成果看板</h1><p>Stage A–D · P7-C 实机长稳</p></div></div>
+      <div id="milestones" class="milestones"></div>
+      <div id="charts" class="charts"></div>
+      <section class="panel architecture">
+        <div class="panel-bar"><h2>RK3588 → RDK X5</h2></div>
+        <table><thead><tr><th scope="col">工程演进</th><th scope="col">EdgeVision-RK</th><th scope="col">EdgeVision Pocket</th></tr></thead><tbody id="architecture"></tbody></table>
+      </section>
+      <section class="boundaries"><h2>验收边界</h2><div id="boundaries"></div></section>
+    </section>
+  </main>
+  <dialog id="arm-dialog" aria-labelledby="arm-title">
+    <h2 id="arm-title">确认解锁台架</h2><p>确认云台已固定，旋转范围内没有人员或障碍物。</p>
+    <form method="dialog" class="dialog-actions"><button value="cancel" autofocus>取消</button><button value="confirm" class="accent">确认解锁</button></form>
+  </dialog>
+  <dialog id="snapshot-dialog" aria-labelledby="snapshot-title">
+    <h2 id="snapshot-title">抓拍预览</h2><img id="snapshot-image" alt="当前抓拍图像">
+    <form method="dialog" class="dialog-actions"><button>关闭</button><a id="snapshot-download" class="button accent" download>下载抓拍</a></form>
+  </dialog>
+</body>
+</html>

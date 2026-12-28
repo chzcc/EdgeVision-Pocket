@@ -1,0 +1,381 @@
+"""Local XF(A5) bench control and its hardware-free simulation."""
+
+import binascii
+from collections import deque
+from dataclasses import asdict, dataclass
+import math
+import os
+from pathlib import Path
+import select
+import struct
+import subprocess
+import threading
+import time
+
+
+YAW_LIMIT, PITCH_LIMIT = 25.0, 15.0
+MAX_RATE = 8.0
+PERIOD_NS = 10_000_000
+DEAD_MAN_NS = 400_000_000
+RECENTER_NS = 6_000_000_000
+FEEDBACK_NS = 30_000_000
+PORT = "/dev/ttyS1"
+
+
+class ControlError(ValueError):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass(frozen=True)
+class Feedback:
+    cam_roll: float = 0.0
+    cam_pitch: float = 0.0
+    cam_yaw: float = 0.0
+    mtr_pitch: float = 0.0
+    mtr_yaw: float = 0.0
+    mode: int = 4
+    hw_err: int = 0
+    upright: bool = True
+    accepted: bool = True
+
+    @property
+    def safe(self):
+        return self.upright and self.accepted and self.mode == 4 and self.hw_err == 0
+
+
+def crc16(body):
+    return binascii.crc_hqx(body, 0).to_bytes(2, "big")
+
+
+def request_frame(yaw_dps=0.0, pitch_dps=0.0):
+    yaw = round(max(-MAX_RATE, min(MAX_RATE, yaw_dps)) * 10)
+    pitch = round(max(-MAX_RATE, min(MAX_RATE, pitch_dps)) * 10)
+    body = (b"\xa9\x5b\x00\x00" + struct.pack("<BhBhBh", 0x90, 0, 0x90, pitch,
+                                               0x90 if yaw or pitch else 0, yaw) + bytes(25))
+    return body + crc16(body)
+
+
+def decode_feedback(reply):
+    if (len(reply) != 26 or reply[:3] != b"\xb5\x9a\x26"
+            or crc16(reply[:-2]) != reply[-2:]):
+        raise ValueError("invalid XF(A5) feedback")
+    _, _, _, cam_roll, cam_pitch, cam_yaw, mtr_pitch, _, mtr_yaw = struct.unpack_from("<9h", reply, 6)
+    return Feedback(cam_roll / 100, cam_pitch / 100, cam_yaw / 100,
+                    mtr_pitch / 100, mtr_yaw / 100, (reply[4] >> 1) & 7, reply[3],
+                    bool(reply[4] & 1), (reply[5] & 7) != 2)
+
+
+class SerialPort:
+    """Exclusive, raw 115200 8N1 UART. The control worker owns all I/O."""
+
+    def __init__(self):
+        import fcntl
+        import termios
+
+        if subprocess.run(["fuser", PORT], timeout=3, capture_output=True).returncode != 1:
+            raise RuntimeError("could not verify UART1 is free")
+        cmdline = Path("/proc/cmdline").read_text().split()
+        if any(arg.split(",", 1)[0] == "console=ttyS1" for arg in cmdline):
+            raise RuntimeError("UART1 is configured as a kernel console")
+        getty = ["systemctl", "is-active", "--quiet", "serial-getty@ttyS1"]
+        if subprocess.run(getty, timeout=3, capture_output=True).returncode != 3:
+            raise RuntimeError("could not verify the UART1 serial getty is inactive")
+
+        fd = os.open(PORT, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.ioctl(fd, termios.TIOCEXCL)
+            owners = subprocess.run(["fuser", PORT], timeout=3, capture_output=True, text=True)
+            pids = owners.stdout.split()
+            if owners.returncode != 0 or pids != [str(os.getpid())]:
+                raise RuntimeError("UART1 ownership changed during open")
+            settings = termios.tcgetattr(fd)
+            settings[:6] = [0, 0, termios.CS8 | termios.CLOCAL | termios.CREAD, 0,
+                            termios.B115200, termios.B115200]
+            settings[6][termios.VMIN] = settings[6][termios.VTIME] = 0
+            termios.tcsetattr(fd, termios.TCSANOW, settings)
+            termios.tcflush(fd, termios.TCIOFLUSH)
+        except BaseException:
+            os.close(fd)
+            raise
+        self.fd = fd
+
+    def write(self, frame):
+        unexpected = select.select([self.fd], [], [], 0)[0] and os.read(self.fd, 256)
+        if unexpected and frame != request_frame():
+            raise OSError("unexpected UART bytes before request")
+        if os.write(self.fd, frame) != len(frame):
+            raise OSError("short UART write")
+        if unexpected:
+            raise OSError("unexpected UART bytes before hold")
+
+    def read(self):
+        deadline = time.monotonic() + 0.025
+        reply = bytearray()
+        while len(reply) < 26:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([self.fd], [], [], remaining)[0]:
+                raise OSError("UART feedback timeout")
+            block = os.read(self.fd, 26 - len(reply))
+            if not block:
+                raise OSError("UART disconnected")
+            reply.extend(block)
+        return decode_feedback(reply)
+
+    def close(self):
+        os.close(self.fd)
+
+
+class GimbalController:
+    def __init__(self, port=None, clock=time.perf_counter_ns, live_ready=lambda: True):
+        self.port, self.clock, self.live_ready = port, clock, live_ready
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.stopping = threading.Event()
+        self.worker = None
+        self.feedback = Feedback() if port is None else None
+        self.feedback_ns = clock() if port is None else None
+        self.state = "OBSERVE"
+        self.epoch = 0
+        self.barrier_ns = -1
+        self.last_request_ns = -1
+        self.last_sequence = -1
+        self.deadline_ns = 0
+        self.intent_epoch = None
+        self.rates = (0.0, 0.0)
+        self.output = self.rates
+        self.ctrl_hex = "90 90 00"
+        self.reason = ""
+        self.recenter_result = None
+        self.nonzero_cmds = self.sent = self.valid = 0
+        self.last_tick = None
+        self.intervals = deque(maxlen=600)
+
+    def _ready(self, now):
+        return (not self.stopping.is_set() and self.feedback is not None and self.feedback.safe
+                and (self.port is None or (self.feedback_ns is not None
+                     and now - self.feedback_ns < FEEDBACK_NS and self.live_ready())))
+
+    def _revoke(self, reason, now, result=None):
+        if self.state == "RECENTERING":
+            self.recenter_result = result or "cancelled"
+        self.state = "OBSERVE"
+        self.epoch += 1
+        self.barrier_ns = max(now, self.barrier_ns)
+        self.last_sequence = -1
+        self.intent_epoch = None
+        self.deadline_ns = 0
+        self.rates = self.output = (0.0, 0.0)
+        self.ctrl_hex = "90 90 00"
+        self.nonzero_cmds = 0
+        self.reason = reason
+
+    def disarm(self, reason="disarmed"):
+        with self.lock:
+            self._revoke(reason, self.clock())
+            self.wake.set()
+
+    def arm(self, confirm, received_ns=None, epoch=None):
+        if confirm is not True:
+            raise ControlError(400, "confirm must be true")
+        with self.lock:
+            now = self.clock()
+            if (received_ns is not None and received_ns <= self.barrier_ns
+                    or epoch is not None and epoch != self.epoch):
+                raise ControlError(409, "stale arm request")
+            if self.state != "OBSERVE" or not self._ready(now):
+                raise ControlError(409, "observe with valid feedback before arming")
+            self._revoke("", now)
+            self.state = "ARMED"
+
+    def jog(self, yaw, pitch, *, received_ns=None, epoch=None, sequence=None):
+        with self.lock:
+            if self.state != "ARMED":
+                raise ControlError(403, "bench control is not armed")
+            now = self.clock()
+            if self.intent_epoch == self.epoch and self.deadline_ns and now >= self.deadline_ns:
+                self._revoke("dead-man timeout", now)
+                self.wake.set()
+                raise ControlError(403, "dead-man timeout")
+            stamp = now if received_ns is None else received_ns
+            if (stamp <= max(self.barrier_ns, self.last_request_ns) or stamp > now
+                    or now - stamp >= DEAD_MAN_NS or (epoch is not None and epoch != self.epoch)
+                    or (sequence is not None and sequence <= self.last_sequence)):
+                raise ControlError(409, "stale jog request")
+            if any(type(rate) not in (int, float) or type(rate) is float and not math.isfinite(rate)
+                   for rate in (yaw, pitch)):
+                raise ControlError(400, "yaw_dps and pitch_dps must be finite numbers")
+            if (yaw != 0 or pitch != 0) and (epoch is None or sequence is None):
+                raise ControlError(409, "nonzero jog requires epoch and sequence")
+            if not self._ready(now):
+                self._revoke("feedback unavailable", now)
+                self.wake.set()
+                raise ControlError(403, "feedback unavailable")
+            self.last_request_ns = stamp
+            if sequence is not None:
+                self.last_sequence = sequence
+            rates = tuple(round(max(-MAX_RATE, min(MAX_RATE, rate)) * 10) / 10 for rate in (yaw, pitch))
+            if self._outward(rates):
+                self._revoke("encoder soft limit", now)
+                self.wake.set()
+                return self.rates
+            self.rates = rates
+            self.intent_epoch = self.epoch if any(rates) else None
+            self.deadline_ns = stamp + DEAD_MAN_NS if any(rates) else 0
+            if not any(rates):
+                self.output = rates
+                self.ctrl_hex = "90 90 00"
+                self.wake.set()
+            return rates
+
+    def recenter(self, received_ns=None, epoch=None):
+        with self.lock:
+            now = self.clock()
+            if self.state != "ARMED" or not self._ready(now):
+                raise ControlError(403, "bench control with valid feedback is required")
+            if (received_ns is not None and received_ns <= self.barrier_ns
+                    or epoch is not None and epoch != self.epoch):
+                raise ControlError(409, "stale recenter request")
+            if abs(self.feedback.mtr_yaw) > YAW_LIMIT or abs(self.feedback.mtr_pitch) > PITCH_LIMIT:
+                self._revoke("encoder soft limit", now)
+                self.wake.set()
+                raise ControlError(409, "encoder outside bench limits")
+            self._revoke("", now)
+            self.state = "RECENTERING"
+            self.recenter_result = "running"
+            self.deadline_ns = now + RECENTER_NS
+            self.wake.set()
+
+    def _outward(self, rates):
+        yaw, pitch = rates
+        # A3 yaw has positive encoder polarity; P1-C pitch has negative polarity.
+        return any(rate * angle > 0 and abs(angle) + abs(rate) * (FEEDBACK_NS / 1e9) >= limit
+                   for rate, angle, limit in ((yaw, self.feedback.mtr_yaw, YAW_LIMIT),
+                                              (-pitch, self.feedback.mtr_pitch, PITCH_LIMIT)))
+
+    def _command(self, now):
+        if self.state != "OBSERVE" and not self._ready(now):
+            self._revoke("feedback or bridge lost", now)
+        if self.state == "RECENTERING":
+            if now >= self.deadline_ns:
+                self._revoke("recenter timed out", now, "timeout")
+            elif abs(self.feedback.mtr_yaw) <= 1.5:
+                self._revoke("", now, "centered")
+            elif abs(self.feedback.mtr_yaw) > YAW_LIMIT or abs(self.feedback.mtr_pitch) > PITCH_LIMIT:
+                self._revoke("encoder soft limit", now)
+        if self.state == "ARMED" and self.intent_epoch == self.epoch:
+            if now >= self.deadline_ns:
+                self._revoke("dead-man timeout", now)
+            elif self._outward(self.rates):
+                self._revoke("encoder soft limit", now)
+            else:
+                return self.rates
+        return 0.0, 0.0
+
+    def tick(self, now=None):
+        with self.lock:
+            now = self.clock() if now is None else now
+            elapsed = PERIOD_NS if self.last_tick is None else now - self.last_tick
+            if self.last_tick is not None:
+                self.intervals.append(elapsed / 1e6)
+                if self.port is not None and elapsed >= 2 * PERIOD_NS and self.state != "OBSERVE":
+                    self._revoke("missed UART tick", now)
+            self.last_tick = now
+            self.output = self._command(now)
+            packet = request_frame(*self.output)
+            self.ctrl_hex = " ".join(f"{packet[index]:02x}" for index in (4, 7, 10))
+            self.sent += 1
+            try:
+                if self.port is not None:
+                    self.port.write(packet)
+            except OSError as exc:
+                if any(self.output):
+                    try:
+                        self.port.write(request_frame())
+                    except OSError:
+                        pass
+                self._revoke(str(exc), now)
+                self.feedback_ns = None
+                return
+            self.nonzero_cmds += bool(any(self.output))
+            if self.port is None:
+                yaw, pitch = self.output
+                dt = min(elapsed, 2 * PERIOD_NS) / 1e9
+                mtr_yaw = self.feedback.mtr_yaw + yaw * dt
+                if self.state == "RECENTERING":
+                    mtr_yaw *= math.exp(-dt)
+                mtr_pitch = self.feedback.mtr_pitch - pitch * dt
+                self.feedback = Feedback(cam_pitch=-mtr_pitch, cam_yaw=mtr_yaw,
+                                         mtr_yaw=mtr_yaw, mtr_pitch=mtr_pitch)
+                self.valid += 1
+                return
+        try:
+            feedback = self.port.read()
+        except (OSError, ValueError) as exc:
+            with self.lock:
+                was_moving = any(self.output)
+                self.feedback_ns = None
+                self._revoke(str(exc), self.clock())
+                if was_moving:
+                    self.wake.set()
+        else:
+            with self.lock:
+                self.valid += 1
+                self.feedback, self.feedback_ns = feedback, self.clock()
+                if not feedback.safe:
+                    was_moving = any(self.output)
+                    self._revoke("unsafe UART feedback", self.feedback_ns)
+                    self.feedback_ns = None
+                    if was_moving:
+                        self.wake.set()
+
+    def snapshot(self):
+        with self.lock:
+            feedback = asdict(self.feedback) if self.feedback is not None else {}
+            intervals = tuple(self.intervals)
+            feedback.update(state=self.state, armed=self.state == "ARMED", epoch=self.epoch,
+                            ctrl_hex=self.ctrl_hex, yaw_dps=self.output[0], pitch_dps=self.output[1],
+                            roll_dps=0, nonzero_cmds=self.nonzero_cmds, reason=self.reason,
+                            recenter_result=self.recenter_result, ready=self._ready(self.clock()),
+                            valid_ratio=self.valid / self.sent if self.sent else None,
+                            yaw_limit=YAW_LIMIT, pitch_limit=PITCH_LIMIT)
+        ordered = sorted(intervals)
+        feedback["p95_ms"] = ordered[math.ceil(0.95 * len(ordered)) - 1] if ordered else None
+        return feedback
+
+    def start(self):
+        self.worker = threading.Thread(target=self._run, name="studio-gimbal")
+        self.worker.start()
+
+    def _run(self):
+        due = self.clock()
+        try:
+            while not self.stopping.is_set():
+                with self.lock:
+                    target = due
+                    if self.state == "ARMED" and self.intent_epoch == self.epoch and self.deadline_ns:
+                        target = min(target, self.deadline_ns)
+                    elif self.state == "RECENTERING" and self.deadline_ns:
+                        target = min(target, self.deadline_ns)
+                if self.wake.wait(max(0, target - self.clock()) / 1e9):
+                    self.wake.clear()
+                self.tick()
+                due = self.last_tick + PERIOD_NS
+        finally:
+            if self.port is not None:
+                try:
+                    self.port.write(request_frame())
+                except OSError:
+                    pass
+                finally:
+                    self.port.close()
+
+    def close(self):
+        self.stopping.set()
+        self.disarm("shutdown")
+        if self.worker is not None:
+            self.worker.join()
+        elif self.port is not None:
+            self.port.close()
