@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -40,6 +41,11 @@ class VisualServo {
 public:
     explicit VisualServo(ServoConfig config = {}) : config_(std::move(config)) {}
     void reset();
+    void set_max_rate(std::int16_t max_rate_ddeg_s) {
+        if (max_rate_ddeg_s <= 0) throw std::invalid_argument("servo max rate must be positive");
+        config_.max_rate_ddeg_s = max_rate_ddeg_s;
+    }
+    std::int16_t max_rate() const { return config_.max_rate_ddeg_s; }
     ServoOutput compute(const calibration::CameraModel& model, calibration::Point2d target_px,
                         calibration::Point2d ref_px, std::uint64_t obs_ns, std::uint64_t now_ns,
                         double roll_rad = 0.0, float gain_scale = 1.0f);

@@ -76,6 +76,9 @@ public:
     std::uint64_t request_mode(modes::ShootMode mode);
     bool confirm_mode(std::uint64_t epoch, modes::FirmwareModeAck ack);
     void cancel();
+    // Revokes active motion and updates VisualServo max rate (capped by Gate).
+    // SpeedLimits::max_accel_ddeg_s2 is returned as the profile metadata; Gate keeps its configured accel ceiling.
+    modes::SpeedLimits set_speed_profile(modes::SpeedProfile profile);
     OrchestratorEvent process(const FrameInput& frame, std::uint64_t now_ns, const WriteShot& write_shot = {});
 
     // Concurrent control owner. Transmit must make one nonblocking write.

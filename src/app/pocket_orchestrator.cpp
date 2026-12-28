@@ -162,6 +162,22 @@ void PocketOrchestrator::cancel() {
     servo_.reset();
 }
 
+modes::SpeedLimits PocketOrchestrator::set_speed_profile(modes::SpeedProfile profile) {
+    cancel();
+    const auto& gate = config_.gate;
+    // VisualServo has one rate ceiling. Use the stricter ceiling when both axes are enabled.
+    auto gate_cap = std::min(gate.pitch.max_rate_ddeg_s, gate.yaw.max_rate_ddeg_s);
+    if (gate.allowed.pitch != gate.allowed.yaw)
+        gate_cap = gate.allowed.pitch ? gate.pitch.max_rate_ddeg_s : gate.yaw.max_rate_ddeg_s;
+    if (gate_cap <= 0) throw std::invalid_argument("speed profile requires a positive gate rate");
+
+    auto limits = modes_.set_speed_profile(profile);
+    limits.max_rate_ddeg_s = std::min(limits.max_rate_ddeg_s, gate_cap);
+    // cancel() released the Gate mutex. The vision owner serializes servo operations.
+    servo_.set_max_rate(limits.max_rate_ddeg_s);
+    return limits;
+}
+
 void PocketOrchestrator::revoke_gate_locked() {
     gate_.cancel();
     armed_epoch_.reset();

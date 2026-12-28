@@ -37,6 +37,7 @@
 | **Stage E** | [E2](workorders/E2_LIVE_FOLLOW_AND_STUDIO_V2.md) | Studio v2：一键待机↔实时启停（`--standby`）、`VisualServo` 三态跟拍闭环、Sparkline/胶片条/录像列表/27 项筛选矩阵 | `L3-high` + `L4-high` 审计 | 失败回滚释放串口，默认 `OBSERVE` | ✅ 已完成（[E2 评审](reviews/E2_LIVE_FOLLOW_AND_STUDIO_V2_REVIEW.md)：89/89 单测、`L4-high` 5 项深层加固闭环、X5 5 阶段启停复启冒烟全过） |
 | **Stage E** | [E3](workorders/E3_PERF_MEM_OPT.md) | Cortex-A55 CPU/内存热点优化（整数清晰度、`FramePool` 复用池、持久 `JpegPublisher`、默认停写 `live.nv12`）与 Stage A–E debug 日志归档 | `L3-high` + `L4-high` 审计 | 精度/守恒退化即回退 | ✅ 已完成（[E3 评审](reviews/E3_PERF_MEM_REVIEW.md)：X5 CTest 22/22；主线程 CPU `62.78%→39.25%`、`record_bench` RSS `−6.2%`） |
 | **Stage E** | [E4](workorders/E4_VIDEO_EVAL_AND_NEON_OPT.md) | 4 段开源视频 BPU 检测/跟踪/交叉遮挡评测 + ARM64 NEON 融合后处理/单次 letterbox/NEON 旋转 + `schedutil` 核验 | `L3-high` + `L4-high` 审计 | Parity 或安全回放退化即回退 | ✅ 已完成（[E4 评审](reviews/E4_VIDEO_EVAL_AND_NEON_REVIEW.md)：CTest 23/23、Parity 159/159 IoU `0.999994`、`studio_bridge` 主线程 `39.25%→8.15%` / 总 `21.54%`、`record_bench` `98.45%` / `27,076 KiB`、`video_eval` 后处理 `1.87–2.04 ms`） |
+| **Stage E** | [P4–P8](workorders/P467_CORE_FUNCTIONAL_CLOSURE.md) · [P8](workorders/P8_EXTENSIONS_FUNCTIONAL.md) | 全方案软件功能收口：P4 标定加载/阶跃/构图 A/B、P6 地平线估计与速度档、P7-A 清晰度基准、P8-A/B/C（AF 守卫/EIS/手势）+ `pocket_p_bench` | `L3-high` + `L4-high` 审计 | X5 离线则先 Docker 闭环 | ✅ 软件/Docker Release `26/26` 完成（[评审](reviews/P4_P8_FUNCTIONAL_CLOSURE_REVIEW.md)：`p_bench --all passed=true`；X5 离线待复电补测原生耗时与现场实拍） |
 
 > **可选扩展（原 P8）**：光学 AF（须先证电动马达）、EIS（须先证高帧率原始 IMU）、手势录像与学习站，在 Stage D 后按求职目标择一推进。
 

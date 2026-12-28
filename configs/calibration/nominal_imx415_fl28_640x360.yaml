@@ -1,0 +1,18 @@
+# Nominal bench intrinsics for the 640x360 preview, pending physical calibration.
+calibration_id: nominal_imx415_fl28_640x360
+nominal: true
+width: 640
+height: 360
+fx: 322.0
+fy: 322.0
+cx: 320.0
+cy: 180.0
+k1: 0.0
+k2: 0.0
+p1: 0.0
+p2: 0.0
+k3: 0.0
+yaw_sign: 1
+pitch_sign: -1
+rotate_180: true
+mirror_x: false

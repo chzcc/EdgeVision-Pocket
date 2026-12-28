@@ -58,11 +58,22 @@ add_library(pocket_tracking STATIC src/tracking/byte_tracker.cpp src/tracking/su
 target_include_directories(pocket_tracking PUBLIC src)
 target_link_libraries(pocket_tracking PUBLIC Threads::Threads)
 
-add_library(pocket_imaging STATIC src/composition/framing_anchor.cpp src/quality/sharpness.cpp)
+add_library(pocket_imaging STATIC src/composition/framing_anchor.cpp src/quality/sharpness.cpp
+    src/quality/focus_bench.cpp src/stabilization/horizon_estimator.cpp)
 target_include_directories(pocket_imaging PUBLIC src)
 
-add_library(pocket_servo STATIC src/calibration/camera_model.cpp src/control/visual_servo.cpp)
+add_library(pocket_extensions STATIC src/focus/af_controller.cpp src/eis/eis_stabilizer.cpp
+    src/interaction/gesture_record.cpp)
+target_include_directories(pocket_extensions PUBLIC src)
+target_link_libraries(pocket_extensions PUBLIC pocket_imaging pocket_tracking)
+
+set(pocket_nominal_calibration
+    "${CMAKE_CURRENT_SOURCE_DIR}/configs/calibration/nominal_imx415_fl28_640x360.yaml")
+add_library(pocket_servo STATIC src/calibration/camera_model.cpp src/calibration/calibration_loader.cpp
+    src/control/visual_servo.cpp src/control/servo_bench.cpp)
 target_include_directories(pocket_servo PUBLIC src)
+target_compile_definitions(pocket_servo PRIVATE POCKET_NOMINAL_CALIBRATION_PATH="${pocket_nominal_calibration}")
+target_link_libraries(pocket_servo PRIVATE pocket_imaging pocket_tracking)
 
 add_library(pocket_core STATIC src/replay.cpp src/gimbal/codec.cpp)
 target_include_directories(pocket_core PUBLIC src)
@@ -71,6 +82,9 @@ add_library(pocket_app_core STATIC src/app/pocket_orchestrator.cpp)
 target_include_directories(pocket_app_core PUBLIC src)
 target_link_libraries(pocket_app_core PUBLIC pocket_modes pocket_tracking pocket_imaging
     pocket_servo pocket_record)
+
+add_executable(pocket_p_bench src/app/p_bench.cpp)
+target_link_libraries(pocket_p_bench PRIVATE pocket_app_core pocket_extensions)
 
 add_executable(pocket_replay src/main.cpp)
 target_compile_definitions(pocket_replay PRIVATE POCKET_PLATFORM="${POCKET_PLATFORM}")
@@ -168,6 +182,18 @@ if(BUILD_TESTING)
     add_executable(test_visual_servo tests/servo/test_visual_servo.cpp)
     target_link_libraries(test_visual_servo PRIVATE pocket_servo pocket_tracking)
     add_test(NAME visual_servo COMMAND test_visual_servo)
+
+    add_executable(test_calibration_and_p4 tests/calibration/test_calibration_and_p4.cpp)
+    target_link_libraries(test_calibration_and_p4 PRIVATE pocket_servo)
+    add_test(NAME calibration_and_p4 COMMAND test_calibration_and_p4 "${pocket_nominal_calibration}")
+
+    add_executable(test_horizon_and_focus tests/stabilization/test_horizon_and_focus.cpp)
+    target_link_libraries(test_horizon_and_focus PRIVATE pocket_app_core)
+    add_test(NAME horizon_and_focus COMMAND test_horizon_and_focus)
+
+    add_executable(test_p8_extensions tests/extensions/test_p8_extensions.cpp)
+    target_link_libraries(test_p8_extensions PRIVATE pocket_extensions)
+    add_test(NAME p8_extensions COMMAND test_p8_extensions)
 
     add_executable(test_composition_quality tests/composition/test_composition_quality.cpp)
     target_link_libraries(test_composition_quality PRIVATE pocket_imaging)
