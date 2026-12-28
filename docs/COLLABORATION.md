@@ -15,7 +15,7 @@
 | 层级 | `-Tier` | 模型 / 推理强度 | 适用任务 |
 | :--- | :--- | :--- | :--- |
 | L0 | 本地脚本 | 0 Token | 构建、测试、日志扫描切片、统计与校验 |
-| L1 | `L1-low` / `L1-med` | `gpt-6-luna`（`low` / `medium`） | 脱敏日志摘要分类、格式整理、简单测试样例与文案初稿 |
+| L1 | `L1-low` / `L1-med` | `gpt-6.2-sol`（`low`；经 `codex-lb`，原 `gpt-6-luna` 当前 key 返回 403） | 脱敏日志摘要分类、格式整理、简单测试样例与文案初稿 |
 | L2 | `L2-med` | `gpt-6.1-sol`（`medium`） | 常规样板封装、局部重构（备选档） |
 | L3 | `L3-med` / `L3-high` | `gpt-6.2-sol`（`medium` / `high`） | 主力编码：`med` 做模块迁移/回放测试，`high` 做核心 C++/RAII/并发与板端定位 |
 | L4 | `L4-med` / `L4-high` | `gpt-6.3-astra`（`medium` / `high`） | `med` 做跨模块架构评审，`high` 仅用于运动安全终审、竞态与两轮未解的 SDK 阻塞 |

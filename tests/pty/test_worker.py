@@ -74,7 +74,7 @@ class WorkerTest(unittest.TestCase):
                             replies.append(reply)
                         if master is None:
                             break
-                    code=task.wait(timeout=2)
+                    code=task.wait(timeout=12 if os.environ.get("POCKET_ASAN") == "1" else 2)
             finally:
                 if master is not None:
                     os.close(master)
@@ -159,7 +159,7 @@ class WorkerTest(unittest.TestCase):
                 self.run_peer(scenario)
         elapsed = time.monotonic()-started
         print("worker_seconds",round(elapsed,3))
-        self.assertLess(elapsed,8)
+        self.assertLess(elapsed,90 if os.environ.get("POCKET_ASAN") == "1" else 8)
 
 
 if __name__=="__main__":

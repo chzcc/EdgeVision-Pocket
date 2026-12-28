@@ -40,13 +40,25 @@ $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 $OutputEncoding = $utf8NoBom
 
 $tierMap = @{
-    'L1-low'  = @{ Model = 'gpt-6-luna';  Effort = 'low' }
-    'L1-med'  = @{ Model = 'gpt-6-luna';  Effort = 'medium' }
+    'L1-low'  = @{ Model = 'gpt-6.2-sol'; Effort = 'low' }
+    'L1-med'  = @{ Model = 'gpt-6.2-sol'; Effort = 'low' }
     'L2-med'  = @{ Model = 'gpt-6.1-sol'; Effort = 'medium' }
     'L3-med'  = @{ Model = 'gpt-6.2-sol'; Effort = 'medium' }
     'L3-high' = @{ Model = 'gpt-6.2-sol'; Effort = 'high' }
     'L4-med'  = @{ Model = 'gpt-6.3-astra'; Effort = 'medium' }
     'L4-high' = @{ Model = 'gpt-6.3-astra'; Effort = 'high' }
+}
+
+# Load CODEX_LB_API_KEY in-memory from User/Machine environment if missing in current shell (never print/persist).
+if ([string]::IsNullOrEmpty($env:CODEX_LB_API_KEY)) {
+    $lbKey = [Environment]::GetEnvironmentVariable('CODEX_LB_API_KEY', 'User')
+    if ([string]::IsNullOrEmpty($lbKey)) {
+        $lbKey = [Environment]::GetEnvironmentVariable('CODEX_LB_API_KEY', 'Machine')
+    }
+    if (-not [string]::IsNullOrEmpty($lbKey)) {
+        $env:CODEX_LB_API_KEY = $lbKey
+    }
+    $lbKey = $null
 }
 
 $selected = $tierMap[$Tier]

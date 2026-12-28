@@ -91,7 +91,12 @@ if(BUILD_TESTING)
         add_test(NAME gate COMMAND test_gate)
         add_test(NAME uart_worker COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/pty/test_worker.py" $<TARGET_FILE:pocket_uart>)
-        set_tests_properties(uart_worker PROPERTIES TIMEOUT 60)
+        if(POCKET_SANITIZER STREQUAL "address")
+            # X5 ASan/LSan process teardown alone takes ~5.5s per subprocess.
+            set_tests_properties(uart_worker PROPERTIES TIMEOUT 120 ENVIRONMENT "POCKET_ASAN=1")
+        else()
+            set_tests_properties(uart_worker PROPERTIES TIMEOUT 60)
+        endif()
         add_executable(test_xf tests/pty/test_xf.cpp)
         target_link_libraries(test_xf PRIVATE pocket_core util)
         foreach(case IN ITEMS fixtures fragments modes pty)

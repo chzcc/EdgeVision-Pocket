@@ -189,10 +189,12 @@ def audit(directory, detector_dirs):
     void_calls = [event["stage"] for event in lifecycle if event["rc"] == "void"]
     stages = [event["stage"] for event in lifecycle]
     pause = ("flow_pause", "flow_stop_begin") if {"flow_pause", "flow_stop_begin"}.intersection(stages) else ()
+    unbind = (("unbind_isp_vse", "unbind_vin_isp", "detach_camera")
+              if {"unbind_isp_vse", "unbind_vin_isp", "detach_camera"}.intersection(stages) else ())
     soft = "input_alloc" in stages
     vse = ("vse_stop", "vse_close") if soft else ("vse_close", "isp_close")
     free = ("input_free",) if soft else ()
-    required = ("flow_start", "preview_start", *pause, "flow_stop", *vse, "vin_close",
+    required = ("flow_start", "preview_start", *pause, "flow_stop", *unbind, *vse, "vin_close",
                 "camera_close", "flow_close", *free, "memory_close", "exit")
     if soft:
         raw = list(read_csv(directory / "vin.csv"))
