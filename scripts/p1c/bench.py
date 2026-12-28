@@ -13,7 +13,7 @@ import time
 PORT = Path("/dev/ttyS1")
 HERE = Path(__file__).resolve().parent
 POLL_SECONDS = 0.05
-DURATIONS = {"static": 25, "pitch": 19}
+DURATIONS = {"static": 25, "pitch": 19, "yaw": 19}
 stop_signal = None
 
 
@@ -103,6 +103,8 @@ def run_capture(args, camera_bin):
                    "--mode", args.mode, confirmation]
         if args.supervised_pitch:
             command.append("--supervised-pitch")
+        if args.supervised_yaw:
+            command.append("--supervised-yaw")
         serial = start_logged(command, "serial.log")
         while True:
             check_stop()
@@ -130,18 +132,23 @@ def run_capture(args, camera_bin):
         raise RuntimeError("camera completion marker missing")
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--mode", choices=DURATIONS, required=True)
     confirmation = parser.add_mutually_exclusive_group(required=True)
     confirmation.add_argument("--confirmed-909008", action="store_true")
     confirmation.add_argument("--confirmed-fresh-909000", action="store_true")
     parser.add_argument("--supervised-pitch", action="store_true")
-    args = parser.parse_args()
+    parser.add_argument("--supervised-yaw", action="store_true")
+    args = parser.parse_args(argv)
     if args.mode == "pitch" and not args.supervised_pitch:
         parser.error("pitch requires --supervised-pitch")
-    if args.mode == "static" and args.supervised_pitch:
+    if args.mode != "pitch" and args.supervised_pitch:
         parser.error("--supervised-pitch requires pitch mode")
+    if args.mode == "yaw" and not args.supervised_yaw:
+        parser.error("yaw requires --supervised-yaw")
+    if args.mode != "yaw" and args.supervised_yaw:
+        parser.error("--supervised-yaw requires yaw mode")
 
     signal.signal(signal.SIGINT, request_stop)
     signal.signal(signal.SIGTERM, request_stop)

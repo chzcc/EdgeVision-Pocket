@@ -25,6 +25,7 @@ LEVEL_LIMIT = 500
 YAW_LIMIT = 300
 PITCH_LIMIT = 500
 PITCH_EXCURSION = 250
+YAW_EXCURSION = 300
 MIN_RESPONSE = 20
 RETURN_TOLERANCE = 30
 
@@ -37,11 +38,12 @@ def crc(body):
     return binascii.crc_hqx(body, 0).to_bytes(2, "big")
 
 
-def request(pitch_cmd, yaw_control):
+def request(pitch_cmd, yaw_control, yaw_cmd=0):
     # Same control and go_zero bits throughout, with no one-shot command.
-    # Only the signed little-endian pitch rate varies, in units of 0.1 deg/s.
+    # codec.cpp writes control at 4 + 3*i and the signed LE rate at 5 + 3*i.
+    # Pitch occupies 8..9 and yaw 11..12, in units of 0.1 deg/s.
     body = (bytes.fromhex("a95b000090000090") + struct.pack("<h", pitch_cmd)
-            + bytes((yaw_control,)) + bytes(27))
+            + bytes((yaw_control,)) + struct.pack("<h", yaw_cmd) + bytes(25))
     return body + crc(body)
 
 
@@ -70,7 +72,10 @@ def schedule(mode):
     yield "final", 0, 0, 100
 
 
-def check_angles(angles, initial):
+def check_angles(angles, initial, mode="pitch"):
+    if (mode == "yaw" and initial is not None
+            and abs(angles[MTR_YAW] - initial[MTR_YAW]) > YAW_EXCURSION):
+        raise ProbeAbort("yaw excursion exceeds 3.0 degrees from the initial position")
     if abs(angles[MTR_YAW]) >= YAW_LIMIT or abs(angles[MTR_PITCH]) >= PITCH_LIMIT:
         raise ProbeAbort("encoder yaw or pitch outside the bench limits")
     if initial is None:
@@ -80,8 +85,8 @@ def check_angles(angles, initial):
         raise ProbeAbort("pitch excursion exceeds 2.5 degrees from the initial position")
 
 
-def settled_pitch(samples, boundary):
-    values = [pitch for stamp, pitch in samples if boundary - MEDIAN_WINDOW_NS <= stamp < boundary]
+def settled_angle(samples, boundary):
+    values = [angle for stamp, angle in samples if boundary - MEDIAN_WINDOW_NS <= stamp < boundary]
     if len(values) < 5:
         raise ProbeAbort("insufficient feedback in the 100 ms first-pair measurement window")
     return median(values)
@@ -109,18 +114,21 @@ def check_stop(stopped):
 def capture(port, raw, table, mode, yaw_control, stopped, *,
             now=time.monotonic_ns, sleep=time.sleep):
     """Run the fixed experiment and append the unconditional exit hold to the binary log."""
-    if mode not in ("static", "pitch") or yaw_control not in (0x00, 0x08):
+    if mode not in ("static", "pitch", "yaw") or yaw_control not in (0x00, 0x08):
         raise ValueError("invalid bench profile")
     hold = request(0, yaw_control)
-    writer = csv.writer(table)
-    writer.writerow(HEADER)
-    due = boundary = now()
-    seq = 0
-    last_rx = initial = reference = positive = None
+    yaw_mode = mode == "yaw"
+    feedback_axis = MTR_YAW if yaw_mode else MTR_PITCH
     try:
-        for phase, cycle, pitch_cmd, ticks in schedule(mode):
+        writer = csv.writer(table)
+        writer.writerow([*HEADER, "yaw_cmd"] if yaw_mode else HEADER)
+        due = boundary = now()
+        seq = 0
+        last_rx = initial = reference = positive = None
+        for phase, cycle, command, ticks in schedule(mode):
             boundary += ticks * PERIOD_NS
-            packet = request(pitch_cmd, yaw_control) if pitch_cmd else hold
+            pitch_cmd, yaw_cmd = (0, command) if yaw_mode else (command, 0)
+            packet = request(pitch_cmd, yaw_control, yaw_cmd) if command else hold
             samples = []
             while due < boundary:
                 check_stop(stopped)
@@ -140,32 +148,33 @@ def capture(port, raw, table, mode, yaw_control, stopped, *,
                 tx_ns, rx_ns, reply = exchange(port, raw, packet, now)
                 check_stop(stopped)
                 angles = decode(reply)
-                writer.writerow((seq, tx_ns, rx_ns, phase, cycle, pitch_cmd, *angles))
-                check_angles(angles, initial)
+                row = (seq, tx_ns, rx_ns, phase, cycle, pitch_cmd, *angles)
+                writer.writerow((*row, yaw_cmd) if yaw_mode else row)
+                check_angles(angles, initial, mode)
                 if initial is None:
                     initial = angles
                 seq += 1
-                samples.append((rx_ns, angles[MTR_PITCH]))
+                samples.append((rx_ns, angles[feedback_axis]))
                 last_rx = rx_ns
                 # Advance to the first future slot, without replaying missed ticks.
                 due += ((rx_ns - due) // PERIOD_NS + 1) * PERIOD_NS
             if not samples:
                 raise ProbeAbort(f"no feedback samples in phase {phase}")
-            if mode != "pitch" or cycle > 1:
+            if mode == "static" or cycle > 1:
                 continue
             if phase == "baseline":
-                reference = settled_pitch(samples, boundary)
+                reference = settled_angle(samples, boundary)
             elif phase == "hold_pos":
-                positive = settled_pitch(samples, boundary) - reference
+                positive = settled_angle(samples, boundary) - reference
                 if abs(positive) < MIN_RESPONSE:
-                    raise ProbeAbort("first positive pulse produced no measurable pitch response")
+                    raise ProbeAbort(f"first positive pulse produced no measurable {mode} response")
             elif phase == "hold_neg":
-                residual = settled_pitch(samples, boundary) - reference
+                residual = settled_angle(samples, boundary) - reference
                 negative = residual - positive
                 if abs(negative) < MIN_RESPONSE or positive * negative >= 0:
-                    raise ProbeAbort("first negative pulse produced no measurable opposing pitch response")
+                    raise ProbeAbort(f"first negative pulse produced no measurable opposing {mode} response")
                 if abs(residual) > RETURN_TOLERANCE:
-                    raise ProbeAbort("first pitch pair did not return within 0.30 degrees of baseline")
+                    raise ProbeAbort(f"first {mode} pair did not return within 0.30 degrees of baseline")
         while now() < boundary:
             check_stop(stopped)
             sleep(max(0, boundary - now()) / 1e9)
@@ -195,7 +204,7 @@ def check_uart_owner():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--mode", choices=("static", "pitch"), required=True)
+    parser.add_argument("--mode", choices=("static", "pitch", "yaw"), required=True)
     profile = parser.add_mutually_exclusive_group(required=True)
     profile.add_argument("--confirmed-909008", action="store_true",
                          help="confirmed previous roll/pitch/yaw control bytes 90 90 08")
@@ -203,9 +212,17 @@ def main(argv=None):
                          help="confirmed fresh gimbal power cycle with no intervening controller")
     parser.add_argument("--supervised-pitch", action="store_true",
                         help="operator is on site, with a fixed bench and independent power cutoff")
+    parser.add_argument("--supervised-yaw", action="store_true",
+                        help="operator is on site, with a fixed bench and independent power cutoff")
     args = parser.parse_args(argv)
     if args.mode == "pitch" and not args.supervised_pitch:
         parser.error("pitch requires --supervised-pitch")
+    if args.mode == "yaw" and not args.supervised_yaw:
+        parser.error("yaw requires --supervised-yaw")
+    if args.supervised_yaw and args.mode != "yaw":
+        parser.error("--supervised-yaw requires yaw mode")
+    if args.mode == "yaw" and args.supervised_pitch:
+        parser.error("--supervised-pitch requires pitch mode")
     if not sys.platform.startswith("linux"):
         parser.error("the bench capture is available only on Linux X5 UART1")
 

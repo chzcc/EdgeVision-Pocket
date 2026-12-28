@@ -1,5 +1,6 @@
 """Synthetic P1-C checks using an in-memory UART and clock."""
 
+from argparse import Namespace
 import binascii
 import csv
 import importlib.util
@@ -7,13 +8,16 @@ import io
 from pathlib import Path
 import struct
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "p1c" / "axis_probe.py"
 SPEC = importlib.util.spec_from_file_location("p1c_axis_probe", SCRIPT)
 probe = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(probe)
+BENCH_SPEC = importlib.util.spec_from_file_location("p1c_bench", SCRIPT.with_name("bench.py"))
+bench = importlib.util.module_from_spec(BENCH_SPEC)
+BENCH_SPEC.loader.exec_module(bench)
 
 
 def checksum(data):
@@ -21,9 +25,9 @@ def checksum(data):
 
 
 def feedback(position, *, firmware=0x26, hw=0, mode_mount=0x19, status=0,
-             roll=1, yaw=24):
+             roll=1, yaw=24, cam_yaw=999):
     body = bytes((0xB5, 0x9A, firmware, hw, mode_mount, status)) + bytes(6)
-    body += struct.pack("<6h", roll, 100 - position, 999, position, 81, yaw)
+    body += struct.pack("<6h", roll, 100 - position, cam_yaw, position, 81, yaw)
     return body + checksum(body)
 
 
@@ -50,6 +54,7 @@ class Port:
         self.writes = []
         self.replies = []
         self.rate = 0
+        self.rate_offset = 8
         self.position = 100
         self.positive_step = 3
         self.negative_step = -3
@@ -61,7 +66,7 @@ class Port:
 
     def write(self, packet):
         self.writes.append(packet)
-        self.rate = struct.unpack_from("<h", packet, 8)[0]
+        self.rate = struct.unpack_from("<h", packet, self.rate_offset)[0]
         return len(packet)
 
     def read(self, size):
@@ -69,7 +74,12 @@ class Port:
             self.position += self.positive_step
         elif self.rate < 0:
             self.position += self.negative_step
-        reply = feedback(self.position, **self.feedback_changes)
+        if self.rate_offset == 11:
+            # Drift independently of commanded movement, including during the first pair.
+            cam_yaw = 5000 if 200 <= len(self.writes) < 310 else -5000
+            reply = feedback(100, yaw=self.position, cam_yaw=cam_yaw)
+        else:
+            reply = feedback(self.position, **self.feedback_changes)
         if self.rate and self.interrupt_on_motion:
             self.interrupted = True
         if self.rate and self.timeout_on_motion:
@@ -83,7 +93,7 @@ class Port:
         return self.replies[-1]
 
     def rates(self):
-        return [struct.unpack_from("<h", packet, 8)[0] for packet in self.writes]
+        return [struct.unpack_from("<h", packet, self.rate_offset)[0] for packet in self.writes]
 
 
 class AxisProbeTest(unittest.TestCase):
@@ -94,15 +104,23 @@ class AxisProbeTest(unittest.TestCase):
         self.csv = io.StringIO()
 
     def capture(self, mode="pitch", yaw_control=0x08):
+        if mode == "yaw":
+            self.port.rate_offset = 11
         probe.capture(self.port, self.raw, self.csv, mode, yaw_control,
                       lambda: self.port.interrupted, now=self.clock.now, sleep=self.clock.sleep)
         return list(csv.DictReader(io.StringIO(self.csv.getvalue())))
 
-    def assert_wire(self, yaw_control):
+    def assert_wire(self, yaw_control, *, yaw=False):
         for packet in self.port.writes:
             self.assertEqual(len(packet), 40)
             self.assertEqual(packet[:8], bytes.fromhex("a95b000090000090"))
-            self.assertEqual(packet[10:38], bytes((yaw_control,)) + bytes(27))
+            self.assertEqual(packet[10], yaw_control)
+            self.assertEqual(packet[13:38], bytes(25))
+            if yaw:
+                self.assertEqual(packet[8:10], b"\x00\x00")
+                self.assertIn(packet[11:13], (b"\x00\x00", b"\x1e\x00", b"\xe2\xff"))
+            else:
+                self.assertEqual(packet[11:13], b"\x00\x00")
             self.assertEqual(packet[38:], checksum(packet[:38]))
         self.assertEqual(self.port.rates()[-1], 0)
         self.assertEqual(self.raw.getvalue(), b"".join(
@@ -193,6 +211,55 @@ class AxisProbeTest(unittest.TestCase):
             with self.subTest(reply=reply), self.assertRaises(probe.ProbeAbort):
                 probe.check_angles(probe.decode(reply), None)
 
+    def test_yaw_schedule_wire_and_camera_drift(self):
+        rows = self.capture("yaw", yaw_control=0x00)
+        self.assertEqual(list(rows[0]), [*probe.HEADER, "yaw_cmd"])
+        expected = [0] * 200 + ([30] * 40 + [0] * 60 + [-30] * 40 + [0] * 80) * 5 + [0] * 100
+        self.assertEqual([int(row["yaw_cmd"]) for row in rows], expected)
+        self.assertEqual(self.port.rates(), expected + [0])
+        self.assertEqual({row["pitch_cmd"] for row in rows}, {"0"})
+        self.assertEqual({row["cam_yaw"] for row in rows}, {"-5000", "5000"})
+        self.assertEqual(self.clock.ns, 14_006_000_000)
+        self.assert_wire(0x00, yaw=True)
+
+    def test_yaw_first_pair_and_excursion_failures_hold(self):
+        cases = (
+            ("no measurable yaw response", 100, 0, -3, 40, 0),
+            ("no measurable opposing yaw response", 100, 3, 0, 40, 40),
+            ("no measurable opposing yaw response", 0, 3, 1, 40, 40),
+            ("did not return", 100, 3, -2, 40, 40),
+            ("yaw excursion", -24, 301, -3, 1, 0),
+        )
+        for message, initial, step, reverse, pos_count, neg_count in cases:
+            with self.subTest(message=message, reverse=reverse):
+                self.setUp()
+                self.port.position = initial
+                self.port.positive_step = step
+                self.port.negative_step = reverse
+                with self.assertRaisesRegex(probe.ProbeAbort, message):
+                    self.capture("yaw")
+                self.assertEqual(self.port.rates().count(30), pos_count)
+                self.assertEqual(self.port.rates().count(-30), neg_count)
+                self.assert_wire(0x08, yaw=True)
+
+    def test_yaw_excursion_boundary_uses_motor_feedback(self):
+        initial = probe.decode(feedback(100, yaw=-150, cam_yaw=-5000))
+        probe.check_angles(probe.decode(feedback(100, yaw=150, cam_yaw=5000)), initial, "yaw")
+        with self.assertRaisesRegex(probe.ProbeAbort, "yaw excursion"):
+            probe.check_angles(probe.decode(feedback(100, yaw=151, cam_yaw=-5000)), initial, "yaw")
+
+    def test_yaw_interrupt_and_timeout_hold(self):
+        for failure, message in (("interrupt_on_motion", "interrupted"),
+                                 ("timeout_on_motion", "feedback timeout"),
+                                 ("late_on_motion", "feedback timeout")):
+            with self.subTest(failure=failure):
+                self.setUp()
+                setattr(self.port, failure, True)
+                with self.assertRaisesRegex(probe.ProbeAbort, message):
+                    self.capture("yaw")
+                self.assertEqual(self.port.rates()[-3:], [0, 30, 0])
+                self.assert_wire(0x08, yaw=True)
+
     def test_cli_rejects_unconfirmed_or_unsupervised_access(self):
         cases = ([], ["--mode", "static"], ["--mode", "static", "--confirmed-909"],
                  ["--mode", "pitch", "--confirmed-909008"],
@@ -203,6 +270,36 @@ class AxisProbeTest(unittest.TestCase):
                 probe.main(argv)
             self.assertEqual(exc.exception.code, 2)
             uart.assert_not_called()
+
+    def test_yaw_cli_rejects_missing_or_wrong_supervision_before_uart_checks(self):
+        cases = (
+            ("yaw", [], "yaw requires --supervised-yaw"),
+            ("static", ["--supervised-yaw"], "--supervised-yaw requires yaw mode"),
+            ("pitch", ["--supervised-pitch", "--supervised-yaw"], "--supervised-yaw requires yaw mode"),
+            ("yaw", ["--supervised-pitch", "--supervised-yaw"], "--supervised-pitch requires pitch mode"),
+        )
+        for module, check in ((probe, "check_uart_owner"), (bench, "check_uart")):
+            for mode, flags, message in cases:
+                with self.subTest(module=module.__name__, mode=mode, flags=flags), \
+                        patch("sys.stderr", io.StringIO()) as err, patch.object(module, check) as uart, \
+                        self.assertRaises(SystemExit) as exc:
+                    module.main(["--mode", mode, "--confirmed-909008", *flags])
+                self.assertEqual(exc.exception.code, 2)
+                self.assertIn(message, err.getvalue())
+                uart.assert_not_called()
+
+    def test_bench_forwards_yaw_mode_and_supervision(self):
+        args = Namespace(mode="yaw", confirmed_909008=True, supervised_pitch=False, supervised_yaw=True)
+        camera = Mock(poll=Mock(side_effect=[None, 0, 0]))
+        serial = Mock(poll=Mock(return_value=0))
+        with patch.object(bench, "start_logged", side_effect=[camera, serial]) as start, \
+                patch.object(bench, "wait_for_ready"), patch.object(bench, "check_uart_idle"), \
+                patch.object(Path, "read_bytes", return_value=b"P1C_COMPLETE\n"):
+            bench.run_capture(args, Path("scene_probe"))
+        self.assertEqual(start.call_args_list[0].args[2]["P1C_SECONDS"], "19")
+        start.assert_called_with(
+            [bench.sys.executable, "-B", str(SCRIPT), "--mode", "yaw", "--confirmed-909008",
+             "--supervised-yaw"], "serial.log")
 
 
 if __name__ == "__main__":

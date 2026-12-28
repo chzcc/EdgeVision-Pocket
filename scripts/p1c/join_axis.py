@@ -26,11 +26,12 @@ AXIS_FIELDS = (
 )
 
 
-def read_rows(path, fields):
+def read_rows(path, fields, *, extra_fields=()):
     rows = []
     with path.open(encoding="utf-8", newline="") as source:
         reader = csv.DictReader(source)
-        if tuple(reader.fieldnames or ()) != fields:
+        header = tuple(reader.fieldnames or ())
+        if header not in (fields, fields + extra_fields):
             raise ValueError(f"{path.name}: unexpected CSV header")
         for row in reader:
             if None in row or any(value is None for value in row.values()):
@@ -44,12 +45,16 @@ def read_rows(path, fields):
 
 
 def read_serial(path):
-    rows = read_rows(path, SERIAL_FIELDS)
+    rows = read_rows(path, SERIAL_FIELDS, extra_fields=("yaw_cmd",))
     previous_yaw = None
     unwrapped_yaw = 0.0
     for row in rows:
         row["cycle"] = int(row["cycle"])
         row["pitch_cmd"] = int(row["pitch_cmd"])
+        if "yaw_cmd" in row:
+            row["yaw_cmd"] = int(row["yaw_cmd"])
+            if row["pitch_cmd"] != 0:
+                raise ValueError("serial.csv: pitch_cmd must be zero in yaw mode")
         row["tx_ns"] = int(row["tx_ns"])
         if not 0 <= row["tx_ns"] <= row["rx_ns"]:
             raise ValueError("serial.csv: require 0 <= tx_ns <= rx_ns")
@@ -131,9 +136,9 @@ def hold_window(rows):
     return max(rows[0]["tx_ns"], end - HOLD_NS), end
 
 
-def half_cycle(cycle, phase, command, before, after):
-    return {
-        "cycle": cycle, "phase": phase, "pitch_cmd": command, "status": "UNKNOWN",
+def half_cycle(cycle, phase, command, before, after, command_field):
+    row = {
+        "cycle": cycle, "phase": phase, "pitch_cmd": 0, "status": "UNKNOWN",
         "before_start_ns": before["start_ns"], "before_end_ns": before["end_ns"],
         "after_start_ns": after["start_ns"], "after_end_ns": after["end_ns"],
         "before_serial": before["serial"], "after_serial": after["serial"],
@@ -141,10 +146,12 @@ def half_cycle(cycle, phase, command, before, after):
         **compare(before, after),
         "image_axis": None, "image_sign": None,
     }
+    row[command_field] = command
+    return row
 
 
-def classify_pair(positive, negative):
-    if any(row["pitch_cmd"] is None or any(row[key] is None for key in DELTAS)
+def classify_pair(positive, negative, command_field):
+    if any(row[command_field] is None or any(row[key] is None for key in DELTAS)
            for row in (positive, negative)):
         return
     axes = DELTAS[-2:]
@@ -152,14 +159,19 @@ def classify_pair(positive, negative):
     pos, neg = positive[axis], negative[axis]
     if min(abs(pos), abs(neg)) < MIN_DIRECTION_PX:
         return
-    agrees = positive["pitch_cmd"] > 0 > negative["pitch_cmd"] and pos * neg < 0
+    agrees = positive[command_field] > 0 > negative[command_field] and pos * neg < 0
+    if command_field == "yaw_cmd":
+        yaw_pos, yaw_neg = positive["mtr_yaw_deg"], negative["mtr_yaw_deg"]
+        if not yaw_pos or not yaw_neg:
+            return
+        agrees = agrees and yaw_pos * yaw_neg < 0
     for row in (positive, negative):
         row["status"] = "OBSERVED" if agrees else "INCONSISTENT"
         row["image_axis"] = axis
         row["image_sign"] = 1 if row[axis] > 0 else -1
 
 
-def point_alignment(serial, motion):
+def point_alignment(serial, motion, command_field):
     groups = {}
     for key, rows in itertools.groupby(serial, key=lambda row: (row["cycle"], row["phase"])):
         if key in groups:
@@ -175,28 +187,31 @@ def point_alignment(serial, motion):
         ]
         halves = []
         for index, command_rows in enumerate((positive, negative)):
-            command = median(row["pitch_cmd"] for row in command_rows) if command_rows else None
-            halves.append(half_cycle(cycle, PHASES[2 * index], command, *stats[index:index + 2]))
-        classify_pair(*halves)
+            command = median(row[command_field] for row in command_rows) if command_rows else None
+            halves.append(half_cycle(cycle, PHASES[2 * index], command,
+                                     *stats[index:index + 2], command_field))
+        classify_pair(*halves, command_field)
         result.extend(halves)
         preceding = hold_neg
     counts = {status: sum(row["status"] == status for row in result)
               for status in ("OBSERVED", "UNKNOWN", "INCONSISTENT")}
-    return result, {"mode": "point", "half_cycles": counts}
+    return result, {"mode": "yaw" if command_field == "yaw_cmd" else "point", "half_cycles": counts}
 
 
 def analyze(run_dir):
     serial = read_serial(run_dir / "serial.csv")
     motion = read_motion(run_dir / "motion.csv")
-    if all(row["phase"] == "baseline" for row in serial):
+    yaw_mode = bool(serial and "yaw_cmd" in serial[0])
+    if not yaw_mode and all(row["phase"] == "baseline" for row in serial):
         rows = []
         summary = static_alignment(serial, motion)
     else:
-        rows, summary = point_alignment(serial, motion)
+        rows, summary = point_alignment(serial, motion, "yaw_cmd" if yaw_mode else "pitch_cmd")
     summary["clock"] = "CLOCK_MONOTONIC"
     summary["external_video"] = "UNVERIFIED"
     with (run_dir / "axis-map.csv").open("w", encoding="utf-8", newline="") as output:
-        writer = csv.DictWriter(output, fieldnames=AXIS_FIELDS)
+        fields = (*AXIS_FIELDS, "yaw_cmd") if yaw_mode else AXIS_FIELDS
+        writer = csv.DictWriter(output, fieldnames=fields)
         writer.writeheader()
         writer.writerows(rows)
     with (run_dir / "alignment.json").open("w", encoding="utf-8") as output:
