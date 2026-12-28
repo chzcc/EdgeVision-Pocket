@@ -18,6 +18,10 @@ bool fits(Nv12Plane plane, std::size_t rows) {
 }
 
 void copy_rows(Nv12Plane plane, int rows, std::uint8_t* destination) {
+    if (plane.stride == yolo_width) {
+        std::memcpy(destination, plane.data, static_cast<std::size_t>(rows) * yolo_width);
+        return;
+    }
     for (int row = 0; row < rows; ++row) {
         std::memcpy(destination + row * yolo_width, plane.data + row * plane.stride, yolo_width);
     }
@@ -95,6 +99,7 @@ YoloResult YoloPostProcess::decode(const std::array<YoloTensorView, 6>& tensors)
 
     static const float threshold_logit = static_cast<float>(std::log(0.35 / 0.65));
     std::vector<tracking::Detection> candidates;
+    candidates.reserve(64);
     for (std::size_t level = 0; level < yolo_strides.size(); ++level) {
         const int stride = yolo_strides[level];
         const int grid = yolo_side / stride;

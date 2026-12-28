@@ -1,4 +1,5 @@
 #include "calibration/camera_model.hpp"
+#include "common/frame_pool.hpp"
 #include "common/latest_slot.hpp"
 #include "composition/framing_anchor.hpp"
 #include "control/visual_servo.hpp"
@@ -86,6 +87,7 @@ struct Options {
     std::string model = "/app/pydev_demo/02_detection_sample/02_ultralytics_yolo11/"
                         "yolo11n_detect_bayese_640x640_nv12.bin";
     bool bpu = true;
+    bool write_nv12 = false;
 };
 
 Options options(int argc, char** argv) {
@@ -94,6 +96,8 @@ Options options(int argc, char** argv) {
         const std::string name = argv[i];
         if (name == "--no-bpu") {
             result.bpu = false;
+        } else if (name == "--write-nv12") {
+            result.write_nv12 = true;
         } else if ((name == "--runtime-dir" || name == "--record-dir" || name == "--model") && i + 1 < argc) {
             const std::string value = argv[++i];
             if (value.empty()) throw std::invalid_argument("empty option value");
@@ -102,7 +106,7 @@ Options options(int argc, char** argv) {
             else result.model = value;
         } else {
             throw std::invalid_argument("usage: pocket_studio_bridge --runtime-dir DIR --record-dir DIR "
-                                        "[--model FILE] [--no-bpu]");
+                                        "[--model FILE] [--no-bpu] [--write-nv12]");
         }
     }
     if (result.runtime.empty() || result.records.empty()) {
@@ -133,20 +137,22 @@ private:
     int fd_;
 };
 
-FramePtr copy_frame(const X5Camera::FrameLease& lease, int w, int h) {
-    auto frame = std::make_shared<record::Frame>();
-    frame->id = lease.frame_id();
-    frame->pts_ns = lease.received_ns();
+FramePtr copy_frame(common::FramePool& pool, const X5Camera::FrameLease& lease, int w, int h) {
     const auto view = lease.nv12();
-    const auto area = static_cast<std::size_t>(w) * h;
-    frame->nv12.resize(area * 3 / 2);
-    for (int row = 0; row < h; ++row) {
-        std::memcpy(frame->nv12.data() + row * w, view.y.data + row * view.y.stride, w);
-    }
-    for (int row = 0; row < h / 2; ++row) {
-        std::memcpy(frame->nv12.data() + area + row * w, view.uv.data + row * view.uv.stride, w);
-    }
-    return frame;
+    const auto row_bytes = static_cast<std::size_t>(w);
+    const auto copy_plane = [row_bytes](inference::Nv12Plane plane, int rows, std::uint8_t* dest) {
+        if (plane.stride == row_bytes) {
+            std::memcpy(dest, plane.data, rows * row_bytes);
+        } else {
+            for (int row = 0; row < rows; ++row) {
+                std::memcpy(dest + row * row_bytes, plane.data + row * plane.stride, row_bytes);
+            }
+        }
+    };
+    return pool.acquire(lease.frame_id(), lease.received_ns(), [&](std::uint8_t* dest) {
+        copy_plane(view.y, h, dest);
+        copy_plane(view.uv, h / 2, dest + h * row_bytes);
+    });
 }
 
 struct CaptureStatus {
@@ -190,7 +196,7 @@ private:
                 FramePtr detection;
                 {
                     const auto lease = camera_.acquire(X5Camera::Stream::detection, 40);
-                    if (lease) detection = copy_frame(lease, width, height);
+                    if (lease) detection = copy_frame(detection_pool_, lease, width, height);
                 }
                 if (detection) {
                     ++captured;
@@ -201,7 +207,9 @@ private:
                 {
                     const auto lease = camera_.acquire(X5Camera::Stream::preview, 40);
                     gen = recording_gen_.load(std::memory_order_relaxed);
-                    if (lease && gen != 0) preview = copy_frame(lease, record::record_width, record::record_height);
+                    if (lease && gen != 0) {
+                        preview = copy_frame(record_pool_, lease, record::record_width, record::record_height);
+                    }
                 }
                 if (preview) {
                     std::lock_guard<std::mutex> lock(record_mutex_);
@@ -218,6 +226,8 @@ private:
 
     X5Camera& camera_;
     record::VpuRecorder& recorder_;
+    common::FramePool detection_pool_{4, inference::yolo_frame_bytes};
+    common::FramePool record_pool_{6, record::record_bytes};
     std::atomic<bool> stopping_{false};
     std::atomic<std::uint64_t> recording_gen_{0};
     std::uint64_t next_gen_{0};
@@ -246,45 +256,80 @@ void jpeg_error(j_common_ptr info) {
     std::longjmp(state->recovery, 1);
 }
 
-void publish_jpeg(const fs::path& directory, const std::vector<std::uint8_t>& pixels) {
-    const auto tmp = directory / "live.jpg.tmp";
-    auto encoder = std::make_unique<jpeg_compress_struct>();
-    auto error = std::make_unique<JpegError>();
-    std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(tmp.c_str(), "wb"), &std::fclose);
-    if (!file) throw std::runtime_error("cannot open Studio JPEG preview");
-    encoder->err = jpeg_std_error(&error->base);
-    error->base.error_exit = jpeg_error;
-    if (setjmp(error->recovery) != 0) {
-        jpeg_destroy_compress(encoder.get());
-        throw std::runtime_error("cannot encode Studio JPEG preview");
+class JpegPublisher {
+public:
+    explicit JpegPublisher(const fs::path& directory)
+        : tmp_(directory / "live.jpg.tmp"), destination_(directory / "live.jpg") {
+        initialize();
     }
-    jpeg_create_compress(encoder.get());
-    jpeg_stdio_dest(encoder.get(), file.get());
-    encoder->image_width = width;
-    encoder->image_height = height;
-    encoder->input_components = 3;
-    encoder->in_color_space = JCS_YCbCr;
-    jpeg_set_defaults(encoder.get());
-    jpeg_set_quality(encoder.get(), 78, TRUE);
-    jpeg_start_compress(encoder.get(), TRUE);
-    std::array<JSAMPLE, width * 3> row{};
-    while (encoder->next_scanline < encoder->image_height) {
-        const auto y = encoder->next_scanline;
-        const auto* luma = pixels.data() + y * width;
-        const auto* chroma = pixels.data() + width * height + y / 2 * width;
-        for (int x = 0; x < width; ++x) {
-            row[3 * x] = luma[x];
-            row[3 * x + 1] = chroma[x & ~1];
-            row[3 * x + 2] = chroma[(x & ~1) + 1];
+    ~JpegPublisher() { jpeg_destroy_compress(&encoder_); }
+    JpegPublisher(const JpegPublisher&) = delete;
+    JpegPublisher& operator=(const JpegPublisher&) = delete;
+
+    void publish(const std::vector<std::uint8_t>& pixels) {
+        if (!encoder_.mem) initialize();
+        std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(tmp_.c_str(), "wb"), &std::fclose);
+        if (!file) throw std::runtime_error("cannot open Studio JPEG preview");
+        encode(file.get(), pixels);
+        if (std::fclose(file.release()) != 0) throw std::runtime_error("cannot close Studio JPEG preview");
+        fs::rename(tmp_, destination_);
+    }
+
+private:
+    void encode(std::FILE* file, const std::vector<std::uint8_t>& pixels) {
+        // The caller owns the file. A libjpeg jump skips only trivial scanline locals.
+        if (setjmp(error_.recovery) != 0) {
+            reset();
+            throw std::runtime_error("cannot encode Studio JPEG preview");
         }
-        JSAMPROW scanline = row.data();
-        jpeg_write_scanlines(encoder.get(), &scanline, 1);
+        jpeg_stdio_dest(&encoder_, file);
+        jpeg_start_compress(&encoder_, TRUE);
+        while (encoder_.next_scanline < encoder_.image_height) {
+            const auto y = encoder_.next_scanline;
+            const auto* luma = pixels.data() + y * width;
+            const auto* chroma = pixels.data() + width * height + y / 2 * width;
+            for (int x = 0; x < width; x += 2) {
+                const auto u = chroma[x];
+                const auto v = chroma[x + 1];
+                row_[3 * x] = luma[x];
+                row_[3 * x + 1] = u;
+                row_[3 * x + 2] = v;
+                row_[3 * x + 3] = luma[x + 1];
+                row_[3 * x + 4] = u;
+                row_[3 * x + 5] = v;
+            }
+            JSAMPROW scanline = row_.data();
+            jpeg_write_scanlines(&encoder_, &scanline, 1);
+        }
+        jpeg_finish_compress(&encoder_);
     }
-    jpeg_finish_compress(encoder.get());
-    jpeg_destroy_compress(encoder.get());
-    if (std::fclose(file.release()) != 0) throw std::runtime_error("cannot close Studio JPEG preview");
-    fs::rename(tmp, directory / "live.jpg");
-}
+
+    void initialize() {
+        encoder_.err = jpeg_std_error(&error_.base);
+        error_.base.error_exit = jpeg_error;
+        if (setjmp(error_.recovery) != 0) {
+            reset();
+            throw std::runtime_error("cannot initialize Studio JPEG preview");
+        }
+        jpeg_create_compress(&encoder_);
+        encoder_.image_width = width;
+        encoder_.image_height = height;
+        encoder_.input_components = 3;
+        encoder_.in_color_space = JCS_YCbCr;
+        jpeg_set_defaults(&encoder_);
+        jpeg_set_quality(&encoder_, 78, TRUE);
+    }
+
+    void reset() noexcept {
+        jpeg_destroy_compress(&encoder_);
+        encoder_ = {};
+    }
+
+    const fs::path tmp_, destination_;
+    jpeg_compress_struct encoder_{};
+    JpegError error_{};
+    std::array<JSAMPLE, width * 3> row_{};
+};
 
 using Fields = std::map<std::string, std::string>;
 
@@ -346,21 +391,22 @@ class Studio {
 public:
     Studio(const Options& opts, Capture& capture, record::VpuRecorder& recorder,
            inference::BpuYoloDetector* detector)
-        : opts_(opts), capture_(capture), recorder_(recorder), detector_(detector) {
+        : opts_(opts), capture_(capture), recorder_(recorder), detector_(detector), jpeg_(opts.runtime) {
         selector_.reset_session(session_);
     }
 
     bool process(FramePtr frame) {
         const bool had_subject = selector_.current_observation().has_value();
         frame_ = std::move(frame);
-        const auto view = inference::packed_yolo_frame(frame_->nv12.data(), frame_->nv12.size());
         if (detector_) {
             constexpr std::size_t area = width * height;
             std::reverse_copy(frame_->nv12.begin(), frame_->nv12.begin() + area, upright_.begin());
-            for (std::size_t i = area; i < upright_.size(); i += 2) {
-                const auto from = frame_->nv12.size() - 2 - (i - area);
-                upright_[i] = frame_->nv12[from];
-                upright_[i + 1] = frame_->nv12[from + 1];
+            // Copy each U/V pair as two bytes to preserve its order and allow unaligned storage.
+            constexpr auto pair_bytes = sizeof(std::uint16_t);
+            auto* chroma_end = frame_->nv12.data() + frame_->nv12.size();
+            for (std::size_t i = area; i < upright_.size(); i += pair_bytes) {
+                chroma_end -= pair_bytes;
+                std::memcpy(upright_.data() + i, chroma_end, pair_bytes);
             }
             auto result = detector_->detect(inference::packed_yolo_frame(upright_.data(), upright_.size()));
             infer_ms_ = result.infer_ms;
@@ -372,14 +418,6 @@ public:
             tracks_ = tracker_.update(detections, frame_->pts_ns);
         }
         update_subject();
-        quality::Rect roi{0, 0, width, height};
-        if (const auto subject = selector_.current_observation()) {
-            const auto& box = subject->box;
-            const auto x = static_cast<int>(box.x1);
-            const auto y = static_cast<int>(box.y1);
-            roi = {x, y, static_cast<int>(box.x2) - x, static_cast<int>(box.y2) - y};
-        }
-        sharpness_ = quality::SharpnessEvaluator::evaluate_y_plane(view.y.data, width, height, width, roi);
         return had_subject && !selector_.current_observation();
     }
 
@@ -408,13 +446,23 @@ public:
         }
     }
 
-    void telemetry(std::uint64_t now, const CaptureStatus& status, bool final = false) {
+    void telemetry(std::uint64_t now, const CaptureStatus& status, bool final = false,
+                   bool force_publish = false) {
         const bool fresh = !final && frame_ && now - frame_->pts_ns <= fresh_ns;
         if (!fresh) cancel();
-        if (fresh && frame_->pts_ns != published_) {
-            publish_nv12(opts_.runtime, frame_->nv12);
-            publish_jpeg(opts_.runtime, frame_->nv12);
+        if (fresh && frame_->pts_ns != published_ && (force_publish || now >= next_publish_ns_)) {
+            quality::Rect roi{0, 0, width, height};
+            if (const auto subject = selector_.current_observation()) {
+                const auto& box = subject->box;
+                const auto x = static_cast<int>(box.x1);
+                const auto y = static_cast<int>(box.y1);
+                roi = {x, y, static_cast<int>(box.x2) - x, static_cast<int>(box.y2) - y};
+            }
+            sharpness_ = quality::SharpnessEvaluator::evaluate_y_plane(frame_->nv12.data(), width, height, width, roi);
+            if (opts_.write_nv12) publish_nv12(opts_.runtime, frame_->nv12);
+            jpeg_.publish(frame_->nv12);
             published_ = frame_->pts_ns;
+            next_publish_ns_ = now + telemetry_ns;
         }
         const auto elapsed = now - previous_ns_;
         if (elapsed >= 1'000'000'000) {
@@ -553,6 +601,7 @@ private:
     Capture& capture_;
     record::VpuRecorder& recorder_;
     inference::BpuYoloDetector* detector_;
+    JpegPublisher jpeg_;
     tracking::ByteTracker tracker_;
     tracking::SubjectSelector selector_;
     composition::FramingAnchor anchor_{{composition::AnchorMode::BboxBaseline}};
@@ -574,12 +623,13 @@ private:
     std::uint64_t previous_ns_ = now_ns();
     std::uint64_t previous_frames_ = 0;
     std::uint64_t published_ = 0;
+    std::uint64_t next_publish_ns_ = 0;
     static constexpr std::uint64_t session_ = 1;
 };
 
 void command_input(Studio& studio, std::string& pending) {
     pollfd input{STDIN_FILENO, POLLIN, 0};
-    const auto ready = poll(&input, 1, 5);
+    const auto ready = poll(&input, 1, 15);
     if (ready < 0 && errno != EINTR) throw std::runtime_error("Studio command poll failed");
     if (ready <= 0) return;
     if (!(input.revents & (POLLIN | POLLHUP))) throw std::runtime_error("Studio command pipe failed");
@@ -620,7 +670,7 @@ int run(const Options& opts) {
                 if (auto frame = capture.frames.try_take()) subject_lost = studio.process(std::move(*frame));
                 const auto now = now_ns();
                 if (now >= due || subject_lost) {
-                    studio.telemetry(now, capture.status());
+                    studio.telemetry(now, capture.status(), false, subject_lost);
                     due = now + telemetry_ns;
                 }
             }

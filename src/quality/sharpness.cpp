@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 
 namespace pocket::quality {
 namespace {
@@ -15,15 +16,28 @@ Rect clip(Rect roi, int width, int height) {
     return {left, top, right - left, bottom - top};
 }
 
-struct Moments {
-    double count{}, mean{}, squared_deviation{};
-    void add(double value) {
-        const double delta = value - mean;
-        mean += delta / ++count;
-        squared_deviation += delta * (value - mean);
-    }
-    double variance() const { return squared_deviation / count; }
-};
+double variance(std::uint64_t sum_abs, std::uint64_t sum_squared, std::uint64_t count) {
+#if defined(__SIZEOF_INT128__)
+    __extension__ using u128 = unsigned __int128;
+    const u128 term1 = static_cast<u128>(count) * sum_squared;
+    const u128 term2 = static_cast<u128>(sum_abs) * sum_abs;
+    if (term1 <= term2) return 0.0;
+    const double n = static_cast<double>(count);
+    return static_cast<double>(term1 - term2) / (n * n);
+#else
+    const long double n = static_cast<long double>(count);
+    const long double num = n * static_cast<long double>(sum_squared) -
+                            static_cast<long double>(sum_abs) * static_cast<long double>(sum_abs);
+    return num > 0.0L ? static_cast<double>(num / (n * n)) : 0.0;
+#endif
+}
+
+double variance_signed(std::int64_t sum, std::uint64_t sum_squared, std::uint64_t count) {
+    const std::uint64_t sum_abs = sum < 0
+        ? static_cast<std::uint64_t>(-(sum + 1)) + 1u
+        : static_cast<std::uint64_t>(sum);
+    return variance(sum_abs, sum_squared, count);
+}
 
 // Scale by 15 so both pixel and cell boundaries are integral.
 double overlap(int start, int length, int extent, int cell) {
@@ -41,26 +55,50 @@ SharpnessMetrics SharpnessEvaluator::evaluate_y_plane(const std::uint8_t* y_plan
     roi = clip(roi, width, height);
     if (roi.w < 3 || roi.h < 3) return {};
 
-    Moments intensity, laplacian;
-    double gradient_sum = 0;
-    for (int y = roi.y; y < roi.y + roi.h; ++y) {
-        const auto* row = y_plane + std::size_t(y) * stride;
-        for (int x = roi.x; x < roi.x + roi.w; ++x) {
-            intensity.add(row[x]);
-            if (y == roi.y || y == roi.y + roi.h - 1 ||
-                x == roi.x || x == roi.x + roi.w - 1) continue;
-            const auto* above = row - stride;
-            const auto* below = row + stride;
-            laplacian.add(above[x] + below[x] + row[x-1] + row[x+1] - 4 * row[x]);
+    const int right = roi.x + roi.w - 1;
+    const int bottom = roi.y + roi.h - 1;
+    const auto pixel_count = static_cast<std::uint64_t>(roi.w) * roi.h;
+    const auto inner_count = static_cast<std::uint64_t>(roi.w - 2) * (roi.h - 2);
+    constexpr auto max_sum = std::numeric_limits<std::uint64_t>::max();
+    constexpr auto max_offset = std::numeric_limits<std::ptrdiff_t>::max();
+    // The Sobel bound also covers both Laplacian accumulators, including the signed sum.
+    if (pixel_count > max_sum / (255 * 255) || inner_count > max_sum / (2 * 1020 * 1020) ||
+        static_cast<std::uint64_t>(bottom) * stride + right > static_cast<std::uint64_t>(max_offset)) {
+        return {};
+    }
+
+    std::uint64_t sum_y = 0, sum_y2 = 0, sum_lap2 = 0, grad_sum = 0;
+    std::int64_t sum_lap = 0;
+    const auto add_intensity = [&](int value) {
+        sum_y += value;
+        sum_y2 += value * value;
+    };
+    const auto* top_row = y_plane + static_cast<std::size_t>(roi.y) * stride;
+    const auto* bottom_row = y_plane + static_cast<std::size_t>(bottom) * stride;
+    for (int x = roi.x; x <= right; ++x) {
+        add_intensity(top_row[x]);
+        add_intensity(bottom_row[x]);
+    }
+    for (int y = roi.y + 1; y < bottom; ++y) {
+        const auto* row = y_plane + static_cast<std::size_t>(y) * stride;
+        const auto* above = row - stride;
+        const auto* below = row + stride;
+        add_intensity(row[roi.x]);
+        add_intensity(row[right]);
+        for (int x = roi.x + 1; x < right; ++x) {
+            add_intensity(row[x]);
+            const int lap = above[x] + below[x] + row[x-1] + row[x+1] - 4 * row[x];
+            sum_lap += lap;
+            sum_lap2 += lap * lap;
             const int gx = above[x+1] - above[x-1] + 2 * (row[x+1] - row[x-1])
                          + below[x+1] - below[x-1];
             const int gy = below[x-1] - above[x-1] + 2 * (below[x] - above[x])
                          + below[x+1] - above[x+1];
-            gradient_sum += gx * gx + gy * gy;
+            grad_sum += gx * gx + gy * gy;
         }
     }
-    SharpnessMetrics result{laplacian.variance(), gradient_sum / laplacian.count,
-                            std::sqrt(intensity.variance()), SharpnessLabel::Sharp};
+    SharpnessMetrics result{variance_signed(sum_lap, sum_lap2, inner_count), double(grad_sum) / inner_count,
+                            std::sqrt(variance(sum_y, sum_y2, pixel_count)), SharpnessLabel::Sharp};
     if (result.contrast_std < thresholds.low_texture_std) {
         result.label = SharpnessLabel::LowTexture;
     } else if (result.laplacian_var < thresholds.blur_laplacian_var) {

@@ -27,5 +27,10 @@
 | [P2-C-001](P2_DEBUG_LESSONS.md#p2-c-001) | NumPy 2.2.6 与旧 SDK 扩展 ABI 不兼容 | 使用系统 NumPy 1.26.4 推理通过 | 核对解释器和包版本 | 内部记录 |
 | [P2-C-002](P2_DEBUG_LESSONS.md#p2-c-002) | 官方预处理结果的嵌套字典打印失败 | 参考推理与同图核对通过 | 按模型名和输入名检查张量 | 内部记录 |
 | [TOOL-001](TOOL_DEBUG_LESSONS.md) | 同一时间戳导致第二次归档失败 | 已关闭，主机工具 | 固定时钟回归 | 内部案例 |
+| [A3-UART-001](STAGE_AE_DEBUG_LESSONS.md#a3-uart-001xf-a5-偏航控制字节误用角度模式0x000x08导致点动无响应) | XF(A5) 偏航控制字节误用角度模式 `0x00/0x08` | 已关闭（`1d657c4`，偏航 10/10） | 外部录像待补 | 内部案例 |
+| [E1-UART-001](STAGE_AE_DEBUG_LESSONS.md#e1-uart-001serialportread-8-ms-读超时短于-xf-a5-实际往返导致-valid_ratio0107) | `SerialPort.read()` `8 ms` 超时短于 XF(A5) RTT | 已关闭（`e74ceae`，复测 `99.89%`） | — | 内部案例 |
+| [E2-LIFE-001](STAGE_AE_DEBUG_LESSONS.md#e2-life-001studio-standby--live-重复启停触发-lifecyclecsv-独占冲突) | Studio 重复启停触发 `lifecycle.csv` 独占冲突 | 已关闭（`d48bc90`，5 阶段冒烟过） | — | 内部案例 |
+| [P7-B-FD-001](STAGE_AE_DEBUG_LESSONS.md#p7-b-fd-001hbdnnbpu-首次初始化惰性打开-7-个进程级单例句柄) | `hbDNN/BPU` 首次初始化惰性持有 7 个单例 FD | 已定位边界（R2/R3 `13→13`） | — | 内部记录 |
+| [P7-PERF-001](STAGE_AE_DEBUG_LESSONS.md#p7-perf-001cortex-a55-cpu-与内存热点定位及-e3-ab-实测) | Cortex-A55 主线程/堆分配热点与 E3 A/B 实测 | 已关闭（主线程 `−37.5%`、RSS `−6.2%`） | — | 面试案例 |
 
 新条目按[记录规则](../DEBUG.md)编号，阶段笔记中保留原始相对路径。无新增事件时只在评审单注明。

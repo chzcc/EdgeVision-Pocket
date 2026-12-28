@@ -143,6 +143,10 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(test_frame_pool tests/common/test_frame_pool.cpp)
+    target_link_libraries(test_frame_pool PRIVATE pocket_record)
+    add_test(NAME frame_pool COMMAND test_frame_pool)
+
     add_executable(test_fault_and_latency tests/fault/test_fault_and_latency.cpp)
     target_link_libraries(test_fault_and_latency PRIVATE pocket_modes pocket_tracking pocket_core)
     add_test(NAME fault_and_latency COMMAND test_fault_and_latency)

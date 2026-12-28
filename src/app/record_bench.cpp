@@ -1,3 +1,4 @@
+#include "common/frame_pool.hpp"
 #include "common/latest_slot.hpp"
 #include "inference/bpu_yolo.hpp"
 #include "media/x5_camera.hpp"
@@ -98,17 +99,30 @@ Options options(int argc, char** argv) {
     return opts;
 }
 
-FramePtr owned_frame(const X5Camera::FrameLease& lease, int width, int height) {
+FramePtr owned_frame(const X5Camera::FrameLease& lease, int width, int height,
+                     pocket::common::FramePool* pool = nullptr) {
     const auto pixels = lease.nv12();
-    const auto y_size = static_cast<std::size_t>(width) * height;
-    auto frame = std::make_shared<Frame>(Frame{lease.frame_id(), lease.received_ns(), {}});
+    const auto row_bytes = static_cast<std::size_t>(width);
+    const auto y_size = row_bytes * height;
+    const auto copy_plane = [row_bytes](pocket::inference::Nv12Plane plane, int rows, std::uint8_t* dest) {
+        if (plane.stride == row_bytes) {
+            std::memcpy(dest, plane.data, rows * row_bytes);
+        } else {
+            for (int row = 0; row < rows; ++row) {
+                std::memcpy(dest + row * row_bytes, plane.data + row * plane.stride, row_bytes);
+            }
+        }
+    };
+    const auto copy_pixels = [&](std::uint8_t* dest) {
+        copy_plane(pixels.y, height, dest);
+        copy_plane(pixels.uv, height / 2, dest + y_size);
+    };
+    const auto id = lease.frame_id();
+    const auto pts_ns = lease.received_ns();
+    if (pool) return pool->acquire(id, pts_ns, copy_pixels);
+    auto frame = std::make_shared<Frame>(Frame{id, pts_ns, {}});
     frame->nv12.resize(y_size * 3 / 2);
-    for (int row = 0; row < height; ++row) {
-        std::memcpy(frame->nv12.data() + row * width, pixels.y.data + row * pixels.y.stride, width);
-    }
-    for (int row = 0; row < height / 2; ++row) {
-        std::memcpy(frame->nv12.data() + y_size + row * width, pixels.uv.data + row * pixels.uv.stride, width);
-    }
+    copy_pixels(frame->nv12.data());
     return frame;
 }
 
@@ -309,7 +323,7 @@ private:
                 FramePtr preview;
                 {
                     const auto lease = camera_.acquire(X5Camera::Stream::preview, 80);
-                    if (lease) preview = owned_frame(lease, record_width, record_height);
+                    if (lease) preview = owned_frame(lease, record_width, record_height, &preview_pool_);
                 }
                 if (detection) latest_.publish(std::move(detection));
                 if (preview) {
@@ -350,6 +364,7 @@ private:
     X5Camera& camera_;
     VpuRecorder& recorder_;
     SnapshotBench* shots_;
+    pocket::common::FramePool preview_pool_{8, record_bytes};
     pocket::common::LatestSlot<FramePtr> latest_;
     std::atomic<bool> stop_{false};
     std::atomic<bool> ready_{false};
