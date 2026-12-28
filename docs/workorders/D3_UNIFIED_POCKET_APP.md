@@ -1,6 +1,6 @@
 # 工单 D3：整机单进程编排 `pocket_app` 与 P5-C 录像开关 A/B 实测
 
-> 状态：待派发（`L3-high`，通过 `codex-lb`）　·　阶段：Stage C/D 整机集成　·　对应清单：[P5-C 整机演示与回归](../tasks/P5_RECORDING.md#part-c整机演示与回归)　·　前置：[C1 评审](../reviews/C1_CPP_MEDIA_BPU_REVIEW.md) · [C3 评审](../reviews/C3_VPU_RECORD_SNAPSHOT_REVIEW.md)
+> 状态：✅ 已完成（见 [D3 评审](../reviews/D3_UNIFIED_APP_REVIEW.md)：3/3 `--demo`、A/B 3+3×60 s `36,000/36,000` 零超 20 ms、`30.017 FPS`、Docker 与 X5 三门禁均 **20/20**）　·　阶段：Stage C/D 整机集成　·　对应清单：[P5-C 整机演示与回归](../tasks/P5_RECORDING.md#part-c整机演示与回归)　·　前置：[C1 评审](../reviews/C1_CPP_MEDIA_BPU_REVIEW.md) · [C3 评审](../reviews/C3_VPU_RECORD_SNAPSHOT_REVIEW.md)
 
 ## 1. 目标
 
