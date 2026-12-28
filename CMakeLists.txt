@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.16)
 project(EdgeVisionPocket VERSION 0.0.1 LANGUAGES CXX)
 
+option(POCKET_ENABLE_X5_SDK "Enable RDK X5 HBN/DNN C++ targets" OFF)
+
 set(POCKET_PLATFORM host CACHE STRING "Native build platform: host or x5")
 set_property(CACHE POCKET_PLATFORM PROPERTY STRINGS host x5)
 set(POCKET_SANITIZER none CACHE STRING "Sanitizer: none, address or thread")
@@ -21,7 +23,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 if(MSVC)
     add_compile_options(/W4 /WX /utf-8)
 else()
-    add_compile_options(-Wall -Wextra -Werror)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wall>
+                        $<$<COMPILE_LANGUAGE:CXX>:-Wextra>
+                        $<$<COMPILE_LANGUAGE:CXX>:-Werror>)
 endif()
 if(NOT POCKET_SANITIZER STREQUAL "none")
     if(MSVC OR NOT POCKET_SANITIZER MATCHES "^(address|thread)$")
@@ -39,6 +43,9 @@ endif()
 
 message(STATUS "Pocket P1-B: ${POCKET_PLATFORM}, ${CMAKE_SYSTEM_PROCESSOR}, ${POCKET_SANITIZER}")
 find_package(Threads REQUIRED)
+add_library(pocket_yolo_postprocess STATIC src/inference/yolo_postprocess.cpp)
+target_include_directories(pocket_yolo_postprocess PUBLIC src)
+
 add_library(pocket_modes STATIC src/modes/shoot_mode.cpp)
 target_include_directories(pocket_modes PUBLIC src)
 
@@ -64,6 +71,34 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     if(POCKET_PLATFORM STREQUAL "x5" AND POCKET_SANITIZER STREQUAL "none")
         target_compile_definitions(pocket_uart PRIVATE POCKET_X5_HOLD)
     endif()
+endif()
+
+if(POCKET_ENABLE_X5_SDK)
+    if(NOT POCKET_PLATFORM STREQUAL "x5")
+        message(FATAL_ERROR "POCKET_ENABLE_X5_SDK requires the x5 platform profile")
+    endif()
+    enable_language(C)
+    set(x5_sdk_samples "/app/multimedia_samples" CACHE PATH "X5 multimedia SDK samples")
+    set(x5_sensors "${x5_sdk_samples}/vp_sensors")
+    find_path(x5_dnn_include dnn/hb_dnn.h REQUIRED)
+    find_path(x5_hbn_include hbn_api.h REQUIRED)
+    find_library(x5_dnn dnn REQUIRED)
+    foreach(lib IN ITEMS cam vpf hbmem)
+        find_library(x5_${lib} ${lib} HINTS /usr/hobot/lib REQUIRED)
+    endforeach()
+    if(NOT EXISTS "${x5_sensors}/vp_sensors.c")
+        message(FATAL_ERROR "X5 vendor sensor configurations missing from ${x5_sensors}")
+    endif()
+    file(GLOB sensor_configs CONFIGURE_DEPENDS "${x5_sensors}/*/*.c")
+    add_library(pocket_x5_sensors STATIC "${x5_sensors}/vp_sensors.c" ${sensor_configs})
+    target_include_directories(pocket_x5_sensors SYSTEM PUBLIC "${x5_sensors}"
+        "${x5_hbn_include}" /usr/hobot/include /usr/hobot/include/HAL)
+
+    add_executable(pocket_vision_bench src/app/vision_bench.cpp src/media/x5_camera.cpp
+        src/inference/bpu_yolo.cpp)
+    target_include_directories(pocket_vision_bench SYSTEM PRIVATE "${x5_dnn_include}")
+    target_link_libraries(pocket_vision_bench PRIVATE pocket_yolo_postprocess pocket_tracking
+        pocket_x5_sensors "${x5_cam}" "${x5_vpf}" "${x5_hbmem}" "${x5_dnn}")
 endif()
 
 include(CTest)
@@ -118,4 +153,8 @@ if(BUILD_TESTING)
     add_test(NAME missing_file COMMAND "${CMAKE_COMMAND}"
         "-DAPP=$<TARGET_FILE:pocket_replay>" "-DINPUT=${samples}.absent"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/missing_file.cmake")
+
+    add_executable(test_yolo_postprocess tests/inference/test_yolo_postprocess.cpp)
+    target_link_libraries(test_yolo_postprocess PRIVATE pocket_yolo_postprocess pocket_tracking)
+    add_test(NAME yolo_postprocess COMMAND test_yolo_postprocess)
 endif()
