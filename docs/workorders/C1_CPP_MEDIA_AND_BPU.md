@@ -1,6 +1,6 @@
 # 工单 C1：C++17 单进程硬件 ISP + BPU YOLO11n 收敛
 
-> 状态：待派发（`L3-high`，通过 `codex-lb`）　·　阶段：Stage C　·　前置：A1 硬件 ISP 恢复（12/12 + 600s 零缺号）与 `P1-B-004` 复验
+> 状态：✅ 已完成（见 [C1 评审](../reviews/C1_CPP_MEDIA_BPU_REVIEW.md)：`hbDNN 1.24.5` 单进程 C++17 收敛，30 图 64/64 IoU `0.999997`，60 s `29.97 FPS`，`FrameLease 3600/3600`，FD `73→73`，`L4-high` `NO_BLOCKER` 并完成加固复验）　·　阶段：Stage C　·　前置：A1 硬件 ISP 恢复（12/12 + 600s 零缺号）与 `P1-B-004` 复验
 
 ## 1. 目标
 

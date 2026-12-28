@@ -11,7 +11,7 @@
 | 阶段 | 已验证事实 | 遗留阻塞 |
 |---|---|---|
 | [P0 硬件与基线](tasks/P0_HARDWARE.md) | RDK X5 V1.0 + IMX415-FL2.8 + C-20T 三轴；4K 30.016 fps，千帧零缺号，10/10 启停，双端回放通过 | 主机 Docker TSan 已知环境阻塞（`P0-C-002`） |
-| [P1 UART 与状态机](tasks/P1_UART.md) | 100 Hz 600s 获 60,000/60,000 有效应答，最大间隔 10.165 ms；俯仰点动 10/10 | 偏航方向/软限位/外拍待 `A3`；X5 ASan 超时（`P1-B-004`）待复查 |
+| [P1 UART 与状态机](tasks/P1_UART.md) | 100 Hz 600s 获 60,000/60,000 有效应答，最大间隔 10.165 ms；俯仰点动 10/10；X5 三门禁 17/17（`P1-B-004` 已闭环） | 偏航方向/软限位/外拍待 `A3` |
 | [P2 图像与 BPU](tasks/P2_MEDIA.md) | 硬件双路 18,010 对帧；BPU YOLO11n 平均 29.52–29.56 FPS，64 对框最低 IoU 1.000；RAW 备用链路 10/10 | 硬件 ISP 复启无帧（`P2-B-002`）待 `A1`；180° 仅在 RAW 支路生效 |
 
 详细评审见 [P0](P0_RUNBOOK.md) · [P1-B](reviews/P1_PART_B_REVIEW.md) · [P1-C](reviews/P1_PART_C_REVIEW.md) · [P2-B](reviews/P2_PART_B_REVIEW.md) · [P2-C](reviews/P2_PART_C_REVIEW.md) · [P2 备用链路](reviews/P2_RECOVERY_REVIEW.md)。
@@ -22,11 +22,11 @@
 |---|---|---|---|---|---|
 | **Stage A** 底层收敛与运动安全 | **A0** | Git 建库（`main`）、`.gitignore`、`AGENTS.md`、v2 路线图、`scripts/dispatch_codex.ps1` | Antigravity | — | ✅ 已完成 |
 | **Stage A** | [A1/P2-R](workorders/A1_P2R_ISP_RECOVERY.md) | 排查 `P2-B-002` 硬件 ISP 复启无帧；核验 `cam-service` 前置与 180° 方向 | `L3-high`（升级 `L4-high`） | 1–2 天驱动固有缺陷则转常驻管线或 180° RAW 基线 | ✅ 已恢复（[A1 评审](reviews/A1_P2R_REVIEW.md)：12/12 启停、600s 18,010 对零缺号、29.4 FPS；画面仍倒置待 C1 修正） |
-| **Stage A** | [A2](workorders/A2_DUAL_AXIS_GATE.md) | `Gate` 与 `uart_worker` 扩展 yaw+pitch 双轴、软限位、瞬时撤权与 PTY 回归 | `L3-high` + `L4-high` 终审 | 保留实机 `hold_only` 安全锁 | ✅ X5 Release+TSan 17/17（ASan 16/17，`P1-B-004` 已定因 ~5.45s 退出开销） |
+| **Stage A** | [A2](workorders/A2_DUAL_AXIS_GATE.md) | `Gate` 与 `uart_worker` 扩展 yaw+pitch 双轴、软限位、瞬时撤权与 PTY 回归 | `L3-high` + `L4-high` 终审 | 保留实机 `hold_only` 安全锁 | ✅ X5 三门禁 17/17（`P1-B-004` 已闭环，见 [C1 评审](reviews/C1_CPP_MEDIA_BPU_REVIEW.md)） |
 | **Stage A** | **A3** | 补齐 P1-C 偏航点动 10/10、双轴软限位与外部停稳录像，签收授权轴 | `L3-med` + 0-Token 审计 | 未验证轴永久禁用，roll 由固件保持 | 待确认台架后实动 |
 | **Stage B** 真机闭环 MVP | [B1](workorders/B1_TRACKER_AND_IDENTITY.md) | 迁入升级 RK `ByteTracker` + `LatestSlot` + `epoch` 主角选择器，6 类×3 节奏回放误授权 0 | `L3-med` | 纯回放不打开串口；先人体框基线 | ✅ X5 Release+TSan 17/17（18/18 回放 0 误授权） |
 | **Stage B** | [B2](workorders/B2_OFFLINE_CALIB_AND_SERVO.md) | 内参畸变标定 + `atan2` 视觉伺服 + 2D 闭环仿真（20/20 阶跃，前馈降稳态误差 68.6%） | `L3-high` | 反向/发散立即撤权退单轴 | ✅ 离线通过（Release+ASan 15/15；待 X5 实物标定与实拍） |
-| **Stage C** 影像与伺服深化 | **C1** | C++17 单进程收敛（`VIN→ISP→VSE` RAII + `libdnn` YOLO11n，淘汰 Python 桥接），30 图 IoU ≥0.98 | `L3-high` | 允许有界拷贝，受阻隔离接口 | 待上电 |
+| **Stage C** 影像与伺服深化 | [C1](workorders/C1_CPP_MEDIA_AND_BPU.md) | C++17 单进程收敛（`VIN→ISP→VSE` RAII + `libdnn` YOLO11n，淘汰 Python 桥接），30 图 IoU ≥0.98 | `L3-high` + `L4-high` 审计 | 允许有界拷贝，受阻隔离接口 | ✅ 已完成（[C1 评审](reviews/C1_CPP_MEDIA_BPU_REVIEW.md)：64/64 IoU `0.999997`、60s `29.97 FPS`、3600/3600、FD 73→73；Docker 18/18） |
 | **Stage C** | [C2](workorders/C2_OFFLINE_COMPOSITION_AND_QUALITY.md) | 眼线构图（50%/35% + 肩部兜底 1.5s 失效）+ 纯 Y 平面清晰度/15×15 AFM 聚合 | `L3-med` | 无关键点退人体框，无 AFM 用 Y 梯度 | ✅ 离线通过（Release+ASan 16/16，已修复时钟回退兜底锁存；待接实拍） |
 | **Stage C** | **C3** | X5 VPU 硬编码 1080p ≥25 FPS 无框录像（连录 10m、启停 10/10）+ 停稳抓拍 ≥18/20，慢盘不拖控制 | `L3-high` | 无 ISP 时 720p 单列演示 | 待上电 |
 | **Stage D** 增稳与可靠性 | [D1](workorders/D_OFFLINE_MODES_FAULTS_AND_TOOLS.md) | `ModeManager` 6 向切换 30/30 + 纯标准库增稳/构图评测器 + X5 预检脚本 | `L3-med` + `L1-med` | 缺基座测量/支架则止于台架 | ✅ 离线通过（待 X5 实机增稳数据与预检） |

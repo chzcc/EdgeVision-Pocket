@@ -40,6 +40,8 @@
 
 **[2026-12-28 实测定因]**　X5 预检 [test-native-address.log](../../../outputs/edgevision-pocket/preflight/20261228T020540Z-x5/test-native-address.log) 显示 X5 原生 Release 和 Full TSan 均 **17/17** 通过，ASan/LSan 为 **16/17**（0 报错），且单次无串口测试耗时均达 `5.44–5.47 s`（`bad_sample` `5.45 s`、`replay_cli` `5.44 s`、`missing_file` `5.47 s`）。证实 X5 ASan/LSan 进程退出开销本身超过 `test_worker.py` 硬编码的 `task.wait(timeout=2)`，后续仅需按 ASan 场景放宽测试器等待时间即可关闭。
 
+**[2026-12-28 修复关闭]**　提交 `fd8a1b7` 在 `CMakeLists.txt` 对 `POCKET_SANITIZER STREQUAL "address"` 设置 `TIMEOUT 120` 与 `ENVIRONMENT "POCKET_ASAN=1"`，在 `tests/pty/test_worker.py` 仅当 `POCKET_ASAN=1` 时放宽 `task.wait(timeout=12)` 与 `elapsed<90`（保留全部 30 ms / ≤20 ms 安全断言）。X5 复验 [preflight/20261228T024326Z-x5-p1b004](../../../outputs/edgevision-pocket/preflight/20261228T024326Z-x5-p1b004/summary.json) 三门禁全过：`none` **17/17**（`5.72 s`）、`address` **17/17**（`147.62 s`，`uart_worker` `60.01 s`，0 ASan/LSan 报错）、`thread` **17/17**（`7.82 s`）。
+
 [串口运行手册](../P1_B_RUNBOOK.md) · [返回索引](INDEX.md)
 
 ## P1-C-001　俯仰指令、编码器与画面坐标的方向
