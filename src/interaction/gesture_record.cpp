@@ -15,7 +15,7 @@ SelfieSelector::SelfieSelector(SelfieConfig config) : config_(config) {
 void SelfieSelector::set_enabled(bool enabled) {
     if (enabled_ == enabled) return;
     enabled_ = enabled;
-    candidate_.reset();
+    has_candidate_ = false;
     consecutive_frames_ = 0;
 }
 
@@ -39,51 +39,64 @@ std::optional<std::uint64_t> SelfieSelector::update(const std::vector<tracking::
             unique = track.track_id;
         }
     }
-    if (unique != candidate_) {
-        candidate_ = unique;
+    if (unique.has_value() != has_candidate_ || (unique && *unique != candidate_)) {
+        has_candidate_ = unique.has_value();
+        candidate_ = unique.value_or(0);
         consecutive_frames_ = 0;
     }
-    if (!candidate_) return std::nullopt;
+    if (!has_candidate_) return std::nullopt;
     if (consecutive_frames_ < config_.stable_frames) ++consecutive_frames_;
-    return consecutive_frames_ >= config_.stable_frames ? candidate_ : std::nullopt;
+    if (consecutive_frames_ >= config_.stable_frames) return candidate_;
+    return std::nullopt;
 }
 
 GestureDecision GestureRecordController::update(GestureType gesture, bool multi_person, std::uint64_t now_ns) {
-    const bool fresh = !last_update_ns_ || now_ns > *last_update_ns_;
-    const bool gap_too_large = last_update_ns_ && fresh && (now_ns - *last_update_ns_ > config_.max_gap_ns);
-    if (fresh) last_update_ns_ = now_ns;
-    if (gap_too_large) confirm_since_.reset();
+    const bool fresh = !has_last_update_ns_ || now_ns > last_update_ns_;
+    const bool gap_too_large = has_last_update_ns_ && fresh && (now_ns - last_update_ns_ > config_.max_gap_ns);
+    if (fresh) {
+        last_update_ns_ = now_ns;
+        has_last_update_ns_ = true;
+    }
+    if (gap_too_large) has_confirm_since_ = false;
     if (multi_person || gesture == GestureType::Ambiguous) {
-        confirm_since_.reset();
+        has_confirm_since_ = false;
         return {false, recording_active_, GestureCue::RejectedAmbiguous, false};
     }
-    if (last_toggle_ns_ && *last_update_ns_ - *last_toggle_ns_ < config_.cooldown_ns) {
+    if (has_last_toggle_ns_ && last_update_ns_ - last_toggle_ns_ < config_.cooldown_ns) {
         return {false, recording_active_, GestureCue::Cooldown, false};
     }
     const auto normal_cue = recording_active_ ? GestureCue::Recording : GestureCue::Idle;
     const auto target = recording_active_ ? GestureType::ClosedFistStop : GestureType::OpenPalmStart;
     if (gesture != target || !fresh) {
-        confirm_since_.reset();
+        has_confirm_since_ = false;
         return {false, recording_active_, normal_cue, false};
     }
-    if (!confirm_since_) confirm_since_ = now_ns;
-    if (now_ns - *confirm_since_ < config_.dwell_ns) {
+    if (!has_confirm_since_) {
+        confirm_since_ = now_ns;
+        has_confirm_since_ = true;
+    }
+    if (now_ns - confirm_since_ < config_.dwell_ns) {
         const auto cue = recording_active_ ? GestureCue::ConfirmingStop : GestureCue::ConfirmingStart;
         return {false, recording_active_, cue, false};
     }
-    confirm_since_.reset();
+    has_confirm_since_ = false;
     last_toggle_ns_ = now_ns;
+    has_last_toggle_ns_ = true;
     recording_active_ = !recording_active_;
     return {true, recording_active_, recording_active_ ? GestureCue::Recording : GestureCue::Cooldown, false};
 }
 
 GestureDecision GestureRecordController::cancel(std::optional<std::uint64_t> now_ns) {
-    confirm_since_.reset();
-    if (now_ns && (!last_update_ns_ || *now_ns > *last_update_ns_)) {
+    has_confirm_since_ = false;
+    if (now_ns && (!has_last_update_ns_ || *now_ns > last_update_ns_)) {
         last_update_ns_ = *now_ns;
+        has_last_update_ns_ = true;
     }
     const bool was_recording = recording_active_;
-    if (was_recording) last_toggle_ns_ = last_update_ns_;
+    if (was_recording) {
+        last_toggle_ns_ = last_update_ns_;
+        has_last_toggle_ns_ = has_last_update_ns_;
+    }
     recording_active_ = false;
     return {was_recording, false, GestureCue::Idle, false};
 }

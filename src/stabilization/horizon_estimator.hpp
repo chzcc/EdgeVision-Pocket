@@ -25,6 +25,7 @@ public:
 
 private:
     std::vector<float> down_, tmp_, smooth_;
+    std::vector<float> col_sum_;
 };
 
 HorizonEstimate estimate_horizon_y_plane(const std::uint8_t* y_plane, int width, int height,

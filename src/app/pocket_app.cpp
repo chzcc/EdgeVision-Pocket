@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -67,6 +68,8 @@ struct Options {
     bool demo{};
     bool record{};
     bool horizon{};
+    int horizon_stride = 3;
+    bool has_horizon_stride = false;
     bool eis{};
 };
 
@@ -99,12 +102,23 @@ Options options(int argc, char** argv) {
             else throw std::invalid_argument("use --speed slow, standard or fast");
         } else if (arg == "--horizon" && !result.horizon) {
             result.horizon = true;
+        } else if (arg == "--horizon-stride" && !result.has_horizon_stride && i + 1 < argc) {
+            const std::string_view setting = argv[++i];
+            const auto end = setting.data() + setting.size();
+            const auto parsed = std::from_chars(setting.data(), end, result.horizon_stride, 10);
+            if (parsed.ec != std::errc{} || parsed.ptr != end ||
+                result.horizon_stride < 1 || result.horizon_stride > 30) {
+                throw std::invalid_argument("--horizon-stride requires an integer from 1 to 30");
+            }
+            result.has_horizon_stride = true;
         } else if (arg == "--eis" && !result.eis) {
             result.eis = true;
         } else {
             throw std::invalid_argument("invalid argument: " + std::string(arg));
         }
     }
+    if (result.has_horizon_stride && !result.horizon)
+        throw std::invalid_argument("--horizon-stride requires --horizon");
     if (result.demo == ab || has_record != ab || result.out.empty())
         throw std::invalid_argument("select --demo or --ab-seconds 60 --record on|off and a new --out directory");
     return result;
@@ -545,6 +559,8 @@ int run(const Options& opts) {
     bool ambiguous = false, expired = false, acknowledged = false, restarted = false;
     std::vector<double> bpu, postprocess, orchestrator;
     std::vector<double> horizon_ms, eis_ms;
+    std::uint64_t vision_index = 0;
+    std::size_t horizon_evaluated_frames = 0;
     std::size_t horizon_valid_frames = 0;
     double eis_min_retain = 1.0;
     stabilization::HorizonEstimator horizon;
@@ -605,15 +621,17 @@ int run(const Options& opts) {
         write_event(events, event);
         if (recording) recorder.offer(pair.preview);
         const bool in_window = start && now >= start;
-        if (opts.horizon) {
+        if (opts.horizon && vision_index % static_cast<std::uint64_t>(opts.horizon_stride) == 0) {
             const auto horizon_begin = mono_ns();
             const auto estimate = horizon.estimate_y_plane(low.nv12.data(), yolo_width, yolo_height, yolo_width);
             const auto horizon_end = mono_ns();
             if (in_window) {
                 horizon_ms.push_back((horizon_end - horizon_begin) / 1e6);
+                ++horizon_evaluated_frames;
                 horizon_valid_frames += estimate.valid;
             }
         }
+        ++vision_index;
         if (opts.eis) {
             const auto eis_begin = mono_ns();
             eis::EisMotion shift{};
@@ -686,7 +704,9 @@ int run(const Options& opts) {
     summary << ",\"orchestrator_ms\":";
     write_percentiles(summary, percentiles(orchestrator));
     if (opts.horizon) {
-        summary << ",\"horizon_ms\":";
+        summary << ",\"horizon_stride\":" << opts.horizon_stride
+                << ",\"horizon_evaluated_frames\":" << horizon_evaluated_frames
+                << ",\"horizon_ms\":";
         write_percentiles(summary, percentiles(std::move(horizon_ms)));
         summary << ",\"horizon_valid_frames\":" << horizon_valid_frames;
     }

@@ -15,6 +15,7 @@ namespace {
 constexpr int patch_half = 2;
 constexpr int patch_side = 2 * patch_half + 1;
 constexpr int max_match_cost = patch_side * patch_side * 32;
+constexpr int kStackMapCap = 2048;
 
 struct Offset {
     int x;
@@ -113,7 +114,7 @@ bool valid_window(const EisCropWindow& win, int width, int height) {
 
 template<int sample_bytes>
 void resize_plane(const std::uint8_t* src, int width, int height, int stride,
-                  const EisCropWindow& win, std::uint8_t* dst, std::vector<int>& x_map) {
+                  const EisCropWindow& win, std::uint8_t* dst, int* x_map) {
     const int cols = width / sample_bytes;
     const int rows = height / sample_bytes;
     // For UV, project each output chroma cell's center in luma coordinates,
@@ -126,8 +127,9 @@ void resize_plane(const std::uint8_t* src, int width, int height, int stride,
         const auto* row = src + static_cast<std::ptrdiff_t>(source_y) * stride;
         auto* out = dst + static_cast<std::ptrdiff_t>(y) * width;
         for (int x = 0; x < cols; ++x) {
-            out[sample_bytes * x] = row[x_map[x]];
-            if constexpr (sample_bytes == 2) out[2 * x + 1] = row[x_map[x] + 1];
+            const int sx = x_map[x];
+            out[sample_bytes * x] = row[sx];
+            if constexpr (sample_bytes == 2) out[2 * x + 1] = row[sx + 1];
         }
     }
 }
@@ -222,7 +224,13 @@ bool EisStabilizer::crop_and_resize_y_plane(const std::uint8_t* src, int width, 
                                            const EisCropWindow& win, std::uint8_t* dst) const {
     if (src == nullptr || dst == nullptr || src == dst || !valid_plane(width, height, stride) ||
         !valid_window(win, width, height)) return false;
-    std::vector<int> x_map(width);
+    std::array<int, kStackMapCap> stack_map{};
+    std::vector<int> heap_map;
+    int* x_map = stack_map.data();
+    if (width > kStackMapCap) {
+        heap_map.resize(static_cast<std::size_t>(width));
+        x_map = heap_map.data();
+    }
     resize_plane<1>(src, width, height, stride, win, dst, x_map);
     return true;
 }
@@ -240,7 +248,13 @@ bool EisStabilizer::crop_and_resize_nv12(const std::uint8_t* src, int width, int
     if (bytes - 1 > std::numeric_limits<std::uintptr_t>::max() - upper ||
         upper - std::min(to, from) < bytes) return false;
 
-    std::vector<int> x_map(width);
+    std::array<int, kStackMapCap> stack_map{};
+    std::vector<int> heap_map;
+    int* x_map = stack_map.data();
+    if (width > kStackMapCap) {
+        heap_map.resize(static_cast<std::size_t>(width));
+        x_map = heap_map.data();
+    }
     resize_plane<1>(src, width, height, width, win, dst, x_map);
     resize_plane<2>(src + area, width, height, width, win, dst + area, x_map);
     return true;

@@ -81,4 +81,22 @@
 - **`[NOTE]` 帧预算取舍**：E5 在 X5 单机同会话将 `HorizonEstimator` 从 `10.48 ms` 降至 `7.21 ms`（`−31.2%`），但与 BPU（`10.17 ms`）、后处理（`2.32 ms`）和 EIS（`2.27 ms`）**全同步**跑在 `pocket_app` 单视觉线程时，并发 `horizon_ms` 达 `14.24 ms`，使 `vision_fps` 降至 `21.73 FPS`（`superseded=17`）；100 Hz 控制线程完全隔离未受影响（`248/248`、`>20 ms = 0`）。生产默认应保持 `--horizon` 按需开启或降频至 5–10 Hz / 旁路线程。
 - **`[NOTE]` GCC 11/12 误报**：X5 GCC `11.2.0` 与 Docker GCC `12.2.0` 在 `-O3` 下均对既存 `gate.hpp` 和 `gesture_record.cpp` 触发 `-Werror=maybe-uninitialized`（GCC PR104982）。当前以 `-Wno-maybe-uninitialized` 绕过（ASan Debug 全严格零抑制通过），后续可替换为显式 `bool + value` 成员消除对编译选项的依赖。
 
+---
+
+## E6-CACHE-001　`HorizonEstimator` 列主序滑窗 L1D 抖动、`cam-service` 前置与短窗 `schedutil` 降频
+
+- **状态**：已关闭并记录边界（[E6 评审](../reviews/E6_REALTIME_HORIZON_HYGIENE_STUDIO_REVIEW.md)）
+- **`[NOTE]` Cache 优化实测**：原 `blur_line(..., h2, w2)` 在垂直滤波时按行跨度（`w2 = 320` floats = `1,280 B`）跨列读写，严重浪费 Cortex-A55 L1D Cache 行。改为行主序 `blur_vertical`（连续维护 `col_sum_` 并用 ARM64 NEON 每次更新 4 列）+ NEON 2×2 下采样后，X5 `1.2 GHz` 单算子耗时由 E5 `7.21 ms` 降至 **`4.83 ms`**（**`−33.0%`**，较 `4f24293` `10.48 ms` 降 **`−53.9%`**）；宿主机 x86_64 标量亦由 `714.0 us` 降至 **`281.41 us`**（**`−60.6%`**）。`--demo` 同口径 `horizon_ms` P50 由 `14.24 ms` 降至 **`9.52 ms`**（`−33.1%`），`eis_ms` P50 由 `2.27 ms` 降至 **`1.66 ms`**（`−27.1%`）。
+- **`[NOTE]` `L4-high` 浮点边界**：初版 `float` Sobel 使 `48×10` 临界用例 `grad_sq` 由 `144` 漂移至 `144.000183` 误翻 `valid=true`；垂直初始化 `3.0f * src[x] + second[x]` 亦存在潜在 FMA 舍入差异。已恢复 `double gx/gy/grad_sq` 与顺序累加 `((first + first) + first) + second[x] + third[x]`，并固化两项回归断言。
+- **`[BUG]` X5 验证脚本误停 `cam-service`**：首轮脚本手动 `systemctl stop cam-service.service`，导致 `pocket_app` 初始化阶段报错 `X5 isp_attr rc=-10`。在 RDK X5 上运行 `hbn_api` 管线时必须保持 `cam-service.service` 处于 `active` 状态；保留其运行后 `demo_stride3` 与 `demo_stride1` 均 `exit_rc=0` 正常出帧。
+- **`[NOTE]` 短窗 `schedutil` 降频**：`demo_stride3`（仅评估 18/54 帧）因负载更间歇，CPU 在 `2.55 s` 窗内由 `1200 MHz` 降至 `600 MHz`，使单次 `horizon_ms` P50 升至 `18.71 ms`；且 `2.55 s` 演示窗包含脚本主动停顿 `210 ms` 与 VPU/抓拍（max `359–419 ms`），故 `--demo` `vision_fps` 维持 `21.2 FPS`（100 Hz 控制全程 `100%` 应答、`>20 ms=0`）。
+
+---
+
+## E6-GCC-001　清理 `std::optional` 私有成员消除 GCC 11/12 PR104982 `-Werror=maybe-uninitialized`
+
+- **状态**：已关闭（[E6 评审](../reviews/E6_REALTIME_HORIZON_HYGIENE_STUDIO_REVIEW.md)）
+- **`[NOTE]` 根因与修复**：GCC `11.2.0`（X5）与 `12.2.0`（Docker）在 `-O3 -Wall -Wextra -Werror` 下对 `src/control/gate.hpp`（`last_joints_`、`last_output_ns_`、`intent_`）及 `src/interaction/gesture_record.{hpp,cpp}`（`candidate_`、`confirm_since_`、`last_update_ns_`、`last_toggle_ns_`）中的私有 `std::optional<T>` 触发误报。替换为显式 `bool has_..._{false}; T ..._{};` 成员对并保留全部公共签名与状态机语义。
+- **验证**：彻底移除 `-Wno-maybe-uninitialized` 后，Docker GCC `12.2.0` Release 零警告零错误，RDK X5 GCC `11.2.0` Release 项目 C++ 源码零警告零错误（仅第三方 `vp_sensors.c` 有 13 条既有 `-Wunused-result`），X5 原生 CTest **`26/26` 通过**（`17.11 sec`）。
+
 [返回排障索引](INDEX.md) · [记录规则](../DEBUG.md)

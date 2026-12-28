@@ -22,9 +22,9 @@
 | P5-A | 录像 | 10 分钟解码、启停 10 次 | [10/10 启停、600s 1080p `30.018 FPS`、18,011 帧零解码错误、时长误差 `0.061%`、慢盘采集 P95 `33.73 ms`](reviews/C3_VPU_RECORD_SNAPSHOT_REVIEW.md)；[30m 真串口并发 `53,959` 帧零解码错误、背压丢帧 `75`（`0.139%`）](reviews/P7C_30MIN_SOAK_REVIEW.md) | 通过（含 30m 串口负载） |
 | P5-B | 抓拍 | ≥18/20，错帧 0 | [20 次授权 `18/20` 原子落盘、零错帧/重复/误报（停稳角速度为台架注入）](reviews/C3_VPU_RECORD_SNAPSHOT_REVIEW.md) | 链路通过（实机角速度待 A3） |
 | P5-C | 整机演示 | 3 轮，录像负载对照 | [PTY 3/3 `--demo` + A/B 3×60 s 均 `6,000/6,000` `>20 ms=0`](reviews/D3_UNIFIED_APP_REVIEW.md)；[真 `/dev/ttyS1` 60 s 共存 `6,000/6,000`、P95 `10.056 ms`、Max `15.726 ms`、`>20 ms=0`、`30.015 FPS` 零丢帧](reviews/A3_YAW_AND_COEX_REVIEW.md) | 通过（含真串口 1080p 共存） |
-| P6-A | 增稳 | 分轴分频段 RMS、滚转 P95 | — | 待测 |
+| P6-A | 增稳 | 分轴分频段 RMS、滚转 P95 | [E6 `HorizonEstimator` 行主序 NEON 垂直滑窗：0°/5°/−8°/12° 最大误差 `0.0504°`，X5 `1.2 GHz` `4.83 ms`（较 E5 `−33.0%` / 较 `4f24293` `−53.9%`）](reviews/E6_REALTIME_HORIZON_HYGIENE_STUDIO_REVIEW.md) | 算法 X5 已测（手持增稳待拍） |
 | P6-B | 模式切换 | 6 个方向各 5 次 | — | 待测 |
-| P6-C | 手持跟拍 | 每轮 ≥80%，误换人 0 | — | 待测 |
+| P6-C | 手持跟拍 | 每轮 ≥80%，误换人 0 | [E6 `--demo --horizon --eis`（`stride=1/3`）均 `exit_rc=0`，控制 `100%` `>20 ms=0`，同口径 `horizon_ms` P50 `14.24→9.52 ms`](reviews/E6_REALTIME_HORIZON_HYGIENE_STUDIO_REVIEW.md) | 台架演示完成（手持跟拍待拍） |
 | P7-A | 清晰度 | 4 档物距与混淆矩阵 | — | 待测 |
 | P7-B | 帧龄与异常 | 12 轮对照、6 类故障 | [60/60 故障零撤权后非零；`stall60` A/B P95 `180.04→86.71 ms`（超期 `35.9%→0%`）；实机 3×60s P95 `42.07–42.12 ms`、`FrameLease` 零泄漏（R1 `fd 6→13` 为 BPU 惰性单例，R2/R3 `13→13`）](reviews/P7B_LATENCY_FAULT_REVIEW.md) | 通过（PTY 闭环零物理运动） |
 | P7-C | 长稳 | 实机 30 分钟、模拟 2 小时 | [实机 30m：UART `179,999/179,999`（100%，`>20ms=1`）、采集 `54,064` 帧（`30.036 FPS`）、BPU `54,063` 帧、VPU `53,959` 帧 `ffmpeg` 零解码错误、`FrameLease 108,127/108,127`、FD `105→105`、RSS `32,924 KiB`、最高温 `82.52°C`](reviews/P7C_30MIN_SOAK_REVIEW.md) | 实机 30m 通过（模拟 2h 延期） |

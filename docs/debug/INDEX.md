@@ -34,6 +34,8 @@
 | [P7-PERF-001](STAGE_AE_DEBUG_LESSONS.md#p7-perf-001cortex-a55-cpu-与内存热点定位及-e3-ab-实测) | Cortex-A55 主线程/堆分配热点与 E3 A/B 实测 | 已关闭（主线程 `−37.5%`、RSS `−6.2%`） | — | 面试案例 |
 | [E4-NEON-001](STAGE_AE_DEBUG_LESSONS.md#e4-neon-001arm64-neon-内联函数拼写错误与-schedutil-降频导致实况满速-postprocess_ms-差异) | NEON `vcgtq_f32` 修正与 `schedutil` `300 MHz` 实测解释 | 已关闭（`video_eval` `1.87–2.04 ms`） | — | 面试案例 |
 | [E4-PROF-001](STAGE_AE_DEBUG_LESSONS.md#e4-prof-001record_bench-采样窗口踩到进程退出导致-cpu-记为-00) | `record_bench` 采样踩退出导致 CPU 误报 `0.0%` | 已修复并复测（`98.45%`） | — | 内部记录 |
-| [E5-PERF-001](STAGE_AE_DEBUG_LESSONS.md#e5-perf-001horizonestimator-并发帧预算实测与-gcc-1112-stdoptional--o3-误报) | `HorizonEstimator` 并发帧预算与 GCC 11/12 `std::optional` 误报 | 已定位边界（控制 `248/248` 零超时） | 后续可降频或旁路化 | 面试案例 |
+| [E5-PERF-001](STAGE_AE_DEBUG_LESSONS.md#e5-perf-001horizonestimator-并发帧预算实测与-gcc-1112-stdoptional--o3-误报) | `HorizonEstimator` 并发帧预算与 GCC 11/12 `std::optional` 误报 | 已定位边界（控制 `248/248` 零超时） | 已在 E6 闭环 | 面试案例 |
+| [E6-CACHE-001](STAGE_AE_DEBUG_LESSONS.md#e6-cache-001horizonestimator-列主序滑窗-l1d-抖动cam-service-前置与短窗-schedutil-降频) | 列主序滑窗 L1D 抖动、`cam-service` 前置与短窗 `schedutil` 降频 | 已关闭（`7.21→4.83 ms`、`−33.0%`） | 稳态 30 FPS 需看长窗口 | 面试案例 |
+| [E6-GCC-001](STAGE_AE_DEBUG_LESSONS.md#e6-gcc-001清理-stdoptional-私有成员消除-gcc-1112-pr104982--werrormaybe-uninitialized) | 清理私有 `std::optional` 消除 GCC 11/12 `-Werror=maybe-uninitialized` | 已关闭（双端严格零抑制编译，`26/26`） | — | 内部案例 |
 
 新条目按[记录规则](../DEBUG.md)编号，阶段笔记中保留原始相对路径。无新增事件时只在评审单注明。

@@ -27,7 +27,8 @@ public:
 private:
     SelfieConfig config_;
     bool enabled_ = false;
-    std::optional<std::uint64_t> candidate_;
+    bool has_candidate_{false};
+    std::uint64_t candidate_{};
     std::uint32_t consecutive_frames_ = 0;
 };
 
@@ -59,9 +60,12 @@ public:
 private:
     GestureConfig config_;
     bool recording_active_ = false;
-    std::optional<std::uint64_t> confirm_since_;
-    std::optional<std::uint64_t> last_update_ns_;
-    std::optional<std::uint64_t> last_toggle_ns_;
+    bool has_confirm_since_{false};
+    std::uint64_t confirm_since_{};
+    bool has_last_update_ns_{false};
+    std::uint64_t last_update_ns_{};
+    bool has_last_toggle_ns_{false};
+    std::uint64_t last_toggle_ns_{};
 };
 
 struct GestureBenchResult {

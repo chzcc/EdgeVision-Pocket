@@ -64,6 +64,25 @@ void horizon_cases() {
 
     check(!estimate_horizon_y_plane(edge(40.0).data(), width, height, stride).valid,
           "steep 40 deg edge was not rejected");
+
+    // E6 L4-high regressions: borderline gradient precision & vertical-init accumulation order.
+    {
+        constexpr int bw = 48, bh = 10;
+        constexpr std::uint8_t major_rows[bh]{25, 25, 29, 29, 33, 33, 31, 31, 41, 42};
+        std::vector<std::uint8_t> borderline(bw * bh);
+        for (int y = 0; y < bh; ++y) {
+            std::fill_n(borderline.data() + y * bw, bw, major_rows[y]);
+            borderline[y * bw + 10] = static_cast<std::uint8_t>(major_rows[y] - 1);
+            borderline[y * bw + 11] = static_cast<std::uint8_t>(major_rows[y] - 1);
+        }
+        const auto res = estimate_horizon_y_plane(borderline.data(), bw, bh, bw);
+        check(!res.valid && res.edge_pixels < 20, "borderline float Sobel flipped valid=true");
+
+        constexpr std::uint8_t minor_rows[bh]{24, 24, 27, 27, 28, 28, 40, 40, 37, 38};
+        for (int y = 0; y < bh; ++y) std::fill_n(borderline.data() + y * bw, bw, minor_rows[y]);
+        const auto init_res = estimate_horizon_y_plane(borderline.data(), bw, bh, bw);
+        check(!init_res.valid && init_res.edge_pixels == 0, "vertical init FMA altered edge_pixels");
+    }
     std::fill(plane.begin(), plane.end(), 123);
     check(!estimate_horizon_y_plane(plane.data(), width, height, stride).valid, "weak texture returned an angle");
     check(!estimate_horizon_y_plane(nullptr, width, height, stride).valid, "null plane passed");

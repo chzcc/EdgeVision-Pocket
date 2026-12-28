@@ -99,7 +99,8 @@ class StudioServerTest(unittest.TestCase):
     def test_milestones(self):
         code, _, data = self.request("/api/milestones")
         self.assertEqual(code, 200)
-        self.assertEqual([card["id"] for card in data["cards"]], ["A3", "C1", "C3", "D3", "P7-C"])
+        self.assertEqual([card["id"] for card in data["cards"]],
+                         ["A3", "C1", "C3", "D3", "P7-C", "E3/E4", "E5/E6"])
         soak = data["soak"]
         self.assertEqual((len(soak["temp_c"]), len(soak["rss_kib"]), len(soak["fd"])), (60, 59, 59))
         self.assertEqual((soak["temp_c"][0], max(soak["temp_c"]), soak["temp_c"][-1]), (57.26, 82.52, 82.52))
@@ -284,7 +285,7 @@ class StudioServerTest(unittest.TestCase):
         data = self.request("/api/milestones")[2]
         self.assertEqual([row["id"] for row in data["matrix"]], [f"P{p}-{part}" for p in range(9) for part in "ABC"])
         self.assertEqual({kind for row in data["matrix"] for kind in row["filters"]}, {"hardware", "offline", "pending"})
-        self.assertEqual(len(data["questions"]), 4)
+        self.assertEqual(len(data["questions"]), 6)
         self.assertTrue(all(row["question"] and row["answer"] and row["sources"] for row in data["questions"]))
 
 

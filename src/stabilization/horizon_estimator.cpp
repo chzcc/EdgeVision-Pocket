@@ -8,6 +8,10 @@
 #include <locale>
 #include <vector>
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 namespace pocket::stabilization {
 namespace {
 
@@ -16,6 +20,7 @@ constexpr int bins_per_degree = 2;
 constexpr int bin_count = 2 * zero_bin + 1;
 constexpr double pi = 3.14159265358979323846;
 constexpr int box_r = 2;
+constexpr float box_inv = 0.2f;
 
 struct AngleBin {
     double weight{};
@@ -23,23 +28,57 @@ struct AngleBin {
 };
 
 // Radius two with replicated endpoints. The caller supplies at least five samples.
-void blur_line(const float* src, float* dst, int extent, std::size_t step) {
-    constexpr float inv = 1.0f / static_cast<float>(2 * box_r + 1);
+void blur_row(const float* src, float* dst, int extent) {
     float sum = 0.0f;
-    for (int k = -box_r; k <= box_r; ++k) sum += src[std::max(k, 0) * step];
+    for (int k = -box_r; k <= box_r; ++k) sum += src[std::max(k, 0)];
     int i = 0;
     for (; i < box_r; ++i) {
-        dst[i * step] = sum * inv;
-        sum += src[(i + box_r + 1) * step] - src[0];
+        dst[i] = sum * box_inv;
+        sum += src[i + box_r + 1] - src[0];
     }
     for (; i < extent - box_r - 1; ++i) {
-        dst[i * step] = sum * inv;
-        sum += src[(i + box_r + 1) * step] - src[(i - box_r) * step];
+        dst[i] = sum * box_inv;
+        sum += src[i + box_r + 1] - src[i - box_r];
     }
-    const float last = src[(extent - 1) * step];
-    for (; i < extent; ++i) {
-        dst[i * step] = sum * inv;
-        sum += last - src[(i - box_r) * step];
+    const float last = src[extent - 1];
+    for (; i < extent - 1; ++i) {
+        dst[i] = sum * box_inv;
+        sum += last - src[i - box_r];
+    }
+    dst[i] = sum * box_inv;
+}
+
+void blur_vertical(const float* src, float* dst, int w, int h, std::vector<float>& col_sum) {
+    col_sum.resize(static_cast<std::size_t>(w));
+    const auto* second = src + w;
+    const auto* third = second + w;
+    for (int x = 0; x < w; ++x) {
+        const float first = src[x];
+        col_sum[x] = ((first + first) + first) + second[x] + third[x];
+    }
+    for (int y = 0; y < h; ++y) {
+        auto* out = dst + static_cast<std::size_t>(y) * w;
+        int x = 0;
+#if defined(__ARM_NEON)
+        for (; x <= w - 4; x += 4) {
+            vst1q_f32(out + x, vmulq_n_f32(vld1q_f32(col_sum.data() + x), box_inv));
+        }
+#endif
+        for (; x < w; ++x) out[x] = col_sum[x] * box_inv;
+
+        if (y == h - 1) break;
+        const int add_row = std::min(y + box_r + 1, h - 1);
+        const int sub_row = std::max(y - box_r, 0);
+        const auto* add = src + static_cast<std::size_t>(add_row) * w;
+        const auto* sub = src + static_cast<std::size_t>(sub_row) * w;
+        x = 0;
+#if defined(__ARM_NEON)
+        for (; x <= w - 4; x += 4) {
+            const auto delta = vsubq_f32(vld1q_f32(add + x), vld1q_f32(sub + x));
+            vst1q_f32(col_sum.data() + x, vaddq_f32(vld1q_f32(col_sum.data() + x), delta));
+        }
+#endif
+        for (; x < w; ++x) col_sum[x] += add[x] - sub[x];
     }
 }
 
@@ -64,7 +103,19 @@ HorizonEstimate HorizonEstimator::estimate_y_plane(const std::uint8_t* y_plane, 
         const auto* r0 = y_plane + static_cast<std::size_t>(2 * y) * stride;
         const auto* r1 = r0 + stride;
         auto* out = down_.data() + static_cast<std::size_t>(y) * w2;
-        for (int x = 0; x < w2; ++x) {
+        int x = 0;
+#if defined(__ARM_NEON)
+        for (; x <= w2 - 8; x += 8) {
+            const auto pairs0 = vpaddlq_u8(vld1q_u8(r0 + 2 * x));
+            const auto pairs1 = vpaddlq_u8(vld1q_u8(r1 + 2 * x));
+            const auto sums = vaddq_u16(pairs0, pairs1);
+            const auto low = vcvtq_f32_u32(vmovl_u16(vget_low_u16(sums)));
+            const auto high = vcvtq_f32_u32(vmovl_u16(vget_high_u16(sums)));
+            vst1q_f32(out + x, vmulq_n_f32(low, 0.25f));
+            vst1q_f32(out + x + 4, vmulq_n_f32(high, 0.25f));
+        }
+#endif
+        for (; x < w2; ++x) {
             out[x] = 0.25f * static_cast<float>(r0[2 * x] + r0[2 * x + 1] + r1[2 * x] + r1[2 * x + 1]);
         }
     }
@@ -75,11 +126,9 @@ HorizonEstimate HorizonEstimator::estimate_y_plane(const std::uint8_t* y_plane, 
     const auto box_pass = [&](const std::vector<float>& input, std::vector<float>& output) {
         for (int y = 0; y < h2; ++y) {
             const auto offset = static_cast<std::size_t>(y) * w2;
-            blur_line(input.data() + offset, tmp_.data() + offset, w2, 1);
+            blur_row(input.data() + offset, tmp_.data() + offset, w2);
         }
-        for (int x = 0; x < w2; ++x) {
-            blur_line(tmp_.data() + x, output.data() + x, h2, w2);
-        }
+        blur_vertical(tmp_.data(), output.data(), w2, h2, col_sum_);
     };
     box_pass(down_, smooth_);
     box_pass(smooth_, down_);
@@ -102,7 +151,6 @@ HorizonEstimate HorizonEstimator::estimate_y_plane(const std::uint8_t* y_plane, 
     std::array<AngleBin, bin_count> histogram{};
     HorizonEstimate result{};
     double total_weight = 0.0;
-    constexpr double min_grad = 12.0;
     constexpr double tan_30 = 0.5773502691896258;
     for (int y = 2; y < h2 - 2; ++y) {
         const bool mask_row = y >= top && y < bottom;
@@ -115,8 +163,9 @@ HorizonEstimate HorizonEstimator::estimate_y_plane(const std::uint8_t* y_plane, 
                               (r0[x - 1] + 2.0 * r1[x - 1] + r2[x - 1]);
             const double gy = (r2[x - 1] + 2.0 * r2[x] + r2[x + 1]) -
                               (r0[x - 1] + 2.0 * r0[x] + r0[x + 1]);
-            if (gx * gx + gy * gy <= min_grad * min_grad) continue;
-            const double mag = std::hypot(gx, gy);
+            const double grad_sq = gx * gx + gy * gy;
+            if (grad_sq <= 144.0) continue;
+            const double mag = std::sqrt(grad_sq);
             total_weight += mag;
             double sx = gx, sy = gy;
             if (sy < 0.0) { sx = -sx; sy = -sy; }
