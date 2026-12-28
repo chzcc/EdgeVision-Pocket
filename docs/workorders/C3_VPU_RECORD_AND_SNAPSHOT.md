@@ -1,6 +1,6 @@
 # 工单 C3：VPU 1080p 硬编码无框录像、停稳抓拍与背压隔离
 
-> 状态：待派发（`L3-high`，通过 `codex-lb`）　·　阶段：Stage C　·　对应清单：[P5 高清录像与抓拍](../tasks/P5_RECORDING.md)　·　前置：[C1 评审](../reviews/C1_CPP_MEDIA_BPU_REVIEW.md)（`hbDNN 1.24.5` 单进程 `29.97 FPS`）
+> 状态：✅ 已完成（见 [C3 评审](../reviews/C3_VPU_RECORD_SNAPSHOT_REVIEW.md)：10/10 启停、600 s `30.018 FPS`/误差 `0.061%`/FD `105→105`、慢盘 P95 `33.73 ms`、抓拍 `18/20`，`L4-high` 加固复验 Docker 19/19 通过）　·　阶段：Stage C　·　对应清单：[P5 高清录像与抓拍](../tasks/P5_RECORDING.md)　·　前置：[C1 评审](../reviews/C1_CPP_MEDIA_BPU_REVIEW.md)（`hbDNN 1.24.5` 单进程 `29.97 FPS`）
 
 ## 1. 目标
 
