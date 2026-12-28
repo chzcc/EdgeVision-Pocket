@@ -9,7 +9,7 @@
 | P0-C | 离线构建 | 模拟输出不打开串口 | [双端 Release 和 ASan 各 7/7，TSan 主机 0/7、X5 7/7](reviews/P0_PART_C_REVIEW.md) | 主机 TSan 阻塞 |
 | P1-A | 协议与伪终端 | 样例、拆包与异常恢复 | [19 条对照、425 个拆分点，X5 三组各 11/11](reviews/P1_PART_A_REVIEW.md) | 功能通过，主机 TSan 2/11 |
 | P1-B | 通信周期 | 600 秒逐秒统计、应答比例 | [每秒 100 帧，60,000/60,000，最大间隔 10.165 ms，撤销后新增非零 0](reviews/P1_PART_B_REVIEW.md)；[X5 三门禁 17/17（`P1-B-004` 闭环）](reviews/C1_CPP_MEDIA_BPU_REVIEW.md) | 通过 |
-| P1-C | 方向和保持 | 每个授权轴每方向 5 次 | [俯仰 10/10，偏航和滚转非零指令 0，20 秒静置复测预热后 239/239 帧可匹配](reviews/P1_PART_C_REVIEW.md) | 独立外拍和偏航待补，暂不签收 |
+| P1-C | 方向和保持 | 每个授权轴每方向 5 次 | [俯仰 10/10](reviews/P1_PART_C_REVIEW.md)；[偏航 10/10（`179/179` 帧、`1,401` 对零 CRC 错误、`roll/pitch=0`、`+3°/s→dx+`）](reviews/A3_YAW_AND_COEX_REVIEW.md) | 机载双轴通过（`external_video: UNVERIFIED`） |
 | P2-A | 双路采集 | 10 分钟与时钟验证 | [18,010 对，缺号 0，收帧差 P95 1.249 ms](reviews/P2_PART_A_REVIEW.md) | 双路基线通过，曾发生一次 −217 |
 | P2-B | 资源归还 | 10 轮，未归还 0 | [RAW 备用链路 10/10，三池各 1,490 借还，10 次预览阻塞通过](reviews/P2_RECOVERY_REVIEW.md) | 备用链路通过，[硬件 ISP 故障保留](reviews/P2_PART_B_REVIEW.md) |
 | P2-C | BPU 基线 | 30 组输入、3 × 60 秒 | [64 对框最低 IoU 1.000，29.38 / 29.60 / 29.58 FPS](reviews/P2_PART_C_REVIEW.md) | 通过，未做实景空场误检测试 |
@@ -21,7 +21,7 @@
 | P4-C | 人物构图 | 每轮 ≥85%，误换人 0 | — | 待测 |
 | P5-A | 录像 | 10 分钟解码、启停 10 次 | [10/10 启停、600s 1080p `30.018 FPS`、18,011 帧零解码错误、时长误差 `0.061%`、慢盘采集 P95 `33.73 ms`](reviews/C3_VPU_RECORD_SNAPSHOT_REVIEW.md) | 通过（待接串口负载对照） |
 | P5-B | 抓拍 | ≥18/20，错帧 0 | [20 次授权 `18/20` 原子落盘、零错帧/重复/误报（停稳角速度为台架注入）](reviews/C3_VPU_RECORD_SNAPSHOT_REVIEW.md) | 链路通过（实机角速度待 A3） |
-| P5-C | 整机演示 | 3 轮，录像负载对照 | [3/3 `--demo` 全过；录像 ON vs OFF 各 3×60 s 均 `6,000/6,000`（`100%`）、`>20 ms=0`、P95 `10.03 ms`、视觉 `30.017 FPS`、零解码错误；X5 三门禁 20/20](reviews/D3_UNIFIED_APP_REVIEW.md) | PTY 模拟通过（待接真实云台） |
+| P5-C | 整机演示 | 3 轮，录像负载对照 | [PTY 3/3 `--demo` + A/B 3×60 s 均 `6,000/6,000` `>20 ms=0`](reviews/D3_UNIFIED_APP_REVIEW.md)；[真 `/dev/ttyS1` 60 s 共存 `6,000/6,000`、P95 `10.056 ms`、Max `15.726 ms`、`>20 ms=0`、`30.015 FPS` 零丢帧](reviews/A3_YAW_AND_COEX_REVIEW.md) | 通过（含真串口 1080p 共存） |
 | P6-A | 增稳 | 分轴分频段 RMS、滚转 P95 | — | 待测 |
 | P6-B | 模式切换 | 6 个方向各 5 次 | — | 待测 |
 | P6-C | 手持跟拍 | 每轮 ≥80%，误换人 0 | — | 待测 |

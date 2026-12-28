@@ -1,6 +1,6 @@
 # 工单 A3（P1-C 收尾）：偏航点动、双轴软限位与外部停稳复核
 
-> 状态：🔧 工具就绪（`896a951`，`52` 项单测过；X5 `/dev/ttyS1` 只读核查就绪，待外部录像开启并确认后执行约 20 s 偏航实动）　·　阶段：Stage A　·　推荐档位：`L3-med`（离线扩展脚本与单测）+ 0-Token 审计　·　对应清单：[P1 串口协议与轴向验证](../tasks/P1_UART.md)
+> 状态：✅ 实机机载验证完成（见 [A3 评审](../reviews/A3_YAW_AND_COEX_REVIEW.md)：偏航 `10/10` `OBSERVED`、`179/179` 帧、`1,401` 对零 CRC 错误，60 s 真 `/dev/ttyS1` + 1080p VPU + BPU 共存 `6,000/6,000` 零超 20 ms；因无外部录像标注 `external_video: UNVERIFIED`）　·　阶段：Stage A　·　对应清单：[P1 串口协议与轴向验证](../tasks/P1_UART.md)
 
 ## 1. 背景与目标
 
