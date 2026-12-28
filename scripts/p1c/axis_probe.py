@@ -116,8 +116,10 @@ def capture(port, raw, table, mode, yaw_control, stopped, *,
     """Run the fixed experiment and append the unconditional exit hold to the binary log."""
     if mode not in ("static", "pitch", "yaw") or yaw_control not in (0x00, 0x08):
         raise ValueError("invalid bench profile")
-    hold = request(0, yaw_control)
     yaw_mode = mode == "yaw"
+    # XF(A5) yaw lock angular-velocity mode uses control byte 0x90 while preserving go_zero bit 3.
+    wire_yaw_control = (0x90 | yaw_control) if yaw_mode else yaw_control
+    hold = request(0, wire_yaw_control)
     feedback_axis = MTR_YAW if yaw_mode else MTR_PITCH
     try:
         writer = csv.writer(table)
@@ -128,7 +130,7 @@ def capture(port, raw, table, mode, yaw_control, stopped, *,
         for phase, cycle, command, ticks in schedule(mode):
             boundary += ticks * PERIOD_NS
             pitch_cmd, yaw_cmd = (0, command) if yaw_mode else (command, 0)
-            packet = request(pitch_cmd, yaw_control, yaw_cmd) if command else hold
+            packet = request(pitch_cmd, wire_yaw_control, yaw_cmd) if command else hold
             samples = []
             while due < boundary:
                 check_stop(stopped)

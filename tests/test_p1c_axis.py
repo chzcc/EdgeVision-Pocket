@@ -220,7 +220,7 @@ class AxisProbeTest(unittest.TestCase):
         self.assertEqual({row["pitch_cmd"] for row in rows}, {"0"})
         self.assertEqual({row["cam_yaw"] for row in rows}, {"-5000", "5000"})
         self.assertEqual(self.clock.ns, 14_006_000_000)
-        self.assert_wire(0x00, yaw=True)
+        self.assert_wire(0x90, yaw=True)
 
     def test_yaw_first_pair_and_excursion_failures_hold(self):
         cases = (
@@ -240,7 +240,7 @@ class AxisProbeTest(unittest.TestCase):
                     self.capture("yaw")
                 self.assertEqual(self.port.rates().count(30), pos_count)
                 self.assertEqual(self.port.rates().count(-30), neg_count)
-                self.assert_wire(0x08, yaw=True)
+                self.assert_wire(0x98, yaw=True)
 
     def test_yaw_excursion_boundary_uses_motor_feedback(self):
         initial = probe.decode(feedback(100, yaw=-150, cam_yaw=-5000))
@@ -258,7 +258,7 @@ class AxisProbeTest(unittest.TestCase):
                 with self.assertRaisesRegex(probe.ProbeAbort, message):
                     self.capture("yaw")
                 self.assertEqual(self.port.rates()[-3:], [0, 30, 0])
-                self.assert_wire(0x08, yaw=True)
+                self.assert_wire(0x98, yaw=True)
 
     def test_cli_rejects_unconfirmed_or_unsupervised_access(self):
         cases = ([], ["--mode", "static"], ["--mode", "static", "--confirmed-909"],
