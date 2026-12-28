@@ -38,6 +38,8 @@
 
 **[SPEC]**　[原始日志](../../../outputs/edgevision-pocket/P1/B/20261223T082905.965834Z-ugmk9kiv/address.log)中 hold、cancel、crc、disconnect 在等待子进程退出时超过 2 秒。整组 12/13。Release 和独立 TSan 各 13/13。尚未区分消毒器退出开销和工作进程阻塞。后续分别标记末次收发、串口关闭、日志写完与进程退出，不改变 30 ms 反馈超时。此项没有使用真实 UART1。
 
+**[2026-12-28 实测定因]**　X5 预检 [test-native-address.log](../../../outputs/edgevision-pocket/preflight/20261228T020540Z-x5/test-native-address.log) 显示 X5 原生 Release 和 Full TSan 均 **17/17** 通过，ASan/LSan 为 **16/17**（0 报错），且单次无串口测试耗时均达 `5.44–5.47 s`（`bad_sample` `5.45 s`、`replay_cli` `5.44 s`、`missing_file` `5.47 s`）。证实 X5 ASan/LSan 进程退出开销本身超过 `test_worker.py` 硬编码的 `task.wait(timeout=2)`，后续仅需按 ASan 场景放宽测试器等待时间即可关闭。
+
 [串口运行手册](../P1_B_RUNBOOK.md) · [返回索引](INDEX.md)
 
 ## P1-C-001　俯仰指令、编码器与画面坐标的方向

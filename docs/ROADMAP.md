@@ -21,10 +21,10 @@
 | 阶段 | 工单 | 核心交付与最小验收门槛 | 推荐档位 | 阻塞止损 / 回退 | 状态 |
 |---|---|---|---|---|---|
 | **Stage A** 底层收敛与运动安全 | **A0** | Git 建库（`main`）、`.gitignore`、`AGENTS.md`、v2 路线图、`scripts/dispatch_codex.ps1` | Antigravity | — | ✅ 已完成 |
-| **Stage A** | [A1/P2-R](workorders/A1_P2R_ISP_RECOVERY.md) | 排查 `P2-B-002` 硬件 ISP 复启无帧；核验 `cam-service` 前置与 180° 方向 | `L3-high`（升级 `L4-high`） | 1–2 天驱动固有缺陷则转常驻管线或 180° RAW 基线 | 待上电 |
-| **Stage A** | [A2](workorders/A2_DUAL_AXIS_GATE.md) | `Gate` 与 `uart_worker` 扩展 yaw+pitch 双轴、软限位、瞬时撤权与 PTY 回归 | `L3-high` + `L4-high` 终审 | 保留实机 `hold_only` 安全锁 | ✅ 离线通过（Release+ASan 13/13，L4 终审闭环；待 X5 补 TSan） |
-| **Stage A** | **A3** | 补齐 P1-C 偏航点动 10/10、双轴软限位与外部停稳录像，签收授权轴 | `L3-med` + 0-Token 审计 | 未验证轴永久禁用，roll 由固件保持 | 待上电 |
-| **Stage B** 真机闭环 MVP | [B1](workorders/B1_TRACKER_AND_IDENTITY.md) | 迁入升级 RK `ByteTracker` + `LatestSlot` + `epoch` 主角选择器，6 类×3 节奏回放误授权 0 | `L3-med` | 纯回放不打开串口；先人体框基线 | ✅ 离线通过（Release+ASan 14/14，18/18 回放 0 误授权；待 X5 补 TSan） |
+| **Stage A** | [A1/P2-R](workorders/A1_P2R_ISP_RECOVERY.md) | 排查 `P2-B-002` 硬件 ISP 复启无帧；核验 `cam-service` 前置与 180° 方向 | `L3-high`（升级 `L4-high`） | 1–2 天驱动固有缺陷则转常驻管线或 180° RAW 基线 | ✅ 已恢复（[A1 评审](reviews/A1_P2R_REVIEW.md)：12/12 启停、600s 18,010 对零缺号、29.4 FPS；画面仍倒置待 C1 修正） |
+| **Stage A** | [A2](workorders/A2_DUAL_AXIS_GATE.md) | `Gate` 与 `uart_worker` 扩展 yaw+pitch 双轴、软限位、瞬时撤权与 PTY 回归 | `L3-high` + `L4-high` 终审 | 保留实机 `hold_only` 安全锁 | ✅ X5 Release+TSan 17/17（ASan 16/17，`P1-B-004` 已定因 ~5.45s 退出开销） |
+| **Stage A** | **A3** | 补齐 P1-C 偏航点动 10/10、双轴软限位与外部停稳录像，签收授权轴 | `L3-med` + 0-Token 审计 | 未验证轴永久禁用，roll 由固件保持 | 待确认台架后实动 |
+| **Stage B** 真机闭环 MVP | [B1](workorders/B1_TRACKER_AND_IDENTITY.md) | 迁入升级 RK `ByteTracker` + `LatestSlot` + `epoch` 主角选择器，6 类×3 节奏回放误授权 0 | `L3-med` | 纯回放不打开串口；先人体框基线 | ✅ X5 Release+TSan 17/17（18/18 回放 0 误授权） |
 | **Stage B** | [B2](workorders/B2_OFFLINE_CALIB_AND_SERVO.md) | 内参畸变标定 + `atan2` 视觉伺服 + 2D 闭环仿真（20/20 阶跃，前馈降稳态误差 68.6%） | `L3-high` | 反向/发散立即撤权退单轴 | ✅ 离线通过（Release+ASan 15/15；待 X5 实物标定与实拍） |
 | **Stage C** 影像与伺服深化 | **C1** | C++17 单进程收敛（`VIN→ISP→VSE` RAII + `libdnn` YOLO11n，淘汰 Python 桥接），30 图 IoU ≥0.98 | `L3-high` | 允许有界拷贝，受阻隔离接口 | 待上电 |
 | **Stage C** | [C2](workorders/C2_OFFLINE_COMPOSITION_AND_QUALITY.md) | 眼线构图（50%/35% + 肩部兜底 1.5s 失效）+ 纯 Y 平面清晰度/15×15 AFM 聚合 | `L3-med` | 无关键点退人体框，无 AFM 用 Y 梯度 | ✅ 离线通过（Release+ASan 16/16，已修复时钟回退兜底锁存；待接实拍） |
