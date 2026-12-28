@@ -65,6 +65,12 @@ target_include_directories(pocket_servo PUBLIC src)
 
 add_library(pocket_core STATIC src/replay.cpp src/gimbal/codec.cpp)
 target_include_directories(pocket_core PUBLIC src)
+
+add_library(pocket_app_core STATIC src/app/pocket_orchestrator.cpp)
+target_include_directories(pocket_app_core PUBLIC src)
+target_link_libraries(pocket_app_core PUBLIC pocket_modes pocket_tracking pocket_imaging
+    pocket_servo pocket_record)
+
 add_executable(pocket_replay src/main.cpp)
 target_compile_definitions(pocket_replay PRIVATE POCKET_PLATFORM="${POCKET_PLATFORM}")
 target_link_libraries(pocket_replay PRIVATE pocket_core)
@@ -110,6 +116,12 @@ if(POCKET_ENABLE_X5_SDK)
     target_link_libraries(pocket_record_bench PRIVATE pocket_record pocket_yolo_postprocess
         pocket_tracking pocket_x5_sensors "${x5_cam}" "${x5_vpf}" "${x5_hbmem}" "${x5_dnn}"
         "${x5_multimedia}")
+
+    add_executable(pocket_app src/app/pocket_app.cpp src/media/x5_camera.cpp
+        src/inference/bpu_yolo.cpp src/record/vpu_recorder.cpp)
+    target_include_directories(pocket_app SYSTEM PRIVATE "${x5_dnn_include}")
+    target_link_libraries(pocket_app PRIVATE pocket_app_core pocket_core pocket_yolo_postprocess
+        pocket_x5_sensors "${x5_cam}" "${x5_vpf}" "${x5_hbmem}" "${x5_dnn}" "${x5_multimedia}" util)
 endif()
 
 include(CTest)
@@ -172,4 +184,12 @@ if(BUILD_TESTING)
     add_executable(test_record_and_snapshot tests/record/test_record_and_snapshot.cpp)
     target_link_libraries(test_record_and_snapshot PRIVATE pocket_record)
     add_test(NAME record_and_snapshot COMMAND test_record_and_snapshot)
+
+    add_executable(test_pocket_orchestrator tests/app/test_pocket_orchestrator.cpp)
+    target_link_libraries(test_pocket_orchestrator PRIVATE pocket_app_core)
+    add_test(NAME pocket_orchestrator COMMAND test_pocket_orchestrator)
+    if(POCKET_SANITIZER STREQUAL "thread")
+        # X5 Debug (-O0) TSan instruments the 3x 640x360 Y-plane sharpness scans.
+        set_tests_properties(pocket_orchestrator PROPERTIES TIMEOUT 60)
+    endif()
 endif()
