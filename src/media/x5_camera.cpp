@@ -9,6 +9,7 @@ extern "C" {
 #include <vse_cfg.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
@@ -20,8 +21,6 @@ extern "C" {
 namespace pocket::media {
 namespace {
 constexpr int sensor_index = 11;
-constexpr int preview_width = 1280;
-constexpr int preview_height = 720;
 constexpr int buffers_per_output = 3;
 
 std::uint64_t monotonic_ns() {
@@ -43,6 +42,7 @@ hbn_buf_alloc_attr_t allocation() {
 
 struct X5Camera::Impl {
     std::unique_ptr<std::FILE, decltype(&std::fclose)> log;
+    const PreviewSize preview;
     X5FrameStats counts{};
     camera_handle_t camera{};
     hbn_vnode_handle_t vin{}, isp{}, vse{};
@@ -51,8 +51,17 @@ struct X5Camera::Impl {
     bool vin_open = false, isp_open = false, vse_open = false, flow_open = false;
     bool vin_bound = false, isp_bound = false, attached = false, started = false;
     bool log_ok = true, closed = false, close_ok = false, return_failed = false;
+    struct DeferredEvent {
+        std::uint64_t mono_ns = 0;
+        const char* stage = nullptr;
+        int rc = 0;
+    };
+    std::array<DeferredEvent, 64> deferred_get_errors{};
+    std::size_t deferred_count = 0;
+    std::size_t deferred_dropped = 0;
 
-    explicit Impl(const std::string& path) : log(std::fopen(path.c_str(), "wx"), &std::fclose) {
+    Impl(const std::string& path, PreviewSize size)
+        : log(std::fopen(path.c_str(), "wx"), &std::fclose), preview(size) {
         if (!log) throw std::runtime_error("cannot create lifecycle.csv");
         if (std::fputs("mono_ns,stage,rc\n", log.get()) < 0) {
             throw std::runtime_error("cannot write lifecycle.csv");
@@ -145,8 +154,8 @@ struct X5Camera::Impl {
             output.roi.h = input.height;
             output.fmt = FRM_FMT_NV12;
             output.bit_width = 8;
-            output.target_w = channel == 0 ? inference::yolo_width : preview_width;
-            output.target_h = channel == 0 ? inference::yolo_height : preview_height;
+            output.target_w = channel == 0 ? inference::yolo_width : preview.width;
+            output.target_h = channel == 0 ? inference::yolo_height : preview.height;
             check(channel == 0 ? "vse_output_0" : "vse_output_1",
                   hbn_vnode_set_ochn_attr(vse, channel, &output));
             check(channel == 0 ? "vse_pool_0" : "vse_pool_1",
@@ -169,6 +178,18 @@ struct X5Camera::Impl {
         const bool balanced = counts.borrowed == counts.returned && counts.outstanding == 0 &&
                               counts.duplicate_returns == 0;
         bool ok = run_ok && balanced;
+        for (std::size_t i = 0; i < deferred_count; ++i) {
+            const auto& ev = deferred_get_errors[i];
+            const bool wrote = std::fprintf(log.get(), "%" PRIu64 ",%s,%d\n",
+                                            ev.mono_ns, ev.stage, ev.rc) >= 0;
+            log_ok &= wrote && std::fflush(log.get()) == 0;
+            std::fprintf(stderr, "X5 %s rc=%d\n", ev.stage, ev.rc);
+        }
+        if (deferred_dropped > 0) {
+            char count_buf[32]{};
+            std::snprintf(count_buf, sizeof(count_buf), "%zu", deferred_dropped);
+            record("get_errors_dropped", count_buf);
+        }
         if (started) {
             const int rc = hbn_vflow_pause(flow);
             ok &= record("flow_pause", rc);
@@ -246,8 +267,8 @@ std::uint64_t X5Camera::FrameLease::received_ns() const {
 inference::Nv12View X5Camera::FrameLease::nv12() const {
     if (!state_) throw std::runtime_error("empty camera lease");
     const auto& buffer = state_->image.buffer;
-    const int width = state_->channel == 0 ? inference::yolo_width : preview_width;
-    const int height = state_->channel == 0 ? inference::yolo_height : preview_height;
+    const int width = state_->channel == 0 ? inference::yolo_width : state_->camera->preview.width;
+    const int height = state_->channel == 0 ? inference::yolo_height : state_->camera->preview.height;
     if (buffer.format != MEM_PIX_FMT_NV12 || buffer.plane_cnt != 2 || buffer.width != width ||
         buffer.height != height || buffer.stride < width) {
         throw std::runtime_error("unexpected VSE NV12 layout");
@@ -264,7 +285,11 @@ inference::Nv12View X5Camera::FrameLease::nv12() const {
     return {{buffer.virt_addr[0], buffer.size[0], stride}, {buffer.virt_addr[1], buffer.size[1], stride}};
 }
 
-X5Camera::X5Camera(const std::string& lifecycle_path) : impl_(std::make_shared<Impl>(lifecycle_path)) {
+X5Camera::X5Camera(const std::string& lifecycle_path, PreviewSize preview) {
+    if (preview.width <= 0 || preview.height <= 0 || preview.width % 2 || preview.height % 2) {
+        throw std::invalid_argument("preview size must be positive and even for NV12");
+    }
+    impl_ = std::make_shared<Impl>(lifecycle_path, preview);
     impl_->open();
 }
 
@@ -280,7 +305,12 @@ X5Camera::FrameLease X5Camera::acquire(Stream stream, unsigned timeout_ms) {
     state->received = monotonic_ns();
     if (rc) {
         ++impl_->counts.get_errors;
-        impl_->record(state->channel == 0 ? "get_detection" : "get_preview", rc);
+        if (impl_->deferred_count < impl_->deferred_get_errors.size()) {
+            impl_->deferred_get_errors[impl_->deferred_count++] = {
+                state->received, state->channel == 0 ? "get_detection" : "get_preview", rc};
+        } else {
+            ++impl_->deferred_dropped;
+        }
         return {};
     }
     ++impl_->counts.borrowed;

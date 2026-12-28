@@ -43,6 +43,10 @@ endif()
 
 message(STATUS "Pocket P1-B: ${POCKET_PLATFORM}, ${CMAKE_SYSTEM_PROCESSOR}, ${POCKET_SANITIZER}")
 find_package(Threads REQUIRED)
+add_library(pocket_record STATIC src/record/record_policy.cpp)
+target_include_directories(pocket_record PUBLIC src)
+target_link_libraries(pocket_record PUBLIC Threads::Threads)
+
 add_library(pocket_yolo_postprocess STATIC src/inference/yolo_postprocess.cpp)
 target_include_directories(pocket_yolo_postprocess PUBLIC src)
 
@@ -83,7 +87,7 @@ if(POCKET_ENABLE_X5_SDK)
     find_path(x5_dnn_include dnn/hb_dnn.h REQUIRED)
     find_path(x5_hbn_include hbn_api.h REQUIRED)
     find_library(x5_dnn dnn REQUIRED)
-    foreach(lib IN ITEMS cam vpf hbmem)
+    foreach(lib IN ITEMS cam vpf hbmem multimedia)
         find_library(x5_${lib} ${lib} HINTS /usr/hobot/lib REQUIRED)
     endforeach()
     if(NOT EXISTS "${x5_sensors}/vp_sensors.c")
@@ -99,6 +103,13 @@ if(POCKET_ENABLE_X5_SDK)
     target_include_directories(pocket_vision_bench SYSTEM PRIVATE "${x5_dnn_include}")
     target_link_libraries(pocket_vision_bench PRIVATE pocket_yolo_postprocess pocket_tracking
         pocket_x5_sensors "${x5_cam}" "${x5_vpf}" "${x5_hbmem}" "${x5_dnn}")
+
+    add_executable(pocket_record_bench src/app/record_bench.cpp src/media/x5_camera.cpp
+        src/inference/bpu_yolo.cpp src/record/vpu_recorder.cpp)
+    target_include_directories(pocket_record_bench SYSTEM PRIVATE "${x5_dnn_include}")
+    target_link_libraries(pocket_record_bench PRIVATE pocket_record pocket_yolo_postprocess
+        pocket_tracking pocket_x5_sensors "${x5_cam}" "${x5_vpf}" "${x5_hbmem}" "${x5_dnn}"
+        "${x5_multimedia}")
 endif()
 
 include(CTest)
@@ -157,4 +168,8 @@ if(BUILD_TESTING)
     add_executable(test_yolo_postprocess tests/inference/test_yolo_postprocess.cpp)
     target_link_libraries(test_yolo_postprocess PRIVATE pocket_yolo_postprocess pocket_tracking)
     add_test(NAME yolo_postprocess COMMAND test_yolo_postprocess)
+
+    add_executable(test_record_and_snapshot tests/record/test_record_and_snapshot.cpp)
+    target_link_libraries(test_record_and_snapshot PRIVATE pocket_record)
+    add_test(NAME record_and_snapshot COMMAND test_record_and_snapshot)
 endif()

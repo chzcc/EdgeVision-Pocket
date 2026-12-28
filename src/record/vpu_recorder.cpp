@@ -1,0 +1,255 @@
+#include "record/vpu_recorder.hpp"
+
+#include <hb_media_codec.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cinttypes>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <stdexcept>
+#include <thread>
+#include <unistd.h>
+#include <utility>
+
+namespace pocket::record {
+namespace {
+using Clock = std::chrono::steady_clock;
+using File = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
+constexpr int codec_timeout_ms = 1000;
+constexpr std::size_t luma_bytes = record_width * record_height;
+
+void check_codec(const char* stage, int rc) {
+    if (rc) throw std::runtime_error(std::string(stage) + " rc=" + std::to_string(rc));
+}
+
+class Encoder {
+public:
+    ~Encoder() {
+        const int rc = close();
+        if (rc) std::fprintf(stderr, "VPU shutdown rc=%d\n", rc);
+    }
+
+    void open() {
+        context_.encoder = 1;
+        context_.codec_id = MEDIA_CODEC_ID_H264;
+        auto& p = context_.video_enc_params;
+        p.width = record_width;
+        p.height = record_height;
+        p.pix_fmt = MC_PIXEL_FORMAT_NV12;
+        p.bitstream_buf_size = (record_bytes + 1023) & ~std::size_t{1023};
+        p.frame_buf_count = 5;
+        p.bitstream_buf_count = 8;
+        p.gop_params.gop_preset_idx = 1;  // X5 supports this low-delay IP GOP.
+        p.gop_params.decoding_refresh_type = 2;
+        p.enable_user_pts = 1;
+        p.rot_degree = MC_CCW_0;
+        p.mir_direction = MC_DIRECTION_NONE;
+        p.rc_params.mode = MC_AV_RC_MODE_H264CBR;
+        check_codec("VPU rate control defaults", hb_mm_mc_get_rate_control_config(&context_, &p.rc_params));
+        p.rc_params.h264_cbr_params.frame_rate = record_fps;
+        p.rc_params.h264_cbr_params.intra_period = record_fps;
+        p.rc_params.h264_cbr_params.bit_rate = 5000;
+        check_codec("VPU initialize", hb_mm_mc_initialize(&context_));
+        initialized_ = true;
+        check_codec("VPU configure", hb_mm_mc_configure(&context_));
+        mc_av_codec_startup_params_t startup{};
+        check_codec("VPU start", hb_mm_mc_start(&context_, &startup));
+        started_ = true;
+    }
+
+    std::size_t write(const Frame& frame, std::uint64_t pts_us, std::FILE* video) {
+        media_codec_buffer_t input{};
+        check_codec("VPU dequeue input", hb_mm_mc_dequeue_input_buffer(&context_, &input, codec_timeout_ms));
+        if (!input.vframe_buf.vir_ptr[0] || !input.vframe_buf.vir_ptr[1]) {
+            throw std::runtime_error("VPU input is missing an NV12 plane");
+        }
+        std::memcpy(input.vframe_buf.vir_ptr[0], frame.nv12.data(), luma_bytes);
+        std::memcpy(input.vframe_buf.vir_ptr[1], frame.nv12.data() + luma_bytes, record_bytes - luma_bytes);
+        input.vframe_buf.pts = pts_us;
+        check_codec("VPU queue input", hb_mm_mc_queue_input_buffer(&context_, &input, codec_timeout_ms));
+
+        media_codec_buffer_t output{};
+        media_codec_output_buffer_info_t info{};
+        check_codec("VPU dequeue output", hb_mm_mc_dequeue_output_buffer(&context_, &output, &info,
+                                                                        codec_timeout_ms));
+        const auto& stream = output.vstream_buf;
+        const auto size = stream.size;
+        const bool valid = stream.vir_ptr && size > 0 && stream.pts == pts_us;
+        const bool wrote = valid && std::fwrite(stream.vir_ptr, 1, size, video) == size;
+        const auto actual_pts = stream.pts;
+        check_codec("VPU return output", hb_mm_mc_queue_output_buffer(&context_, &output, codec_timeout_ms));
+        if (!valid) {
+            throw std::runtime_error("VPU output size=" + std::to_string(size) +
+                                     " pts=" + std::to_string(actual_pts) +
+                                     " expected pts=" + std::to_string(pts_us));
+        }
+        if (!wrote) throw std::runtime_error("write H.264 failed");
+        return size;
+    }
+
+    int close() {
+        const int stop_rc = std::exchange(started_, false) ? hb_mm_mc_stop(&context_) : 0;
+        const int release_rc = std::exchange(initialized_, false) ? hb_mm_mc_release(&context_) : 0;
+        return stop_rc ? stop_rc : release_rc;
+    }
+
+private:
+    media_codec_context_t context_{};
+    bool initialized_ = false;
+    bool started_ = false;
+};
+
+void close_output(File& file) {
+    const bool synced = std::fflush(file.get()) == 0 && fsync(fileno(file.get())) == 0;
+    const bool closed = std::fclose(file.release()) == 0;
+    if (!synced || !closed) throw std::runtime_error("flush/fsync recording output failed");
+}
+
+bool write_ppm(std::FILE* file, const Frame& frame) {
+    if (std::fprintf(file, "P6\n%d %d\n255\n", record_width, record_height) < 0) return false;
+    std::array<std::uint8_t, record_width * 3> row{};
+    const auto clamp = [](int value) { return std::clamp(value / 256, 0, 255); };
+    for (int y = 0; y < record_height; ++y) {
+        const auto* luma = frame.nv12.data() + y * record_width;
+        const auto* chroma = frame.nv12.data() + luma_bytes + (y / 2) * record_width;
+        for (int x = 0; x < record_width; ++x) {
+            const int level = 298 * (luma[x] - 16) + 128;
+            const int u = chroma[x & ~1] - 128;
+            const int v = chroma[x | 1] - 128;
+            row[3 * x] = clamp(level + 409 * v);
+            row[3 * x + 1] = clamp(level - 100 * u - 208 * v);
+            row[3 * x + 2] = clamp(level + 516 * u);
+        }
+        if (std::fwrite(row.data(), 1, row.size(), file) != row.size()) return false;
+    }
+    return true;
+}
+}
+
+struct VpuRecorder::Session {
+    Session(const std::filesystem::path& output, VpuOptions settings)
+        : stem(output), options(settings), queue(settings.queue_capacity) {}
+
+    bool space_available() {
+        const auto dir = stem.has_parent_path() ? stem.parent_path() : std::filesystem::path(".");
+        const auto available = std::filesystem::space(dir).available;
+        if (queue.check_space(available, options.min_free_mib)) return true;
+        stats.low_space_available_mib = available / (1024 * 1024);
+        stats.low_space_elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            Clock::now() - started).count();
+        std::fprintf(stderr, "VPU low_space free_mib=%" PRIu64 " min_free_mib=%" PRIu64 "\n",
+                     stats.low_space_available_mib, options.min_free_mib);
+        return false;
+    }
+
+    void run() {
+        const std::filesystem::path video_final(stem.string() + ".h264");
+        const std::filesystem::path pts_final(stem.string() + ".pts.csv");
+        const std::filesystem::path video_part(stem.string() + ".h264.part");
+        const std::filesystem::path pts_part(stem.string() + ".pts.csv.part");
+        try {
+            if (!space_available()) return;
+            File video(std::fopen(video_part.c_str(), "wbx"), &std::fclose);
+            File pts(std::fopen(pts_part.c_str(), "wx"), &std::fclose);
+            if (!video || !pts ||
+                std::fputs("frame_id,capture_mono_ns,vpu_pts_us,packet_bytes\n", pts.get()) < 0) {
+                throw std::runtime_error("cannot create recording output");
+            }
+            Encoder encoder;
+            encoder.open();
+            std::uint64_t first_ns = 0;
+            std::uint64_t last_pts_us = 0;
+            while (const auto frame = queue.take()) {
+                if (options.slow_disk_ms) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(options.slow_disk_ms));
+                }
+                if (!space_available()) break;
+                if (frame->nv12.size() != record_bytes) throw std::runtime_error("invalid 1080p NV12 size");
+                if (!stats.encoded) first_ns = frame->pts_ns;
+                const auto pts_us = (frame->pts_ns - first_ns) / 1000;
+                if (stats.encoded && pts_us <= last_pts_us) throw std::runtime_error("VPU PTS regressed");
+                const auto bytes = encoder.write(*frame, pts_us, video.get());
+                if (std::fprintf(pts.get(), "%" PRIu32 ",%" PRIu64 ",%" PRIu64 ",%zu\n",
+                                 frame->id, frame->pts_ns, pts_us, bytes) < 0) {
+                    throw std::runtime_error("write VPU PTS audit failed");
+                }
+                last_pts_us = pts_us;
+                ++stats.encoded;
+                stats.bytes += bytes;
+            }
+            check_codec("VPU shutdown", encoder.close());
+            close_output(video);
+            close_output(pts);
+            std::filesystem::rename(video_part, video_final);
+            std::filesystem::rename(pts_part, pts_final);
+        } catch (const std::exception& error) {
+            std::error_code ec;
+            std::filesystem::remove(video_part, ec);
+            std::filesystem::remove(pts_part, ec);
+            stats.error = error.what();
+            queue.abort();
+            std::fprintf(stderr, "%s\n", error.what());
+        }
+    }
+
+    const std::filesystem::path stem;
+    const VpuOptions options;
+    const Clock::time_point started = Clock::now();
+    BoundedRecordQueue queue;
+    VpuStats stats;
+    std::thread worker;
+};
+
+VpuRecorder::VpuRecorder() = default;
+
+VpuRecorder::~VpuRecorder() { stop(); }
+
+void VpuRecorder::start(const std::filesystem::path& stem, VpuOptions options) {
+    if (std::atomic_load(&session_)) throw std::logic_error("recording is already active");
+    auto session = std::make_shared<Session>(stem, options);
+    session->worker = std::thread([session] { session->run(); });
+    std::atomic_store(&session_, std::move(session));
+}
+
+bool VpuRecorder::offer(const FramePtr& frame) {
+    const auto session = std::atomic_load(&session_);
+    return session && session->queue.offer(frame);
+}
+
+VpuStats VpuRecorder::stop() {
+    auto session = std::atomic_exchange(&session_, std::shared_ptr<Session>{});
+    if (!session) return {};
+    session->queue.finish();
+    session->worker.join();
+    session->stats.queue = session->queue.stats();
+    return std::move(session->stats);
+}
+
+bool write_snapshot(const std::filesystem::path& destination, const Frame& frame) {
+    if (frame.nv12.size() != record_bytes) return false;
+    auto tmp = destination.string() + ".tmp.XXXXXX";
+    const auto parent = destination.has_parent_path() ? destination.parent_path() : std::filesystem::path(".");
+    const int directory = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (directory < 0) return false;
+    const int fd = mkstemp(tmp.data());
+    auto* file = fd < 0 ? nullptr : fdopen(fd, "wb");
+    bool synced = false;
+    if (file) {
+        synced = write_ppm(file, frame) && std::fflush(file) == 0 && fsync(fd) == 0;
+        synced = (std::fclose(file) == 0) && synced;
+    } else if (fd >= 0) {
+        close(fd);
+    }
+    const bool renamed = synced && renameat2(AT_FDCWD, tmp.c_str(), AT_FDCWD, destination.c_str(),
+                                             RENAME_NOREPLACE) == 0;
+    const bool committed = renamed && fsync(directory) == 0;
+    if (renamed && !committed) unlink(destination.c_str());
+    if (fd >= 0 && !renamed) unlink(tmp.c_str());
+    close(directory);
+    return committed;
+}
+
+}  // namespace pocket::record

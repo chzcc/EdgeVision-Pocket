@@ -22,6 +22,10 @@ class X5Camera {
 
 public:
     enum class Stream { detection, preview };
+    struct PreviewSize {
+        int width;
+        int height;
+    };
 
     class FrameLease {
     public:
@@ -45,7 +49,7 @@ public:
         std::unique_ptr<State> state_;
     };
 
-    explicit X5Camera(const std::string& lifecycle_path);
+    explicit X5Camera(const std::string& lifecycle_path, PreviewSize preview = {1280, 720});
     ~X5Camera();
     X5Camera(const X5Camera&) = delete;
     X5Camera& operator=(const X5Camera&) = delete;
