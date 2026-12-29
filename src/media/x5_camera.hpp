@@ -57,6 +57,8 @@ public:
     // Use acquisition and leases on one capture thread, then join it before close().
     FrameLease acquire(Stream stream, unsigned timeout_ms);
     X5FrameStats stats() const;
+    // For ISP controls on the owning thread while this camera is open.
+    std::int64_t isp_vnode_handle() const;
     bool close(bool run_ok);
 
 private:

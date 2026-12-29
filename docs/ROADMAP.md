@@ -44,8 +44,8 @@
 | **Stage F** | [F2](workorders/F2_POSE_FACE_FRAMING_AND_PERF.md) | Pose 人脸构图、跟拍平滑与融合旋转 | L3-high + L4-high 审计 | 有人实拍后复核人脸锚点与 FOLLOW | X5 已验证（6020dad）：原生 CTest 27/27，只读 Pose 冒烟 30.62 FPS，帧龄 P95 59.75 ms。[F2 评审](reviews/F2_POSE_FACE_FRAMING_AND_PERF_REVIEW.md) |
 | **Stage F** | [F3](workorders/F3_PERSISTENT_TRACKING_EIS_ECO.md) | 持久跟踪、ReID、EIS、节能与手势录控 | L3-high + L4-high 审计 | 有人值守后复核跟踪恢复、边界保持与空景节能 | X5 已验证（acfc8b2）：原生 CTest 27/27，Phase B 有人入画时保持活动模式 30.06 FPS，新鲜帧 30/30。[F3 评审](reviews/F3_PERSISTENT_TRACKING_EIS_ECO_REVIEW.md) |
 | **Stage F** | [F4](workorders/F4_ASYNC_PREVIEW_PANORAMA_ECO.md) | 异步预览、Eco JPEG 节流、全景与延时预设 | L3-high + L4-high 审计 | 预设运动待现场授权验收 | X5 已验证（e88da0b）：只读预览 30.10 FPS，新鲜帧 30/30，帧龄 P95 36.55 ms，非零命令 0。[F4 评审](reviews/F4_ASYNC_PREVIEW_PANORAMA_ECO_REVIEW.md) |
-| **Stage F** | [F5](workorders/F5_ZERO_RETURN_FIX_PERSISTENT_TRACK_AND_ROADMAP.md) | 偏航回零修复、平滑死区、长时跟踪、无云台模式与 Pose 视频评测 | L3-high + L4-high 审计 | X5 上电后复验 | 61d331d 已提交并完成离线验证，X5 构建、CTest 与实机验收待上电。[F5 评审](reviews/F5_ZERO_RETURN_PERSISTENT_TRACK_REVIEW.md) |
-| **Stage F** | [F6](workorders/F6_PERF_OPTIMIZATION_AND_ROADMAP_PROGRESS.md) | 跨模块 NEON 与缓冲复用、`--perf-modules` 基准和 Track B 验收记分卡 | L3-high | X5 上电后执行原生验证 | 离线 Python 验证，X5 GCC 11.2.0 构建、CTest 与 `--perf-modules` 待上电。 |
+| **Stage F** | [F5](workorders/F5_ZERO_RETURN_FIX_PERSISTENT_TRACK_AND_ROADMAP.md) | 偏航回零修复、平滑死区、长时跟踪、无云台模式与 Pose 视频评测 | L3-high + L4-high 审计 | X5 上电后复验 | 61d331d 已完成离线验证，F5/F6/G1 合并验收 X5 原生 CTest 30/30。[F5 评审](reviews/F5_ZERO_RETURN_PERSISTENT_TRACK_REVIEW.md) · [CTest](../outputs/f5_f6_g1_x5_verify/ctest3.log) |
+| **Stage F** | [F6](workorders/F6_PERF_OPTIMIZATION_AND_ROADMAP_PROGRESS.md) | 跨模块 NEON 与缓冲复用、`--perf-modules` 基准和 Track B 验收记分卡 | L3-high | X5 上电后执行原生验证 | X5 原生 CTest 30/30，`--perf-modules` 5/5。[CTest](../outputs/f5_f6_g1_x5_verify/ctest3.log) · [基准](../outputs/f5_f6_g1_x5_verify/summary.json) |
 
 > **可选扩展（原 P8）**：光学 AF（须先证电动马达）、EIS（须先证高帧率原始 IMU）、手势录像与学习站，在 Stage D 后按求职目标择一推进。
 
@@ -53,8 +53,8 @@
 
 | 工单 | 交付 | 状态 |
 |---|---|---|
-| [G1](workorders/G1_ISP_COLOR_3A_AND_IQ_LAB.md) | NV12 色彩配置、软件 3A 建议、ΔE2000 评估、ISP 后端控制契约、JPEG/VPU 集成与 Studio A/B | 已离线实现，待 X5 GCC 11.2.0 原生构建、CTest 与基准复验 |
-| G2 | X5 硬件 ISP 能力、3A 参数读回与编码 VUI 探测 | 待上电后验证 |
+| [G1](workorders/G1_ISP_COLOR_3A_AND_IQ_LAB.md) | NV12 色彩配置、软件 3A 建议、ΔE2000 评估、ISP 后端控制契约、JPEG/VPU 集成与 Studio A/B | F5/F6/G1 合并验收 X5 原生 CTest 30/30。Cortex-A55 P50 基线为 640×360 扫描行 10.02 ms、1920×1080 NV12 58.01 ms。[CTest](../outputs/f5_f6_g1_x5_verify/ctest3.log) · [基准](../outputs/f5_f6_g1_x5_verify/summary.json) |
+| [G2](workorders/G2_X5_HARDWARE_ISP_VPU_VUI_AND_FAST_COLOR.md) | 色彩查表加速、X5 硬件 ISP 能力与读回、Studio 硬件 ISP 控制、H.264 VUI | 进行中，待 X5 原生构建、CTest、色彩基准、ISP 探测及 VUI 验证 |
 | G3 | ColorChecker 同场景 A/B，比较预览和录像并记录 ΔE2000 | 待采样与评估 |
 
 ## 与 EdgeVision-RK 的技术演进与分工

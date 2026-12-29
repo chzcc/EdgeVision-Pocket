@@ -127,6 +127,51 @@ class StudioServerTest(unittest.TestCase):
         error.exception.close()
         self.assertFalse(self.studio.telemetry()["iq"]["split_preview"])
 
+    def test_hardware_isp_mock_enable_apply_reset_and_restart(self):
+        path = "/api/isp/hw/"
+        read_only = dict(hw_ready=True, hw_writes_enabled=False, hw_locked_out=False)
+        writable = dict(read_only, hw_writes_enabled=True)
+        param = {"param": "contrast", "value": 1.01}
+        self.assertEqual(self.request(path + "reset", {})[2], read_only)
+        self.assertEqual(self.request(path + "param", param)[0], 409)
+        self.assertEqual(self.request(path + "enable", {"enable": True})[2], writable)
+        iq = self.request("/api/telemetry")[2]["iq"]
+        self.assertEqual({field: iq[field] for field in writable}, writable)
+        self.assertEqual(self.request(path + "param", param)[0], 200)
+        self.assertEqual(self.studio.mock_hw_isp_values, {"contrast": 1.01})
+        self.assertEqual(self.request(path + "param", {"param": "sharpness", "value": 1})[0], 409)
+        self.assertEqual(self.request(path + "reset", {})[2], read_only)
+        self.assertEqual(self.studio.mock_hw_isp_values, {})
+        self.assertEqual(self.request(path + "param", param)[0], 409)
+        self.assertEqual(self.request(path + "enable", {"enable": True})[0], 200)
+        self.assertEqual(self.request("/api/live/stop", {})[0], 200)
+        self.assertEqual(self.request(path + "enable", {"enable": True})[0], 409)
+        self.assertEqual(self.request("/api/live/start", {})[0], 200)
+        iq = self.request("/api/telemetry")[2]["iq"]
+        self.assertEqual({field: iq[field] for field in read_only}, read_only)
+
+    def test_hardware_isp_rejects_invalid_json_origin_and_numbers(self):
+        path = "/api/isp/hw/"
+        invalid = [
+            ("enable", {"enable": 1}),
+            ("enable", {"enable": True, "extra": 1}),
+            ("reset", {"enable": False}),
+            ("param", {"param": "exposure", "value": 1}),
+            ("param", {"param": [], "value": 1}),
+        ]
+        invalid.extend(("param", {"param": "contrast", "value": value})
+                       for value in (True, "1", float("nan"), float("inf"), float("-inf"), 10 ** 350))
+        for action, body in invalid:
+            with self.subTest(action=action, body=body):
+                self.assertEqual(self.request(path + action, body)[0], 400)
+        for body in (b"", b'{"enable":false,"enable":true}'):
+            request = Request(self.url + path + "enable", data=body, headers={"Content-Type": "application/json"})
+            with self.assertRaises(HTTPError) as error:
+                urlopen(request, timeout=3)
+            self.assertEqual(error.exception.code, 400)
+            error.exception.close()
+        self.assertEqual(self.request(path + "enable", {"enable": True}, {"Origin": "http://other.test"})[0], 403)
+
     def test_status_and_telemetry(self):
         code, _, status = self.request("/api/status")
         self.assertEqual(code, 200)
@@ -148,7 +193,7 @@ class StudioServerTest(unittest.TestCase):
         code, _, data = self.request("/api/milestones")
         self.assertEqual(code, 200)
         self.assertEqual([card["id"] for card in data["cards"]],
-                         ["A3", "C1", "C3", "D3", "P7-C", "E3/E4", "E5/E6", "F2-F6"])
+                         ["A3", "C1", "C3", "D3", "P7-C", "E3/E4", "E5/E6", "F2-F6", "G1/G2"])
         soak = data["soak"]
         self.assertEqual((len(soak["temp_c"]), len(soak["rss_kib"]), len(soak["fd"])), (60, 59, 59))
         self.assertEqual((soak["temp_c"][0], max(soak["temp_c"]), soak["temp_c"][-1]), (57.26, 82.52, 82.52))
@@ -443,6 +488,43 @@ class StudioLifecycleTest(unittest.TestCase):
             serial.assert_not_called()
             bridge_src = (Path(__file__).resolve().parents[1] / "src/app/studio_bridge.cpp").read_text(encoding="utf-8")
             self.assertIn('key == "profile" || key == "range"', bridge_src)
+
+    def test_x5_hardware_isp_bridge_commands_and_status(self):
+        path = "/api/isp/hw/"
+        media = Mock()
+        media.connected.return_value = True
+        media.send.return_value = 9
+        status = dict(hw_ready=True, hw_writes_enabled=False, hw_locked_out=False)
+        media.latest = {"iq": status}
+        studio = Studio(bridge=media, no_gimbal=True, start_worker=False)
+        self.addCleanup(studio.close)
+        cases = [
+            ("enable", {"enable": True}, "set_hw_isp_enable", {"enable": 1}, True),
+            ("param", {"param": "saturation", "value": 1.25}, "set_hw_isp_param",
+             {"param": "saturation", "value": 1.25}, True),
+            ("reset", {}, "reset_hw_isp", {}, False),
+        ]
+        for action, body, command, fields, enable in cases:
+            with self.subTest(action=action):
+                media.wait.return_value = dict(status, hw_writes_enabled=enable)
+                self.assertEqual(studio.post(path + action, body, time.perf_counter_ns()), media.wait.return_value)
+                media.send.assert_called_with(command, fields)
+                media.wait.assert_called_with(9)
+        iq = studio.telemetry()["iq"]
+        self.assertEqual({field: iq[field] for field in status}, status)
+        media.wait.side_effect = ControlError(409, "controller locked out")
+        with self.assertRaisesRegex(ControlError, "controller locked out"):
+            studio.post(path + "enable", {"enable": True}, time.perf_counter_ns())
+        media.wait.side_effect = None
+        media.wait.return_value = {"recording": False}
+        media.close.return_value = 0
+        media.connected.return_value = False
+        self.assertFalse(studio.telemetry()["iq"]["hw_ready"])
+        self.assertFalse(studio.telemetry()["iq"]["hw_writes_enabled"])
+
+        bridge_src = (Path(__file__).resolve().parents[1] / "src/app/studio_bridge.cpp").read_text(encoding="utf-8")
+        parser = bridge_src.split("Fields parse(", 1)[1].split("std::uint64_t integer(", 1)[0]
+        self.assertRegex(parser, r'key == "param"\)\s*\{\s*if \(.*std::quoted\(value\)')
 
     def test_x5_no_gimbal_disables_motion_in_standby_and_live(self):
         with tempfile.TemporaryDirectory() as directory, patch("web.server.SerialPort") as serial, \

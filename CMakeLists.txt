@@ -136,6 +136,10 @@ if(POCKET_ENABLE_X5_SDK)
     target_link_libraries(pocket_p7a_capture PRIVATE pocket_imaging pocket_x5_sensors
         "${x5_cam}" "${x5_vpf}" "${x5_hbmem}")
 
+    add_executable(pocket_isp_probe src/app/isp_probe.cpp src/media/x5_camera.cpp src/media/x5_isp_backend.cpp)
+    target_link_libraries(pocket_isp_probe PRIVATE pocket_imaging pocket_x5_sensors
+        "${x5_cam}" "${x5_vpf}" "${x5_hbmem}")
+
     add_executable(pocket_video_eval src/app/video_eval.cpp src/inference/bpu_yolo.cpp src/inference/bpu_yolo_pose.cpp)
     target_include_directories(pocket_video_eval SYSTEM PRIVATE "${x5_dnn_include}")
     target_link_libraries(pocket_video_eval PRIVATE pocket_yolo_postprocess pocket_tracking
@@ -162,7 +166,8 @@ if(POCKET_ENABLE_X5_SDK)
 
     find_package(JPEG REQUIRED)
     add_executable(pocket_studio_bridge src/app/studio_bridge.cpp src/media/x5_camera.cpp
-        src/inference/bpu_yolo.cpp src/inference/bpu_yolo_pose.cpp src/record/vpu_recorder.cpp)
+        src/media/x5_isp_backend.cpp src/inference/bpu_yolo.cpp src/inference/bpu_yolo_pose.cpp
+        src/record/vpu_recorder.cpp)
     target_include_directories(pocket_studio_bridge SYSTEM PRIVATE "${x5_dnn_include}")
     target_link_libraries(pocket_studio_bridge PRIVATE pocket_record pocket_yolo_postprocess
         pocket_tracking pocket_imaging pocket_extensions pocket_servo pocket_x5_sensors "${x5_cam}" "${x5_vpf}" "${x5_hbmem}"

@@ -12,6 +12,16 @@
 namespace pocket::quality {
 namespace {
 
+constexpr int code_count = 256;
+
+std::size_t uv_index(int cb, int cr) {
+    return (static_cast<std::size_t>(cb) << 8) | static_cast<std::size_t>(cr);
+}
+
+std::uint16_t pack_uv(int cb, int cr) {
+    return static_cast<std::uint16_t>(cb | (cr << 8));
+}
+
 int round_signed(int value, int divisor) {
     return value < 0 ? -((-value + divisor / 2) / divisor) : (value + divisor / 2) / divisor;
 }
@@ -133,6 +143,26 @@ ColorPipeline::ColorPipeline(ColorConfig config) {
         y_lut_[code] = static_cast<std::uint8_t>(remap_luma
             ? std::lround(output_black + output_span * tone(config.profile, y)) : code);
     }
+
+    pure_range_scale_ = range_applied_ && !matrix_applied_ && saturation_q8_ == 256 &&
+                        vibrance_q8_ == 0 && warmth_cb_ == 0 && warmth_cr_ == 0;
+    if (pure_range_scale_) {
+        for (int code = 0; code < code_count; ++code) {
+            chroma_lut_[code] = static_cast<std::uint8_t>(grade_chroma({code, code}).cb);
+        }
+    } else if (!identity_) {
+        uv_lut_.resize(code_count * code_count);
+        if (matrix_applied_) matrix_luma_lut_.resize(code_count * code_count);
+        for (int cb = 0; cb < code_count; ++cb) {
+            for (int cr = 0; cr < code_count; ++cr) {
+                const auto index = uv_index(cb, cr);
+                const auto graded = grade_chroma({cb, cr});
+                uv_lut_[index] = pack_uv(graded.cb, graded.cr);
+                // Both BT.601/709 directions peak at an absolute offset of 42 codes.
+                if (matrix_applied_) matrix_luma_lut_[index] = static_cast<std::int8_t>(matrix_luma({cb, cr}));
+            }
+        }
+    }
 }
 
 int ColorPipeline::matrix_luma(Chroma chroma) const {
@@ -176,9 +206,8 @@ ColorPipeline::Chroma ColorPipeline::grade_chroma(Chroma chroma) const {
 void ColorPipeline::grade_chroma_row(const std::uint8_t* src, std::uint8_t* dst, int width) const {
     const int paired_width = width & ~1;
     int x = 0;
+    if (pure_range_scale_) {
 #if defined(__ARM_NEON) || defined(__aarch64__)
-    if (range_applied_ && !matrix_applied_ && saturation_q8_ == 256 && vibrance_q8_ == 0 &&
-        warmth_cb_ == 0 && warmth_cr_ == 0) {
         const bool expand = input_range_ == ColorRange::Limited;
         // Q16 factors preserve every 8-bit code. The small expansion bias resolves
         // exact half codes toward the higher code, including negative chroma.
@@ -192,12 +221,21 @@ void ColorPipeline::grade_chroma_row(const std::uint8_t* src, std::uint8_t* dst,
             vst1q_u8(dst + x, vcombine_u8(vqmovun_s16(vaddq_s16(scale_chroma(lo, factor, bias), center)),
                                          vqmovun_s16(vaddq_s16(scale_chroma(hi, factor, bias), center))));
         }
-    }
 #endif
-    for (; x < paired_width; x += 2) {
-        const auto chroma = grade_chroma({src[x], src[x + 1]});
-        dst[x] = static_cast<std::uint8_t>(chroma.cb);
-        dst[x + 1] = static_cast<std::uint8_t>(chroma.cr);
+        for (; x < paired_width; ++x) dst[x] = chroma_lut_[src[x]];
+    } else {
+        const auto store_pair = [&](int pair) {
+            const auto uv = uv_lut_[uv_index(src[pair], src[pair + 1])];
+            dst[pair] = static_cast<std::uint8_t>(uv);
+            dst[pair + 1] = static_cast<std::uint8_t>(uv >> 8);
+        };
+        for (; x <= paired_width - 8; x += 8) {
+            store_pair(x);
+            store_pair(x + 2);
+            store_pair(x + 4);
+            store_pair(x + 6);
+        }
+        for (; x < paired_width; x += 2) store_pair(x);
     }
     if (paired_width < width) dst[paired_width] = src[paired_width];
 }
@@ -206,9 +244,9 @@ void ColorPipeline::grade_scanline_ycbcr(const std::uint8_t* src_y, const std::u
                                          int width, std::uint8_t* dst_ycbcr, int split_x) const {
     if (!src_y || !src_uv || !dst_ycbcr || width <= 0) return;
     int x = 0;
+    const int raw_width = identity_ ? width : std::clamp(split_x, 0, width);
 #if defined(__ARM_NEON) || defined(__aarch64__)
-    const int raw_width = identity_ ? width : std::min(width, split_x);
-    for (; raw_width >= 16 && x <= raw_width - 16; x += 16, dst_ycbcr += 48) {
+    for (; x <= raw_width - 16; x += 16, dst_ycbcr += 48) {
         const auto uv = vld2_u8(src_uv + x);
         const auto u = vzip_u8(uv.val[0], uv.val[0]);
         const auto v = vzip_u8(uv.val[1], uv.val[1]);
@@ -217,27 +255,60 @@ void ColorPipeline::grade_scanline_ycbcr(const std::uint8_t* src_y, const std::u
         vst3q_u8(dst_ycbcr, ycbcr);
     }
 #endif
-    const auto pack = [&](int pixel, Chroma chroma, int y_offset, bool bypass) {
-        const auto y = std::clamp(src_y[pixel] + y_offset, 0, 255);
-        dst_ycbcr[0] = bypass ? src_y[pixel] : y_lut_[y];
-        dst_ycbcr[1] = static_cast<std::uint8_t>(chroma.cb);
-        dst_ycbcr[2] = static_cast<std::uint8_t>(chroma.cr);
+    const auto store_pixel = [&](std::uint8_t y, std::uint16_t uv) {
+        dst_ycbcr[0] = y;
+        dst_ycbcr[1] = static_cast<std::uint8_t>(uv);
+        dst_ycbcr[2] = static_cast<std::uint8_t>(uv >> 8);
         dst_ycbcr += 3;
     };
-    for (; x < width;) {
+    for (; x <= raw_width - 2; x += 2) {
+        const auto uv = pack_uv(src_uv[x], src_uv[x + 1]);
+        store_pixel(src_y[x], uv);
+        store_pixel(src_y[x + 1], uv);
+    }
+    const auto store_edge_pair = [&] {
         const int pair = std::min(x & ~1, (width & ~1) - 2);
         const Chroma raw = pair < 0 ? Chroma{128, 128} : Chroma{src_uv[pair], src_uv[pair + 1]};
         const bool has_second = x < width - 1;
-        const bool graded_pair = !identity_ && x + has_second >= split_x;
-        const auto graded = graded_pair ? grade_chroma(raw) : raw;
-        const int offset = graded_pair && matrix_applied_ ? matrix_luma(raw) : 0;
-        const bool bypass = identity_ || x < split_x;
-        pack(x++, bypass ? raw : graded, bypass ? 0 : offset, bypass);
-        if (has_second) {
-            const bool bypass_second = identity_ || x < split_x;
-            pack(x++, bypass_second ? raw : graded, bypass_second ? 0 : offset, bypass_second);
+        const auto raw_uv = pack_uv(raw.cb, raw.cr);
+        const bool graded_pair = x + has_second >= raw_width;
+        const auto index = uv_index(raw.cb, raw.cr);
+        const auto graded_uv = !graded_pair ? raw_uv : pure_range_scale_
+            ? pack_uv(chroma_lut_[raw.cb], chroma_lut_[raw.cr]) : uv_lut_[index];
+        const int offset = graded_pair && matrix_applied_ ? matrix_luma_lut_[index] : 0;
+        const auto store = [&] {
+            const int y = src_y[x];
+            if (x < raw_width) store_pixel(src_y[x], raw_uv);
+            else store_pixel(y_lut_[std::clamp(y + offset, 0, 255)], graded_uv);
+            ++x;
+        };
+        store();
+        if (has_second) store();
+    };
+    if (x < raw_width) store_edge_pair();
+    if (!identity_ && !matrix_applied_) {
+        const auto grade_pairs = [&](auto lookup_uv) {
+            const auto store_pair = [&](int pair) {
+                const auto uv = lookup_uv(src_uv[pair], src_uv[pair + 1]);
+                store_pixel(y_lut_[src_y[pair]], uv);
+                store_pixel(y_lut_[src_y[pair + 1]], uv);
+            };
+            for (; x <= width - 4; x += 4) {
+                store_pair(x);
+                store_pair(x + 2);
+            }
+            if (x <= width - 2) {
+                store_pair(x);
+                x += 2;
+            }
+        };
+        if (pure_range_scale_) {
+            grade_pairs([&](int cb, int cr) { return pack_uv(chroma_lut_[cb], chroma_lut_[cr]); });
+        } else {
+            grade_pairs([&](int cb, int cr) { return uv_lut_[uv_index(cb, cr)]; });
         }
     }
+    while (x < width) store_edge_pair();
 }
 
 void ColorPipeline::grade_nv12_planes(const std::uint8_t* src_y, const std::uint8_t* src_uv,
@@ -246,28 +317,47 @@ void ColorPipeline::grade_nv12_planes(const std::uint8_t* src_y, const std::uint
     if (!src_y || !src_uv || !dst_y || !dst_uv || width <= 0 || height <= 0 ||
         src_stride < width || dst_stride < width) return;
     const int chroma_rows = height / 2;
-    for (int row = 0; row < height; ++row) {
-        const auto* y = src_y + static_cast<std::ptrdiff_t>(row) * src_stride;
-        auto* out = dst_y + static_cast<std::ptrdiff_t>(row) * dst_stride;
-        if (identity_) {
-            if (out != y) std::memcpy(out, y, static_cast<std::size_t>(width));
-            continue;
+    if (!sharpen_q8_ && !matrix_applied_) {
+        for (int row = 0; row < height; ++row) {
+            const auto* y = src_y + static_cast<std::ptrdiff_t>(row) * src_stride;
+            auto* out = dst_y + static_cast<std::ptrdiff_t>(row) * dst_stride;
+            if (identity_) {
+                if (out != y) std::memcpy(out, y, static_cast<std::size_t>(width));
+                continue;
+            }
+            int x = 0;
+            for (; x <= width - 8; x += 8) {
+                out[x] = y_lut_[y[x]];
+                out[x + 1] = y_lut_[y[x + 1]];
+                out[x + 2] = y_lut_[y[x + 2]];
+                out[x + 3] = y_lut_[y[x + 3]];
+                out[x + 4] = y_lut_[y[x + 4]];
+                out[x + 5] = y_lut_[y[x + 5]];
+                out[x + 6] = y_lut_[y[x + 6]];
+                out[x + 7] = y_lut_[y[x + 7]];
+            }
+            for (; x < width; ++x) out[x] = y_lut_[y[x]];
         }
-        const auto* uv = chroma_rows > 0
-            ? src_uv + static_cast<std::ptrdiff_t>(std::min(row / 2, chroma_rows - 1)) * src_stride
-            : nullptr;
-        for (int x = 0; x < width; ++x) {
-            int code = y[x];
-            if (sharpen_q8_ && row > 0 && row < height - 1 && x > 0 && x < width - 1) {
-                code = sharpen(y + x, src_stride, sharpen_q8_, coring_threshold_);
+    } else {
+        const int min_y = input_range_ == ColorRange::Limited ? 16 : 0;
+        const int max_y = input_range_ == ColorRange::Limited ? 235 : 255;
+        for (int row = 0; row < height; ++row) {
+            const auto* y = src_y + static_cast<std::ptrdiff_t>(row) * src_stride;
+            auto* out = dst_y + static_cast<std::ptrdiff_t>(row) * dst_stride;
+            const auto* uv = chroma_rows > 0
+                ? src_uv + static_cast<std::ptrdiff_t>(std::min(row / 2, chroma_rows - 1)) * src_stride
+                : nullptr;
+            for (int x = 0; x < width; ++x) {
+                int code = y[x];
+                if (sharpen_q8_ && row > 0 && row < height - 1 && x > 0 && x < width - 1) {
+                    code = sharpen(y + x, src_stride, sharpen_q8_, coring_threshold_);
+                }
+                if (matrix_applied_ && uv && width >= 2) {
+                    const int pair = std::min(x & ~1, (width & ~1) - 2);
+                    code = std::clamp(code + matrix_luma_lut_[uv_index(uv[pair], uv[pair + 1])], min_y, max_y);
+                }
+                out[x] = y_lut_[code];
             }
-            if (matrix_applied_ && uv && width >= 2) {
-                const int pair = std::min(x & ~1, (width & ~1) - 2);
-                const int min_y = input_range_ == ColorRange::Limited ? 16 : 0;
-                const int max_y = input_range_ == ColorRange::Limited ? 235 : 255;
-                code = std::clamp(code + matrix_luma({uv[pair], uv[pair + 1]}), min_y, max_y);
-            }
-            out[x] = y_lut_[code];
         }
     }
     for (int row = 0; row < chroma_rows; ++row) {

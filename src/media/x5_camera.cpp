@@ -322,6 +322,10 @@ X5Camera::FrameLease X5Camera::acquire(Stream stream, unsigned timeout_ms) {
 
 X5FrameStats X5Camera::stats() const { return impl_->counts; }
 
+std::int64_t X5Camera::isp_vnode_handle() const {
+    return impl_->isp_open && !impl_->closed ? static_cast<std::int64_t>(impl_->isp) : 0;
+}
+
 bool X5Camera::close(bool run_ok) {
     if (impl_.use_count() != 1) return false;
     return impl_->close(run_ok);

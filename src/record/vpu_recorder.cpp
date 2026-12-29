@@ -34,7 +34,9 @@ public:
         if (rc) std::fprintf(stderr, "VPU shutdown rc=%d\n", rc);
     }
 
-    void open() {
+    void open(quality::ColorMatrix output_matrix) {
+        output_matrix_ = output_matrix == quality::ColorMatrix::Bt709
+            ? quality::ColorMatrix::Bt709 : quality::ColorMatrix::Bt601;
         context_.encoder = 1;
         context_.codec_id = MEDIA_CODEC_ID_H264;
         auto& p = context_.video_enc_params;
@@ -57,6 +59,7 @@ public:
         check_codec("VPU initialize", hb_mm_mc_initialize(&context_));
         initialized_ = true;
         check_codec("VPU configure", hb_mm_mc_configure(&context_));
+        configure_vui();
         mc_av_codec_startup_params_t startup{};
         check_codec("VPU start", hb_mm_mc_start(&context_, &startup));
         started_ = true;
@@ -68,6 +71,15 @@ public:
         {
             std::lock_guard<std::mutex> lock(config_mutex);
             snapshot = config;
+        }
+        // SPS color information is fixed for this recording. Grade the copy into
+        // that color space while allowing software profiles to change live.
+        snapshot.output = {output_matrix_, quality::ColorRange::Limited};
+        if (snapshot.input.matrix == quality::ColorMatrix::Unknown) {
+            snapshot.input.matrix = quality::ColorMatrix::Bt601;
+        }
+        if (snapshot.input.range == quality::ColorRange::Unknown) {
+            snapshot.input.range = quality::ColorRange::Limited;
         }
         if (!(snapshot == color_config_)) {
             color_pipeline_ = quality::ColorPipeline(snapshot);
@@ -112,7 +124,26 @@ public:
     }
 
 private:
+    void configure_vui() {
+        mc_video_vui_params_t vui{};
+        int rc = hb_mm_mc_get_vui_config(&context_, &vui);
+        if (rc == 0) {
+            auto& h264 = vui.h264_vui;
+            const hb_u8 color_code = output_matrix_ == quality::ColorMatrix::Bt709 ? 1 : 6;
+            h264.video_signal_type_present_flag = 1;
+            h264.video_format = 5;
+            h264.video_full_range_flag = 0;
+            h264.colour_description_present_flag = 1;
+            h264.colour_primaries = color_code;
+            h264.transfer_characteristics = color_code;
+            h264.matrix_coefficients = color_code;
+            rc = hb_mm_mc_set_vui_config(&context_, &vui);
+        }
+        if (rc != 0) std::fprintf(stderr, "VPU VUI config skipped rc=%d\n", rc);
+    }
+
     quality::ColorConfig color_config_{};
+    quality::ColorMatrix output_matrix_{quality::ColorMatrix::Bt601};
     quality::ColorPipeline color_pipeline_{};
     media_codec_context_t context_{};
     bool initialized_ = false;
@@ -176,7 +207,12 @@ struct VpuRecorder::Session {
                 throw std::runtime_error("cannot create recording output");
             }
             Encoder encoder;
-            encoder.open();
+            quality::ColorMatrix output_matrix;
+            {
+                std::lock_guard<std::mutex> lock(owner.color_mutex_);
+                output_matrix = owner.color_config_.output.matrix;
+            }
+            encoder.open(output_matrix);
             std::uint64_t first_ns = 0;
             std::uint64_t last_pts_us = 0;
             while (const auto frame = queue.take()) {

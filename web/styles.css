@@ -425,6 +425,14 @@ input[type="checkbox"] { accent-color: var(--green); width: 14px; height: 14px; 
 .isp-settings { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
 .isp-settings label { color: var(--ink-dim); font-size: 0.78rem; }
 .isp-settings select { margin-left: 4px; }
+.hw-isp-settings {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  color: var(--ink-dim);
+  font-size: 0.78rem;
+}
+.hw-isp-settings button { padding: 4px 8px; }
 .iq-readout {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(72px, 1fr));

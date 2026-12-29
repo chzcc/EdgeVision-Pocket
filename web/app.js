@@ -26,6 +26,9 @@ const ispOptions = [
   [$("isp-split"), "isp/split", "enable", "split_preview", false],
   [$("isp-face-ae"), "isp/face_ae", "enable", "face_priority_ae", true],
 ];
+const hwIspEnable = $("hw-isp-enable");
+const hwIspReset = $("hw-isp-reset");
+let hwIspPending = false;
 const profileStyle = {
   standard: ["STANDARD", ""],
   flat: ["FLAT", "contrast(0.86) brightness(1.10) saturate(0.87)"],
@@ -152,6 +155,17 @@ function closeStream() {
   stream.removeAttribute("src");
 }
 
+function syncHwIsp(iq = view.telemetry?.iq) {
+  const live = view.online && view.live === "LIVE" && !livePending;
+  const locked = live && iq?.hw_locked_out === true;
+  const ready = live && iq?.hw_ready === true;
+  const enabled = ready && !locked && iq?.hw_writes_enabled === true;
+  $("hw-isp-status").textContent = locked ? "已锁定" :
+    !ready ? "不可用" : enabled ? "可写" : "只读";
+  if (!hwIspPending) hwIspEnable.checked = enabled;
+  hwIspEnable.disabled = hwIspReset.disabled = !ready || locked || hwIspPending;
+}
+
 function syncLive(state) {
   const changed = state !== view.live;
   view.live = state;
@@ -172,6 +186,7 @@ function syncLive(state) {
   for (const [input] of ispOptions) {
     input.disabled = !view.online || livePending || pendingMediaOptions.has(input);
   }
+  syncHwIsp();
   if (!live) {
     closeStream();
     $("servo-hud").hidden = $("rec-clock").hidden = true;
@@ -1451,6 +1466,22 @@ for (const [input, path, field, setting, fallback] of ispOptions) {
     });
   }
 }
+
+async function controlHwIsp(action, body) {
+  hwIspPending = true;
+  syncHwIsp();
+  let status;
+  try {
+    status = await post(`isp/hw/${action}`, body, {signal: AbortSignal.timeout(2500)});
+  } catch (error) {
+    notice(error.message, true);
+  } finally {
+    hwIspPending = false;
+    syncHwIsp(status);
+  }
+}
+hwIspEnable.addEventListener("change", () => void controlHwIsp("enable", {enable: hwIspEnable.checked}));
+hwIspReset.addEventListener("click", () => void controlHwIsp("reset", {}));
 
 for (const button of directions) {
   button.addEventListener("pointerdown", event => {

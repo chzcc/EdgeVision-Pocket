@@ -48,6 +48,13 @@ ISP_OPTIONS = {
     "/api/isp/face_ae": ("face_priority_ae", "enable", "set_ae_face_priority", ()),
 }
 ISP_DEFAULTS = dict(profile="standard", range_mode="auto", split_preview=False, face_priority_ae=True)
+HW_ISP_COMMANDS = {
+    "/api/isp/hw/enable": "set_hw_isp_enable",
+    "/api/isp/hw/param": "set_hw_isp_param",
+    "/api/isp/hw/reset": "reset_hw_isp",
+}
+HW_ISP_PARAMS = ("contrast", "saturation", "sharpness")
+HW_ISP_STATUS = dict(hw_ready=False, hw_writes_enabled=False, hw_locked_out=False)
 LIVE_GIMBAL_PATHS = ("/api/gimbal/arm", "/api/gimbal/jog", "/api/gimbal/follow",
                      "/api/gimbal/recenter", "/api/gimbal/preset")
 JPEG_MAX_AGE_NS = 750_000_000
@@ -272,6 +279,8 @@ class Studio:
         self.eco_mode = True
         self.gesture_record_enabled = False
         self.iq_settings = dict(ISP_DEFAULTS)
+        self.mock_hw_isp_values = {}
+        self.mock_hw_isp_writes = False
         self.record_lock = threading.Lock()
         self.record_state_lock = threading.Lock()
         self.record_started = None
@@ -392,6 +401,8 @@ class Studio:
                         self.gimbal.close()
                     finally:
                         self.bridge = None
+                        self.mock_hw_isp_values.clear()
+                        self.mock_hw_isp_writes = False
                         with self.record_state_lock:
                             self.record_started = None
                             self.record_sample = None
@@ -571,7 +582,7 @@ class Studio:
         eis = dict(enabled=self.eis_enabled, dx_px=0.0, dy_px=0.0, retain_w=1.0)
         gesture = dict(enabled=self.gesture_record_enabled, cue="idle")
         bpu = dict(power_mode="active_30hz", eco_mode=self.eco_mode)
-        iq = dict(self.iq_settings, luma_p10=None, luma_p50=None, luma_p90=None,
+        iq = dict(self.iq_settings, **HW_ISP_STATUS, luma_p10=None, luma_p50=None, luma_p90=None,
                   highlight_clip_pct=None, shadow_clip_pct=None, face_luma=None,
                   wb_cb_err=None, wb_cr_err=None, wb_cast=None, ae_ev_bias=None,
                   ae_shutter_ms=None, ae_gain=None)
@@ -620,6 +631,8 @@ class Studio:
             sharpness = latest.get("sharpness", {}) if camera.get("fresh") else {}
             if camera["fresh"]:
                 iq.update(latest.get("iq", {}))
+            for field in HW_ISP_STATUS:
+                iq[field] = latest.get("iq", {}).get(field) is True
         else:
             age = time.monotonic() - self.start
             camera, tracks, subject, framing, servo = self._mock_observation(now, controller.feedback)
@@ -628,7 +641,8 @@ class Studio:
             sharpness = dict(laplacian_var=112 + 4 * math.sin(age), label="sharp")
             flicker = math.sin(age * 0.65)
             face = subject is not None
-            iq.update(luma_p10=0.11 + 0.01 * flicker, luma_p50=0.43 + 0.02 * flicker,
+            iq.update(hw_ready=True, hw_writes_enabled=self.mock_hw_isp_writes,
+                      luma_p10=0.11 + 0.01 * flicker, luma_p50=0.43 + 0.02 * flicker,
                       luma_p90=0.79 + 0.03 * flicker, highlight_clip_pct=1.2 + 0.3 * flicker,
                       shadow_clip_pct=0.5 - 0.15 * flicker, face_luma=0.52 + 0.02 * flicker if face else 0.0,
                       wb_cb_err=-2.6 + 0.5 * flicker, wb_cr_err=3.0 + 0.4 * flicker, wb_cast="warm",
@@ -866,6 +880,54 @@ class Studio:
             except (OSError, ControlError, ValueError, KeyError, TypeError, AttributeError) as exc:
                 print(f"Studio preset {run_id}, shot {index}: {exc}", file=sys.stderr)
 
+    def control_hw_isp(self, command, body, stamp):
+        if command == "set_hw_isp_enable":
+            if set(body) != {"enable"} or type(body["enable"]) is not bool:
+                raise ControlError(400, "enable must be a boolean")
+            fields = {"enable": int(body["enable"])}
+        elif command == "set_hw_isp_param":
+            param, value = body.get("param"), body.get("value")
+            if (set(body) != {"param", "value"} or type(param) is not str or param not in HW_ISP_PARAMS
+                    or type(value) not in (float, int)):
+                raise ControlError(400, "invalid hardware ISP parameter or value")
+            try:
+                value = float(value)
+            except OverflowError:
+                raise ControlError(400, "value must be finite") from None
+            if not math.isfinite(value):
+                raise ControlError(400, "value must be finite")
+            fields = {"param": param, "value": value}
+        else:
+            if body:
+                raise ControlError(400, "reset expects an empty object")
+            fields = {}
+
+        with self.lifecycle:
+            if self.closed or self.live_state != "LIVE" or self.stop_requested:
+                raise ControlError(409, "hardware ISP requires a live session")
+            if stamp <= self.live_barrier_ns:
+                raise ControlError(409, "stale live session request")
+            mode, bridge = self.mode, self.bridge
+            if mode == "x5" and (not bridge or not bridge.connected()):
+                raise ControlError(503, "media bridge unavailable")
+            if mode != "x5":
+                if command == "set_hw_isp_param":
+                    if not self.mock_hw_isp_writes:
+                        raise ControlError(409, "hardware ISP writes disabled")
+                    if param == "sharpness":
+                        raise ControlError(409, "hardware ISP parameter unsupported")
+                    self.mock_hw_isp_values[param] = max(0.0, min(1.999, value))
+                elif fields.get("enable"):
+                    self.mock_hw_isp_writes = True
+                else:
+                    self.mock_hw_isp_values.clear()
+                    self.mock_hw_isp_writes = False
+                return dict(HW_ISP_STATUS, hw_ready=True, hw_writes_enabled=self.mock_hw_isp_writes)
+            ident = bridge.send(command, fields)
+        # Never hold self.lifecycle while waiting for the bridge ACK (E-STOP needs it).
+        result = bridge.wait(ident)
+        return {field: result.get(field) is True for field in HW_ISP_STATUS}
+
     def post(self, path, body, stamp):
         if path == "/api/live/start":
             return self.start_live()
@@ -875,6 +937,8 @@ class Studio:
             return self.select_subject(body, stamp)
         if path in ("/api/record/start", "/api/record/stop"):
             return self.record(path.endswith("/start"), stamp)
+        if path in HW_ISP_COMMANDS:
+            return self.control_hw_isp(HW_ISP_COMMANDS[path], body, stamp)
         with self.lifecycle:
             return self.control(path, body, stamp)
 
@@ -1118,9 +1182,11 @@ class StudioHandler(BaseHTTPRequestHandler):
             length = peek_len
             if not 0 <= length <= 4096:
                 raise ControlError(400, "invalid JSON body length")
+            if path in HW_ISP_COMMANDS and not length:
+                raise ControlError(400, "expected a JSON object")
             if length and self.headers.get_content_type() != "application/json":
                 raise ControlError(415, "expected application/json")
-            hook = unique_isp_object if path in ISP_OPTIONS else None
+            hook = unique_isp_object if path in ISP_OPTIONS or path in HW_ISP_COMMANDS else None
             body = json.loads(raw_body, object_pairs_hook=hook) if length else {}
             if not isinstance(body, dict):
                 raise ControlError(400, "expected a JSON object")

@@ -8,6 +8,7 @@
 #include "inference/bpu_yolo_pose.hpp"
 #include "interaction/gesture_record.hpp"
 #include "media/x5_camera.hpp"
+#include "media/x5_isp_backend.hpp"
 #include "quality/color_pipeline.hpp"
 #include "quality/isp_3a.hpp"
 #include "quality/sharpness.hpp"
@@ -34,6 +35,7 @@
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <locale>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -634,7 +636,7 @@ Fields parse(const std::string& line) {
         input >> std::ws;
         if (input.peek() != '"' || !(input >> std::quoted(key) >> next) || next != ':') return {};
         input >> std::ws;
-        if (key == "cmd" || key == "preset" || key == "profile" || key == "range") {
+        if (key == "cmd" || key == "preset" || key == "profile" || key == "range" || key == "param") {
             if (input.peek() != '"' || !(input >> std::quoted(value))) return {};
             if (std::any_of(value.begin(), value.end(), [](unsigned char ch) {
                 return !(std::isalnum(ch) || ch == '_');
@@ -656,6 +658,16 @@ std::uint64_t integer(const std::string& text) {
     const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
     if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) {
         throw std::invalid_argument("expected an unsigned integer");
+    }
+    return value;
+}
+
+double finite_number(const std::string& text) {
+    std::istringstream input(text);
+    input.imbue(std::locale::classic());
+    double value = 0.0;
+    if (!(input >> value) || input.peek() != std::char_traits<char>::eof() || !std::isfinite(value)) {
+        throw std::invalid_argument("expected a finite number");
     }
     return value;
 }
@@ -726,8 +738,11 @@ private:
 class Studio {
 public:
     Studio(const Options& opts, Capture& capture, record::VpuRecorder& recorder,
-           inference::BpuYoloDetector* detector, inference::BpuYoloPoseDetector* pose_detector)
+           inference::BpuYoloDetector* detector, inference::BpuYoloPoseDetector* pose_detector,
+           std::int64_t isp_handle)
         : opts_(opts), capture_(capture), recorder_(recorder), detector_(detector), pose_detector_(pose_detector),
+          hw_isp_backend_(isp_handle),
+          hw_isp_(hw_isp_backend_, {media::IspParam::Contrast, media::IspParam::Saturation, media::IspParam::Sharpness}),
           preview_worker_(opts.runtime), legacy_rotation_(detector ? inference::yolo_frame_bytes : 0) {
         selector_.reset_session(session_);
         telemetry_buf_.reserve(4864);
@@ -735,6 +750,17 @@ public:
             pose_detections_.reserve(32);
             pose_boxes_.reserve(32);
         }
+        hw_isp_ready_ = hw_isp_.snapshot_baseline();
+    }
+
+    ~Studio() {
+        if (!hw_isp_restored_ && !restore_hw_isp()) std::fputs("Studio ISP baseline restore failed\n", stderr);
+    }
+
+    bool restore_hw_isp() {
+        hw_isp_writes_enabled_ = false;
+        hw_isp_restored_ = hw_isp_.restore_all_baseline();
+        return hw_isp_restored_;
     }
 
     bool process(FramePtr frame) {
@@ -810,6 +836,21 @@ public:
                 if (enable != "0" && enable != "1") throw std::invalid_argument("expected 0 or 1");
                 if (cmd == "set_split_preview") split_preview_ = enable == "1";
                 else face_priority_ae_ = enable == "1";
+            } else if (cmd == "set_hw_isp_enable") {
+                const auto& enable = fields.at("enable");
+                if (enable != "0" && enable != "1") throw std::invalid_argument("expected 0 or 1");
+                if (enable == "0") reset_hw_isp();
+                else {
+                    if (!hw_isp_ready_ || !hw_isp_.enable_writes(true)) {
+                        throw std::runtime_error("hardware ISP writes unavailable");
+                    }
+                    hw_isp_writes_enabled_ = true;
+                    hw_isp_restored_ = false;
+                }
+            } else if (cmd == "set_hw_isp_param") {
+                set_hw_isp_param(fields);
+            } else if (cmd == "reset_hw_isp") {
+                reset_hw_isp();
             }
             else if (cmd == "set_auto_lock" || cmd == "set_eis" || cmd == "set_eco_mode" ||
                      cmd == "set_gesture_record") {
@@ -824,6 +865,9 @@ public:
                       << recording_ << ",\"encoded\":" << record_stats_.encoded << ",\"subject_epoch\":"
                       << selector_.epoch() << ",\"subject_id\":";
             subject_json(std::cout);
+            if (cmd == "set_hw_isp_enable" || cmd == "set_hw_isp_param" || cmd == "reset_hw_isp") {
+                write_hw_isp_status(std::cout);
+            }
             std::cout << "}\n" << std::flush;
         } catch (const std::exception& error) {
             const char* message = "invalid media command";
@@ -972,6 +1016,29 @@ public:
     bool quitting = false;
 
 private:
+    void reset_hw_isp() {
+        if (!restore_hw_isp()) throw std::runtime_error("hardware ISP baseline restore failed");
+    }
+
+    void set_hw_isp_param(const Fields& fields) {
+        const auto& name = fields.at("param");
+        media::IspParam param;
+        if (name == "contrast") param = media::IspParam::Contrast;
+        else if (name == "saturation") param = media::IspParam::Saturation;
+        else if (name == "sharpness") param = media::IspParam::Sharpness;
+        else throw std::invalid_argument("invalid hardware ISP parameter");
+        const auto result = hw_isp_.apply(param, finite_number(fields.at("value")));
+        if (result.locked_out) hw_isp_writes_enabled_ = false;
+        if (!result.ok) throw std::runtime_error(result.reason);
+    }
+
+    template <typename Writer>
+    void write_hw_isp_status(Writer& out) const {
+        out << ",\"hw_ready\":" << hw_isp_ready_
+            << ",\"hw_writes_enabled\":" << hw_isp_writes_enabled_
+            << ",\"hw_locked_out\":" << hw_isp_.locked_out();
+    }
+
     quality::ColorConfig color_config() const {
         auto range = quality::ColorRange::Unknown;
         switch (color_range_mode_) {
@@ -1049,7 +1116,9 @@ private:
             << ",\"wb_cast\":";
         out.quoted(iq_metrics_.wb_cast);
         out << ",\"ae_ev_bias\":" << iq_metrics_.ae_ev_bias << ",\"ae_shutter_ms\":" << iq_metrics_.ae_shutter_ms
-            << ",\"ae_gain\":" << iq_metrics_.ae_gain << '}';
+            << ",\"ae_gain\":" << iq_metrics_.ae_gain;
+        write_hw_isp_status(out);
+        out << '}';
     }
 
     void mark_activity(std::uint64_t now) {
@@ -1346,6 +1415,11 @@ private:
     record::VpuRecorder& recorder_;
     inference::BpuYoloDetector* detector_;
     inference::BpuYoloPoseDetector* pose_detector_;
+    media::X5IspBackend hw_isp_backend_;
+    media::IspController hw_isp_;
+    bool hw_isp_ready_ = false;
+    bool hw_isp_writes_enabled_ = false;
+    bool hw_isp_restored_ = false;
     PreviewWorker preview_worker_;
     tracking::ByteTracker tracker_{tracker_config()};
     tracking::SubjectSelector selector_{selector_config()};
@@ -1448,7 +1522,7 @@ int run(const Options& opts) {
     {
         record::VpuRecorder recorder;
         Capture capture(camera, recorder);
-        Studio studio(opts, capture, recorder, detector.get(), pose_detector.get());
+        Studio studio(opts, capture, recorder, detector.get(), pose_detector.get(), camera.isp_vnode_handle());
         std::cout << std::boolalpha;
         std::uint64_t due = 0;
         std::string pending;
@@ -1482,6 +1556,7 @@ int run(const Options& opts) {
             ok = false;
         }
         studio.stop_preview();
+        if (!studio.restore_hw_isp()) ok = false;
         const auto stats = camera.stats();
         studio.telemetry(now_ns(), {stats, capture.status().frames}, true);
         ok = ok && std::cout && !capture.failed.load() && !studio.preview_failed() && stats.borrowed == stats.returned
