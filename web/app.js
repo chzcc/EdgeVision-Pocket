@@ -1,15 +1,31 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const scene = $("scene").getContext("2d");
-const hud = $("hud").getContext("2d");
+const sceneCanvas = $("scene");
+const hudCanvas = $("hud");
+const dialCanvas = $("gimbal-dial");
+const scene = sceneCanvas.getContext("2d");
+const hud = hudCanvas.getContext("2d");
+const dial = dialCanvas.getContext("2d");
 const stream = $("stream");
 const rotate = $("rotate");
+const guides = $("guides");
+const gimbalPanel = $("gimbal-panel");
 const view = {mode: null, telemetry: null, epoch: -1, state: "OBSERVE", ready: false, live: null, online: false};
 const tracks = new Map();
 const directions = [...document.querySelectorAll(".dpad button")];
 const width = 640;
 const height = 360;
+const palette = {
+  mint: "#b8f280",
+  cyan: "#68dce8",
+  amber: "#f2b866",
+  red: "#ff5a65",
+  ink: "#edf1f5",
+  muted: "#93a1b0",
+  base: "#090c10",
+  grid: "rgba(148, 163, 184, 0.16)",
+};
 let motion = null;
 let follow = null;
 let sequence = 0;
@@ -23,6 +39,18 @@ let livePending = false;
 let revoking = false;
 let recordPending = false;
 let snapshotPending = false;
+
+function fitCanvas(canvas, ctx, logicalW, logicalH) {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const pxW = Math.max(1, Math.round(logicalW * dpr));
+  const pxH = Math.max(1, Math.round(logicalH * dpr));
+  if (canvas.width !== pxW || canvas.height !== pxH) {
+    canvas.width = pxW;
+    canvas.height = pxH;
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return {w: logicalW, h: logicalH};
+}
 
 async function request(path, body, options = {}) {
   const response = await fetch(path, {
@@ -62,6 +90,7 @@ function syncGimbal(state, epoch, ready = view.ready) {
   const manual = enabled && state === "ARMED" && !follow;
   $("gimbal-state").textContent = state;
   $("gimbal-state").dataset.active = !observing;
+  gimbalPanel.dataset.gimbalState = state;
   $("arm").textContent = observing ? "解锁台架" : "撤销授权";
   $("arm").disabled = !enabled || (observing && !ready);
   $("recenter").disabled = !manual;
@@ -84,7 +113,7 @@ function syncLive(state) {
   $("live-toggle").disabled = !view.online || livePending;
   $("standby-card").hidden = state !== "STANDBY";
   $("standby-start").disabled = !view.online || livePending;
-  $("standby-guide").textContent = view.mode === "mock" ? "开启模拟画面，体验选角与视觉跟拍" : "板子与云台已上电？点击开启实时画面";
+  $("standby-guide").textContent = view.mode === "mock" ? "开启模拟监视画面，体验点选锁人与视觉跟拍" : "板子与云台已上电？点击开启实时画面";
   $("view-mode").hidden = $("view-subject").hidden = !live;
   $("snapshot").disabled = !view.online || !live || livePending || snapshotPending || !view.telemetry?.camera.fresh;
   $("record").disabled = !view.online || !live || livePending || recordPending ||
@@ -97,6 +126,8 @@ function syncLive(state) {
   if (changed) {
     if (!live) {
       perfHistory.length = axisHistory.length = 0;
+      $("perf-live").textContent = "—";
+      $("axis-live").textContent = "—";
       sparkline("perf-spark", perfHistory, [[0, 40], [0, 35]]);
       sparkline("axis-spark", axisHistory, [[-25, 25], [-15, 15]]);
     }
@@ -140,11 +171,13 @@ function showTelemetry(data) {
   view.telemetry = data;
   view.online = true;
   syncLive(data.live_state);
-  $("mode").textContent = data.live_state === "STANDBY" ? "STANDBY" : data.mode === "x5" ? "X5 LIVE" : "OFFLINE MOCK";
-  $("connection").textContent = data.live_state === "STANDBY" ? "实时画面待机" :
-    data.mode === "mock" ? "本地模拟 · 100 Hz 云台状态" :
+  const modeEl = $("mode");
+  modeEl.textContent = data.live_state === "STANDBY" ? "STANDBY" : data.mode === "x5" ? "X5 LIVE" : "OFFLINE MOCK";
+  modeEl.dataset.mode = data.live_state === "STANDBY" ? "standby" : data.mode === "x5" ? "x5" : "mock";
+  $("connection").textContent = data.live_state === "STANDBY" ? "实时画面待机 · 按需唤醒" :
+    data.mode === "mock" ? "本地影视棚模拟 · 100 Hz 云台安全状态机" :
     data.camera.fresh ? "X5 媒体桥接在线 · 100 Hz UART" : "等待 X5 媒体桥接";
-  $("view-mode").textContent = data.mode === "mock" ? "MOCK / CANVAS" :
+  $("view-mode").textContent = data.mode === "mock" ? "MOCK / CINEMA" :
     stream.hidden ? "X5 / 等待画面" : "X5 / MJPEG";
   const subject = data.subject_id;
   $("view-subject").textContent = subject == null ? "未锁定" : `主角 #${subject}`;
@@ -196,10 +229,16 @@ function showTelemetry(data) {
     reasons[g.reason] || (g.recenter_result === "centered" && !g.reason ? "已回中 · |mtr_yaw| ≤ 1.5°" : "按住点动，松开归零。");
   telemetryFields.forEach(([, value], index) => { telemetryValues[index].textContent = value(data); });
   if (view.live === "LIVE") {
-    perfHistory.push([data.camera.fresh ? data.camera.capture_fps : null, data.bpu.enabled ? data.bpu.bpu_ms : null]);
-    axisHistory.push([g.ready ? g.mtr_yaw : null, g.ready ? g.mtr_pitch : null]);
+    const fps = data.camera.fresh ? data.camera.capture_fps : null;
+    const bpu = data.bpu.enabled ? data.bpu.bpu_ms : null;
+    const yaw = g.ready ? g.mtr_yaw : null;
+    const pitch = g.ready ? g.mtr_pitch : null;
+    perfHistory.push([fps, bpu]);
+    axisHistory.push([yaw, pitch]);
     if (perfHistory.length > 60) perfHistory.shift();
     if (axisHistory.length > 60) axisHistory.shift();
+    $("perf-live").textContent = `${number(fps, 1)} FPS · ${number(bpu, 1)} ms`;
+    $("axis-live").textContent = `Y ${number(yaw, 1, "°")} · P ${number(pitch, 1, "°")}`;
     sparkline("perf-spark", perfHistory, [[0, 40], [0, 35]]);
     sparkline("axis-spark", axisHistory, [[-25, 25], [-15, 15]]);
   }
@@ -214,29 +253,271 @@ function showTelemetry(data) {
 function sparkline(id, values, ranges) {
   const canvas = $(id);
   const ctx = canvas.getContext("2d");
-  const w = canvas.width, h = canvas.height;
+  const rect = canvas.getBoundingClientRect();
+  const logicalW = Math.max(220, Math.round(rect.width || 540));
+  const logicalH = 84;
+  const {w, h} = fitCanvas(canvas, ctx, logicalW, logicalH);
+  const padX = 4;
+  const padY = 8;
+  const plotW = w - padX * 2;
+  const plotH = h - padY * 2;
   ctx.clearRect(0, 0, w, h);
-  ctx.strokeStyle = "#333e48";
-  ctx.beginPath();
-  ctx.moveTo(0, h / 2);
-  ctx.lineTo(w, h / 2);
-  ctx.stroke();
-  ["#c5ee8f", "#8de3df"].forEach((color, series) => {
-    const [low, high] = ranges[series];
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 2;
+
+  ctx.save();
+  ctx.strokeStyle = palette.grid;
+  ctx.lineWidth = 1;
+  ctx.setLineDash([3, 4]);
+  for (const frac of [0, 0.5, 1]) {
+    const y = Math.round(padY + plotH * frac) + 0.5;
     ctx.beginPath();
-    let gap = true;
-    values.forEach((value, i) => {
-      if (!Number.isFinite(value[series])) { gap = true; return; }
-      const x = (60 - values.length + i) * (w - 2) / 59 + 1;
-      const y = h - 3 - Math.max(0, Math.min(1, (value[series] - low) / (high - low))) * (h - 6);
-      if (gap) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-      gap = false;
-    });
+    ctx.moveTo(padX, y);
+    ctx.lineTo(w - padX, y);
     ctx.stroke();
+  }
+  ctx.restore();
+
+  const colors = [
+    {stroke: palette.mint, fillTop: "rgba(184, 242, 128, 0.24)", fillBot: "rgba(184, 242, 128, 0.0)"},
+    {stroke: palette.cyan, fillTop: "rgba(104, 220, 232, 0.20)", fillBot: "rgba(104, 220, 232, 0.0)"},
+  ];
+  colors.forEach((scheme, series) => {
+    const [low, high] = ranges[series];
+    const segments = [];
+    let current = [];
+    values.forEach((value, i) => {
+      if (!Number.isFinite(value[series])) {
+        if (current.length) { segments.push(current); current = []; }
+        return;
+      }
+      const x = padX + (60 - values.length + i) * plotW / 59;
+      const t = Math.max(0, Math.min(1, (value[series] - low) / (high - low)));
+      const y = padY + (1 - t) * plotH;
+      current.push([x, y]);
+    });
+    if (current.length) segments.push(current);
+
+    for (const seg of segments) {
+      if (seg.length >= 2) {
+        const areaGrad = ctx.createLinearGradient(0, padY, 0, h - padY);
+        areaGrad.addColorStop(0, scheme.fillTop);
+        areaGrad.addColorStop(1, scheme.fillBot);
+        ctx.fillStyle = areaGrad;
+        ctx.beginPath();
+        ctx.moveTo(seg[0][0], h - padY);
+        seg.forEach(([x, y]) => ctx.lineTo(x, y));
+        ctx.lineTo(seg[seg.length - 1][0], h - padY);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.strokeStyle = scheme.stroke;
+      ctx.lineWidth = 1.9;
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      seg.forEach(([x, y], idx) => {
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    }
+
+    const lastSeg = segments[segments.length - 1];
+    if (lastSeg && lastSeg.length) {
+      const [lx, ly] = lastSeg[lastSeg.length - 1];
+      ctx.save();
+      ctx.shadowColor = scheme.stroke;
+      ctx.shadowBlur = 10;
+      ctx.fillStyle = scheme.stroke;
+      ctx.beginPath();
+      ctx.arc(lx, ly, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+      ctx.fillStyle = palette.base;
+      ctx.beginPath();
+      ctx.arc(lx, ly, 1.3, 0, Math.PI * 2);
+      ctx.fill();
+    }
   });
+}
+
+function drawGimbalDial(g, active) {
+  const rect = dialCanvas.getBoundingClientRect();
+  const logicalW = Math.max(240, Math.round(rect.width || 320));
+  const logicalH = 132;
+  const {w, h} = fitCanvas(dialCanvas, dial, logicalW, logicalH);
+  dial.clearRect(0, 0, w, h);
+
+  const ready = Boolean(active && g && g.ready);
+  const rollDeg = ready && Number.isFinite(g.cam_roll) ? g.cam_roll : 0;
+  const pitchDeg = ready && Number.isFinite(g.cam_pitch) ? g.cam_pitch : 0;
+  const yawDeg = ready && Number.isFinite(g.mtr_yaw) ? g.mtr_yaw : 0;
+
+  // Left: Artificial Horizon
+  const hx = Math.round(w * 0.27);
+  const hy = Math.round(h * 0.50);
+  const hr = Math.min(48, Math.round(h * 0.37));
+
+  dial.save();
+  dial.beginPath();
+  dial.arc(hx, hy, hr, 0, Math.PI * 2);
+  dial.clip();
+
+  dial.save();
+  dial.translate(hx, hy);
+  dial.rotate((-rollDeg * Math.PI) / 180);
+  const pitchOffset = Math.max(-28, Math.min(28, pitchDeg * 1.4));
+  const skyGrad = dial.createLinearGradient(0, -hr, 0, pitchOffset);
+  skyGrad.addColorStop(0, "#122431");
+  skyGrad.addColorStop(1, "#1e3a48");
+  dial.fillStyle = skyGrad;
+  dial.fillRect(-hr * 2, -hr * 2, hr * 4, hr * 2 + pitchOffset);
+
+  const gndGrad = dial.createLinearGradient(0, pitchOffset, 0, hr);
+  gndGrad.addColorStop(0, "#231e19");
+  gndGrad.addColorStop(1, "#100e0d");
+  dial.fillStyle = gndGrad;
+  dial.fillRect(-hr * 2, pitchOffset, hr * 4, hr * 2);
+
+  dial.strokeStyle = ready ? palette.cyan : "rgba(148,163,184,0.35)";
+  dial.lineWidth = 1.4;
+  dial.beginPath();
+  dial.moveTo(-hr * 1.4, pitchOffset);
+  dial.lineTo(hr * 1.4, pitchOffset);
+  dial.stroke();
+
+  dial.strokeStyle = "rgba(237, 241, 245, 0.32)";
+  dial.lineWidth = 1;
+  for (const deg of [-20, -10, 10, 20]) {
+    const py = pitchOffset - deg * 1.4;
+    const len = deg % 20 === 0 ? 11 : 7;
+    dial.beginPath();
+    dial.moveTo(-len, py);
+    dial.lineTo(len, py);
+    dial.stroke();
+  }
+  dial.restore();
+  dial.restore();
+
+  // Outer bezel + roll ticks
+  dial.strokeStyle = "rgba(148, 163, 184, 0.32)";
+  dial.lineWidth = 1.5;
+  dial.beginPath();
+  dial.arc(hx, hy, hr, 0, Math.PI * 2);
+  dial.stroke();
+  for (const deg of [-30, -15, 0, 15, 30]) {
+    const rad = (-90 + deg) * Math.PI / 180;
+    dial.strokeStyle = deg === 0 ? palette.mint : "rgba(148,163,184,0.42)";
+    dial.lineWidth = deg === 0 ? 1.8 : 1;
+    dial.beginPath();
+    dial.moveTo(hx + Math.cos(rad) * (hr - 5), hy + Math.sin(rad) * (hr - 5));
+    dial.lineTo(hx + Math.cos(rad) * hr, hy + Math.sin(rad) * hr);
+    dial.stroke();
+  }
+  // Fixed camera reticle
+  dial.strokeStyle = ready ? palette.mint : palette.muted;
+  dial.lineWidth = 1.8;
+  dial.beginPath();
+  dial.moveTo(hx - 15, hy);
+  dial.lineTo(hx - 5, hy);
+  dial.moveTo(hx + 5, hy);
+  dial.lineTo(hx + 15, hy);
+  dial.stroke();
+  dial.fillStyle = ready ? palette.mint : palette.muted;
+  dial.beginPath();
+  dial.arc(hx, hy, 2.2, 0, Math.PI * 2);
+  dial.fill();
+
+  dial.fillStyle = palette.muted;
+  dial.font = "500 9.5px monospace";
+  dial.textAlign = "center";
+  dial.fillText("HORIZON", hx, h - 5);
+
+  // Subtle vertical divider
+  dial.strokeStyle = "rgba(148, 163, 184, 0.14)";
+  dial.lineWidth = 1;
+  dial.beginPath();
+  dial.moveTo(Math.round(w * 0.50) + 0.5, 14);
+  dial.lineTo(Math.round(w * 0.50) + 0.5, h - 14);
+  dial.stroke();
+
+  // Right: Yaw Encoder Arc (-25..+25 deg)
+  const yx = Math.round(w * 0.75);
+  const yy = Math.round(h * 0.66);
+  const yr = Math.min(54, Math.round(w * 0.18));
+  const arcSpan = Math.PI * 0.78;
+  const startA = -Math.PI / 2 - arcSpan / 2;
+  const endA = -Math.PI / 2 + arcSpan / 2;
+  const angleFor = (deg) => -Math.PI / 2 + (Math.max(-25, Math.min(25, deg)) / 25) * (arcSpan / 2);
+
+  // Background track
+  dial.strokeStyle = "rgba(148, 163, 184, 0.18)";
+  dial.lineWidth = 7;
+  dial.lineCap = "round";
+  dial.beginPath();
+  dial.arc(yx, yy, yr, startA, endA);
+  dial.stroke();
+
+  // Safe mint sector (-22..+22)
+  dial.strokeStyle = ready ? "rgba(184, 242, 128, 0.48)" : "rgba(148, 163, 184, 0.28)";
+  dial.lineWidth = 5;
+  dial.beginPath();
+  dial.arc(yx, yy, yr, angleFor(-22), angleFor(22));
+  dial.stroke();
+
+  // Amber caution sectors
+  dial.strokeStyle = "rgba(242, 184, 102, 0.72)";
+  dial.lineWidth = 5;
+  dial.beginPath();
+  dial.arc(yx, yy, yr, angleFor(-25), angleFor(-22));
+  dial.stroke();
+  dial.beginPath();
+  dial.arc(yx, yy, yr, angleFor(22), angleFor(25));
+  dial.stroke();
+
+  // Red soft-limit end ticks & zero tick
+  for (const deg of [-25, 0, 25]) {
+    const a = angleFor(deg);
+    dial.strokeStyle = deg === 0 ? palette.ink : palette.red;
+    dial.lineWidth = deg === 0 ? 1.5 : 2.2;
+    dial.beginPath();
+    dial.moveTo(yx + Math.cos(a) * (yr - 8), yy + Math.sin(a) * (yr - 8));
+    dial.lineTo(yx + Math.cos(a) * (yr + 6), yy + Math.sin(a) * (yr + 6));
+    dial.stroke();
+  }
+
+  // Needle
+  const na = angleFor(yawDeg);
+  const needleColor = !ready ? palette.muted :
+    Math.abs(yawDeg) >= 22 ? palette.amber :
+    view.state === "ARMED" ? palette.amber : palette.mint;
+  dial.save();
+  if (ready) {
+    dial.shadowColor = needleColor;
+    dial.shadowBlur = 10;
+  }
+  dial.strokeStyle = needleColor;
+  dial.lineWidth = 2.4;
+  dial.beginPath();
+  dial.moveTo(yx, yy);
+  dial.lineTo(yx + Math.cos(na) * (yr - 2), yy + Math.sin(na) * (yr - 2));
+  dial.stroke();
+  dial.restore();
+  dial.fillStyle = needleColor;
+  dial.beginPath();
+  dial.arc(yx, yy, 4, 0, Math.PI * 2);
+  dial.fill();
+  dial.fillStyle = palette.base;
+  dial.beginPath();
+  dial.arc(yx, yy, 1.6, 0, Math.PI * 2);
+  dial.fill();
+
+  dial.fillStyle = ready ? palette.ink : palette.muted;
+  dial.font = "600 13px monospace";
+  dial.textAlign = "center";
+  dial.fillText(ready ? `${yawDeg >= 0 ? "+" : ""}${yawDeg.toFixed(1)}°` : "—", yx, yy + 22);
+  dial.fillStyle = palette.muted;
+  dial.font = "500 9.5px monospace";
+  dial.fillText("YAW ENCODER", yx, h - 5);
 }
 
 async function probeStream() {
@@ -268,6 +549,9 @@ async function pollTelemetry() {
     void probeStream();
   } catch {
     $("connection").textContent = "遥测已断开";
+    const modeEl = $("mode");
+    modeEl.textContent = "OFFLINE";
+    modeEl.dataset.mode = "offline";
     view.online = false;
     telemetryAt = 0;
     closeStream();
@@ -292,70 +576,243 @@ function ellipse(ctx, color, x, y, rx, ry) {
 }
 
 function mockScene() {
-  const light = scene.createRadialGradient(320, 110, 30, 320, 110, 390);
-  light.addColorStop(0, "#4a5a60");
-  light.addColorStop(1, "#161f26");
-  fill(scene, light, 0, 0, width, height);
-  fill(scene, "#242c33", 0, 282, width, 78);
-  fill(scene, "#55636a", 0, 281, width, 1);
-  scene.strokeStyle = "#354047";
+  const g = view.telemetry?.gimbal;
+  const px = Math.max(-14, Math.min(14, -(g?.mtr_yaw || 0) * 0.6));
+  const py = Math.max(-8, Math.min(8, (g?.mtr_pitch || 0) * 0.5));
+
+  // Studio cyclorama backdrop
+  const bg = scene.createRadialGradient(320 + px * 0.5, 92 + py * 0.4, 24, 320, 180, 440);
+  bg.addColorStop(0, "#24323c");
+  bg.addColorStop(0.55, "#11171f");
+  bg.addColorStop(1, "#06080b");
+  fill(scene, bg, 0, 0, width, height);
+
+  // Volumetric overhead key-light cone
+  const cone = scene.createLinearGradient(320 + px * 0.4, 0, 320 + px * 0.2, 290);
+  cone.addColorStop(0, "rgba(184, 242, 128, 0.085)");
+  cone.addColorStop(0.55, "rgba(104, 220, 232, 0.035)");
+  cone.addColorStop(1, "rgba(104, 220, 232, 0)");
+  scene.fillStyle = cone;
   scene.beginPath();
-  for (let x = -180; x < 850; x += 95) {
-    scene.moveTo(x, 360);
-    scene.lineTo(width / 2 + (x - width / 2) * 0.48, 282);
+  scene.moveTo(220 + px * 0.4, 0);
+  scene.lineTo(420 + px * 0.4, 0);
+  scene.lineTo(540 + px * 0.2, 300);
+  scene.lineTo(100 + px * 0.2, 300);
+  scene.closePath();
+  scene.fill();
+
+  // Back acoustic slat wall (subtle depth texture)
+  scene.fillStyle = "rgba(9, 13, 18, 0.55)";
+  scene.fillRect(420 + px * 0.5, 28 + py * 0.3, 186, 200);
+  scene.fillStyle = "rgba(148, 163, 184, 0.045)";
+  for (let i = 0; i < 16; i++) {
+    scene.fillRect(426 + i * 11 + px * 0.5, 34 + py * 0.3, 5, 188);
   }
-  scene.moveTo(0, 320);
-  scene.lineTo(width, 320);
-  scene.stroke();
-  fill(scene, "#141d24", 33, 47, 180, 150);
-  fill(scene, "#252f3b", 38, 52, 170, 140);
+  // Subtle warm practical rim bar
+  const rimGrad = scene.createLinearGradient(420 + px * 0.5, 0, 606 + px * 0.5, 0);
+  rimGrad.addColorStop(0, "rgba(242, 184, 102, 0)");
+  rimGrad.addColorStop(0.5, "rgba(242, 184, 102, 0.38)");
+  rimGrad.addColorStop(1, "rgba(242, 184, 102, 0)");
+  scene.fillStyle = rimGrad;
+  scene.fillRect(420 + px * 0.5, 28 + py * 0.3, 186, 2);
+
+  // Calibrated left optical test chart board
+  const bx = 34 + px * 0.65;
+  const by = 46 + py * 0.45;
+  scene.fillStyle = "#0b1015";
+  scene.fillRect(bx - 3, by - 3, 174, 134);
+  scene.strokeStyle = "rgba(148, 163, 184, 0.28)";
+  scene.lineWidth = 1;
+  scene.strokeRect(bx - 3, by - 3, 174, 134);
+  scene.fillStyle = "#161e27";
+  scene.fillRect(bx, by, 168, 128);
+  // Grayscale ramp
+  for (let i = 0; i < 8; i++) {
+    const shade = 28 + i * 26;
+    scene.fillStyle = `rgb(${shade},${shade + 4},${shade + 8})`;
+    scene.fillRect(bx + 12 + i * 18, by + 16, 16, 22);
+  }
+  // Resolution bar lines
   for (let i = 0; i < 5; i++) {
-    fill(scene, "#3a4c57", 58, 75 + i * 19, 110 - i * 8, 5);
+    scene.fillStyle = "rgba(148, 163, 184, 0.25)";
+    scene.fillRect(bx + 14, by + 56 + i * 11, 96 - i * 10, 4);
   }
-  fill(scene, "#8da86d", 57, 74, 26, 7);
-  fill(scene, "#182229", 534, 193, 72, 97);
-  fill(scene, "#2e393f", 528, 189, 84, 8);
-  ellipse(scene, "#778c69", 571, 158, 24, 10);
-  ellipse(scene, "#526d56", 552, 173, 17, 7);
-  ellipse(scene, "#5d795b", 588, 172, 16, 8);
+  scene.fillStyle = palette.mint;
+  scene.fillRect(bx + 124, by + 56, 30, 8);
+  scene.fillStyle = palette.cyan;
+  scene.fillRect(bx + 124, by + 70, 30, 4);
+  scene.fillStyle = "rgba(237, 241, 245, 0.45)";
+  scene.font = "500 8px monospace";
+  scene.textAlign = "left";
+  scene.fillText("IMX415 · 640×360 TEST CHART", bx + 12, by + 118);
+
+  // Horizon floor & perspective stage grid
+  const floorY = 274 + py * 0.4;
+  const floorGrad = scene.createLinearGradient(0, floorY, 0, height);
+  floorGrad.addColorStop(0, "#141b23");
+  floorGrad.addColorStop(1, "#080b0f");
+  fill(scene, floorGrad, 0, floorY, width, height - floorY);
+  const horizonGlow = scene.createLinearGradient(0, 0, width, 0);
+  horizonGlow.addColorStop(0, "rgba(104, 220, 232, 0)");
+  horizonGlow.addColorStop(0.5, "rgba(104, 220, 232, 0.35)");
+  horizonGlow.addColorStop(1, "rgba(104, 220, 232, 0)");
+  scene.fillStyle = horizonGlow;
+  scene.fillRect(0, floorY, width, 1.5);
+
+  scene.strokeStyle = "rgba(148, 163, 184, 0.14)";
+  scene.lineWidth = 1;
+  scene.beginPath();
+  for (let x = -220; x <= 860; x += 90) {
+    scene.moveTo(x + px, height);
+    scene.lineTo(width / 2 + (x - width / 2) * 0.44 + px * 0.3, floorY);
+  }
+  for (const [ry, label] of [[floorY + 22, "3m"], [floorY + 48, "2m"], [floorY + 74, "1m"]]) {
+    if (ry < height) {
+      scene.moveTo(0, ry);
+      scene.lineTo(width, ry);
+      scene.fillStyle = "rgba(148, 163, 184, 0.28)";
+      scene.font = "500 8px monospace";
+      scene.fillText(label, 12, ry - 4);
+    }
+  }
+  scene.stroke();
+
+  // Studio side plant / pedestal silhouette
+  const sx = 548 + px * 0.7;
+  fill(scene, "#10161d", sx, 198 + py * 0.3, 62, 86);
+  fill(scene, "#222c37", sx - 6, 194 + py * 0.3, 74, 6);
+  ellipse(scene, "#3b5645", sx + 31, 164 + py * 0.3, 24, 10);
+  ellipse(scene, "#4c6e54", sx + 12, 178 + py * 0.3, 17, 7);
+  ellipse(scene, "#2f4739", sx + 48, 178 + py * 0.3, 16, 8);
+
+  // Shaded presenter figures
   for (const {draw: t} of tracks.values()) {
     const x = (t.x1 + t.x2) * width / 2;
     const y = t.y1 * height;
     const end = t.y2 * height;
-    ellipse(scene, "#11171ba0", x, end, 42, 8);
-    fill(scene, "#202936", x - 21, end - 51, 18, 50);
-    fill(scene, "#202936", x + 3, end - 51, 18, 50);
-    const jacket = t.track_id === 7 ? "#767c59" : "#556880";
-    ellipse(scene, jacket, x, end - 102, 39, 45);
-    fill(scene, jacket, x - 27, end - 105, 54, 65);
-    ellipse(scene, "#bb967c", x, y + 31, 23, 29);
-    ellipse(scene, "#35312e", x - 1, y + 20, 24, 18);
-    ellipse(scene, "#bb967c", x + 1, y + 37, 20, 19);
-    fill(scene, "#332b29", x - 10, y + 35, 5, 2);
-    fill(scene, "#332b29", x + 6, y + 35, 5, 2);
+    const h = end - y;
+    const isPrimary = t.track_id === 7;
+
+    // Grounded contact shadow & subtle reflection pool
+    const sh = scene.createRadialGradient(x, end, 4, x, end, 52);
+    sh.addColorStop(0, "rgba(0, 0, 0, 0.65)");
+    sh.addColorStop(1, "rgba(0, 0, 0, 0)");
+    ellipse(scene, sh, x, end + 1, 52, 10);
+
+    // Legs with directional shading
+    const legTop = y + h * 0.62;
+    const legH = Math.max(20, end - legTop);
+    const legGrad = scene.createLinearGradient(x - 20, legTop, x + 20, end);
+    legGrad.addColorStop(0, "#1d2733");
+    legGrad.addColorStop(1, "#0d1218");
+    fill(scene, legGrad, x - 18, legTop, 15, legH);
+    fill(scene, legGrad, x + 3, legTop, 15, legH);
+
+    // Torso / shoulders anchored naturally below head
+    const shoulderY = y + Math.min(62, h * 0.27);
+    const torsoH = Math.max(40, legTop - shoulderY + 6);
+    const torsoGrad = scene.createLinearGradient(x - 36, shoulderY, x + 36, legTop);
+    if (isPrimary) {
+      torsoGrad.addColorStop(0, "#758f5e");
+      torsoGrad.addColorStop(0.55, "#425238");
+      torsoGrad.addColorStop(1, "#1e261c");
+    } else {
+      torsoGrad.addColorStop(0, "#54728c");
+      torsoGrad.addColorStop(0.55, "#2f4152");
+      torsoGrad.addColorStop(1, "#172029");
+    }
+    ellipse(scene, torsoGrad, x, shoulderY + 24, 34, 28);
+    fill(scene, torsoGrad, x - 28, shoulderY + 18, 56, Math.max(20, torsoH - 18));
+    // Subtle shoulder rim highlight
+    scene.strokeStyle = isPrimary ? "rgba(184, 242, 128, 0.48)" : "rgba(104, 220, 232, 0.42)";
+    scene.lineWidth = 1.6;
+    scene.beginPath();
+    scene.ellipse(x, shoulderY + 24, 34, 28, 0, -Math.PI * 0.88, -Math.PI * 0.12);
+    scene.stroke();
+
+    // Neck connecting torso and head seamlessly
+    const neckGrad = scene.createLinearGradient(x - 8, y + 40, x + 8, shoulderY + 12);
+    neckGrad.addColorStop(0, "#b8937a");
+    neckGrad.addColorStop(1, "#6f5342");
+    fill(scene, neckGrad, x - 7, y + 40, 14, Math.max(10, shoulderY - (y + 34)));
+
+    // Head with soft key light
+    const headGrad = scene.createRadialGradient(x - 7, y + 23, 4, x, y + 30, 25);
+    headGrad.addColorStop(0, "#d4ae94");
+    headGrad.addColorStop(1, "#7c5f4c");
+    ellipse(scene, headGrad, x, y + 29, 19, 23);
+    ellipse(scene, "#26211e", x, y + 17, 20, 13);
+    ellipse(scene, headGrad, x, y + 34, 16, 15);
+    fill(scene, "rgba(25, 20, 18, 0.8)", x - 7, y + 31, 4, 2);
+    fill(scene, "rgba(25, 20, 18, 0.8)", x + 3, y + 31, 4, 2);
   }
+
+  // Optical lens vignette
+  const vig = scene.createRadialGradient(320, 180, 170, 320, 180, 420);
+  vig.addColorStop(0, "rgba(0,0,0,0)");
+  vig.addColorStop(1, "rgba(0,0,0,0.48)");
+  fill(scene, vig, 0, 0, width, height);
 }
 
 function displayBox(t) {
   return rotate.checked ? {x1: 1 - t.x2, y1: 1 - t.y2, x2: 1 - t.x1, y2: 1 - t.y1} : t;
 }
 
+function drawCornerBrackets(x, y, w, h, color, locked) {
+  const len = Math.max(10, Math.min(22, Math.min(w, h) * 0.24));
+  hud.save();
+  hud.strokeStyle = color;
+  hud.lineWidth = locked ? 2.4 : 1.5;
+  hud.lineCap = "round";
+  hud.lineJoin = "round";
+  if (locked) {
+    hud.shadowColor = color;
+    hud.shadowBlur = 10;
+  }
+  hud.beginPath();
+  // Top-left
+  hud.moveTo(x, y + len); hud.lineTo(x, y); hud.lineTo(x + len, y);
+  // Top-right
+  hud.moveTo(x + w - len, y); hud.lineTo(x + w, y); hud.lineTo(x + w, y + len);
+  // Bottom-left
+  hud.moveTo(x, y + h - len); hud.lineTo(x, y + h); hud.lineTo(x + len, y + h);
+  // Bottom-right
+  hud.moveTo(x + w - len, y + h); hud.lineTo(x + w, y + h); hud.lineTo(x + w, y + h - len);
+  hud.stroke();
+  hud.restore();
+}
+
 function drawErrorVector(anchor, refX, refY) {
   const [x, y] = anchor.map((value, i) => (rotate.checked ? 1 - value : value) * (i ? height : width));
   const angle = Math.atan2(y - refY, x - refX);
-  hud.strokeStyle = "#c5ee8f";
-  hud.lineWidth = 1.5;
-  if (Math.hypot(x - refX, y - refY) > 6) {
+  const dist = Math.hypot(x - refX, y - refY);
+  hud.save();
+  hud.strokeStyle = palette.mint;
+  hud.shadowColor = palette.mint;
+  hud.shadowBlur = 8;
+  hud.lineWidth = 1.6;
+  if (dist > 8) {
+    hud.setLineDash([4, 3]);
     hud.beginPath();
     hud.moveTo(refX, refY);
     hud.lineTo(x, y);
+    hud.stroke();
+    hud.setLineDash([]);
+    hud.beginPath();
     for (const side of [-1, 1]) {
       hud.moveTo(x, y);
-      hud.lineTo(x - 9 * Math.cos(angle + side * 0.45), y - 9 * Math.sin(angle + side * 0.45));
+      hud.lineTo(x - 8 * Math.cos(angle + side * 0.45), y - 8 * Math.sin(angle + side * 0.45));
     }
     hud.stroke();
   }
-  ellipse(hud, "#c5ee8f", x, y, 3, 3);
+  hud.beginPath();
+  hud.arc(x, y, 7, 0, Math.PI * 2);
+  hud.stroke();
+  hud.fillStyle = palette.mint;
+  hud.beginPath();
+  hud.arc(x, y, 2.5, 0, Math.PI * 2);
+  hud.fill();
+  hud.restore();
 }
 
 function drawFrame() {
@@ -364,12 +821,16 @@ function drawFrame() {
   const fresh = live && view.online && performance.now() - telemetryAt < 1200 && data?.camera.fresh;
   for (const {next, draw} of tracks.values()) {
     for (const key of ["x1", "x2", "y1", "y2"]) {
-      draw[key] = view.mode === "mock" ? draw[key] + 0.30 * (next[key] - draw[key]) : next[key];
+      draw[key] = view.mode === "mock" ? draw[key] + 0.28 * (next[key] - draw[key]) : next[key];
     }
     draw.score = next.score;
   }
+
+  fitCanvas(sceneCanvas, scene, width, height);
+  fitCanvas(hudCanvas, hud, width, height);
   scene.clearRect(0, 0, width, height);
   hud.clearRect(0, 0, width, height);
+
   if (fresh && view.mode === "mock") {
     scene.save();
     if (rotate.checked) {
@@ -379,50 +840,98 @@ function drawFrame() {
     mockScene();
     scene.restore();
   } else if (live && stream.hidden) {
-    fill(scene, "#12191f", 0, 0, width, height);
-    scene.fillStyle = "#a4aeb7";
-    scene.font = "15px sans-serif";
+    fill(scene, "#0b0f14", 0, 0, width, height);
+    scene.fillStyle = palette.muted;
+    scene.font = "500 13px monospace";
     scene.textAlign = "center";
-    scene.fillText("等待实时画面", width / 2, height / 2);
+    scene.fillText("WAITING FOR LIVE STREAM", width / 2, height / 2);
   }
+
   if (fresh) {
     const upright = rotate.checked === (view.mode === "x5");
     const ref = data.framing.reference_y ?? 0.35;
     const line = (upright ? ref : 1 - ref) * height;
     const center = width / 2;
-    hud.strokeStyle = "#e4edeb90";
-    hud.lineWidth = 1;
-    hud.setLineDash([5, 5]);
-    hud.beginPath();
-    hud.moveTo(18, line);
-    hud.lineTo(width - 18, line);
-    hud.stroke();
-    hud.setLineDash([]);
-    hud.beginPath();
-    hud.moveTo(center - 9, line);
-    hud.lineTo(center + 9, line);
-    hud.moveTo(center, line - 9);
-    hud.lineTo(center, line + 9);
-    hud.stroke();
-    hud.font = "11px monospace";
-    hud.fillStyle = "#e5ece8";
-    hud.fillText("眼线参考", 19, line - 6);
+
+    if (guides.checked) {
+      // Rule-of-thirds & 5% safe-area corner marks
+      hud.save();
+      hud.strokeStyle = "rgba(237, 241, 245, 0.11)";
+      hud.lineWidth = 1;
+      hud.beginPath();
+      for (const fx of [1 / 3, 2 / 3]) {
+        const gx = Math.round(width * fx) + 0.5;
+        hud.moveTo(gx, 0); hud.lineTo(gx, height);
+      }
+      for (const fy of [1 / 3, 2 / 3]) {
+        const gy = Math.round(height * fy) + 0.5;
+        hud.moveTo(0, gy); hud.lineTo(width, gy);
+      }
+      hud.stroke();
+      const sx = width * 0.05;
+      const sy = height * 0.05;
+      drawCornerBrackets(sx, sy, width - sx * 2, height - sy * 2, "rgba(237, 241, 245, 0.24)", false);
+      hud.restore();
+
+      // Calibrated eye-line reference
+      hud.save();
+      hud.strokeStyle = "rgba(237, 241, 245, 0.40)";
+      hud.lineWidth = 1;
+      hud.setLineDash([4, 5]);
+      hud.beginPath();
+      hud.moveTo(20, line);
+      hud.lineTo(width - 20, line);
+      hud.stroke();
+      hud.setLineDash([]);
+      // Center optical target reticle
+      hud.strokeStyle = "rgba(184, 242, 128, 0.85)";
+      hud.lineWidth = 1.4;
+      hud.beginPath();
+      hud.arc(center, line, 10, 0, Math.PI * 2);
+      hud.moveTo(center - 16, line); hud.lineTo(center - 6, line);
+      hud.moveTo(center + 6, line); hud.lineTo(center + 16, line);
+      hud.moveTo(center, line - 16); hud.lineTo(center, line - 6);
+      hud.moveTo(center, line + 6); hud.lineTo(center, line + 16);
+      hud.stroke();
+      hud.font = "500 9.5px monospace";
+      hud.fillStyle = "rgba(237, 241, 245, 0.72)";
+      hud.textAlign = "left";
+      hud.fillText("EYE LINE 0.35", 22, line - 7);
+      hud.restore();
+    }
+
     for (const {draw} of tracks.values()) {
       const t = displayBox(draw);
       const x = t.x1 * width;
       const y = t.y1 * height;
+      const bw = (t.x2 - t.x1) * width;
+      const bh = (t.y2 - t.y1) * height;
       const locked = data.subject_id === draw.track_id;
-      const color = locked ? "#c5ee8f" : "#8de3df";
-      hud.strokeStyle = color;
-      hud.lineWidth = locked ? 2.5 : 1.2;
-      hud.strokeRect(x, y, (t.x2 - t.x1) * width, (t.y2 - t.y1) * height);
-      const label = `#${draw.track_id} · ${Math.round(draw.score * 100)}%`;
-      fill(hud, "#111a20eb", x, Math.max(0, y - 16), hud.measureText(label).width + 10, 16);
+      const color = locked ? palette.mint : palette.cyan;
+
+      hud.fillStyle = locked ? "rgba(184, 242, 128, 0.055)" : "rgba(104, 220, 232, 0.035)";
+      hud.fillRect(x, y, bw, bh);
+      drawCornerBrackets(x, y, bw, bh, color, locked);
+
+      const label = locked ? `LOCKED #${draw.track_id} · ${Math.round(draw.score * 100)}%` :
+        `#${draw.track_id} · ${Math.round(draw.score * 100)}%`;
+      hud.font = "600 10px monospace";
+      const tw = hud.measureText(label).width + 12;
+      const ty = Math.max(0, y - 20);
+      hud.fillStyle = locked ? "rgba(18, 29, 14, 0.86)" : "rgba(9, 12, 16, 0.78)";
+      hud.fillRect(x, ty, tw, 17);
+      hud.strokeStyle = locked ? "rgba(184, 242, 128, 0.52)" : "rgba(104, 220, 232, 0.38)";
+      hud.lineWidth = 1;
+      hud.strokeRect(x + 0.5, ty + 0.5, tw - 1, 16);
       hud.fillStyle = color;
-      hud.fillText(label, x + 5, Math.max(12, y - 4));
+      hud.textAlign = "left";
+      hud.fillText(label, x + 6, ty + 12);
     }
+
     if (data.framing.anchor) drawErrorVector(data.framing.anchor, center, line);
   }
+
+  drawGimbalDial(data?.gimbal, live && view.online);
   requestAnimationFrame(drawFrame);
 }
 
@@ -770,25 +1279,68 @@ function svgNode(tag, attrs, text = "") {
   return element;
 }
 
-function chart(title, unit, values, data, start, low, high) {
+function chart(title, unit, values, data, start, low, high, gradId) {
   const figure = node("figure", "", "panel chart");
-  const label = node("figcaption", `${title} · ${unit}`);
-  const svg = svgNode("svg", {viewBox: "0 0 340 150", role: "img", "aria-label": title});
-  for (const [value, y] of [[high, 20], [(low + high) / 2, 65], [low, 110]]) {
-    svg.append(svgNode("line", {x1: 50, x2: 325, y1: y, y2: y, class: "grid"}));
-    svg.append(svgNode("text", {x: 44, y: y + 4, "text-anchor": "end"}, String(value)));
+  const first = values[0];
+  const last = values[values.length - 1];
+  const maxVal = Math.max(...values);
+  const digits = unit === "°C" ? 1 : 0;
+  const summary = first === last ? `${last.toFixed(digits)} ${unit}` :
+    `${first.toFixed(digits)} → ${last.toFixed(digits)} ${unit}`;
+  const caption = node("figcaption");
+  caption.append(node("span", title), node("span", summary, "chart-summary"));
+
+  const svg = svgNode("svg", {viewBox: "0 0 360 156", role: "img", "aria-label": `${title} (${unit})`});
+  const defs = svgNode("defs", {});
+  const grad = svgNode("linearGradient", {id: gradId, x1: "0", y1: "0", x2: "0", y2: "1"});
+  grad.append(
+    svgNode("stop", {offset: "0%", "stop-color": "#b8f280", "stop-opacity": "0.28"}),
+    svgNode("stop", {offset: "100%", "stop-color": "#b8f280", "stop-opacity": "0.02"}),
+  );
+  defs.append(grad);
+  svg.append(defs);
+
+  const left = 52;
+  const right = 342;
+  const top = 18;
+  const bottom = 118;
+  const spanX = right - left;
+  const spanY = bottom - top;
+
+  for (const [value, y] of [[high, top], [(low + high) / 2, top + spanY / 2], [low, bottom]]) {
+    svg.append(svgNode("line", {x1: left, x2: right, y1: y, y2: y, class: "grid"}));
+    svg.append(svgNode("text", {x: left - 7, y: y + 4, "text-anchor": "end"}, String(value)));
   }
-  for (const [x, text] of [[50, "0 min"], [188, "15 min"], [325, "30 min"]]) {
-    svg.append(svgNode("text", {x, y: 136, "text-anchor": "middle"}, text));
+  for (const [x, text] of [[left, "0 min"], [left + spanX / 2, "15 min"], [right, "30 min"]]) {
+    svg.append(svgNode("text", {x, y: 142, "text-anchor": "middle"}, text));
   }
-  const points = values.map((value, i) => {
+
+  const coords = values.map((value, i) => {
     const seconds = i === values.length - 1 ? data.last_s : start + i * data.step_s;
-    return `${50 + seconds / 1800 * 275},${110 - (value - low) / (high - low) * 90}`;
-  }).join(" ");
-  svg.append(svgNode("polyline", {points, class: "trace"}));
-  figure.append(label, svg);
+    return [left + seconds / 1800 * spanX, bottom - (value - low) / (high - low) * spanY, value];
+  });
+  const linePts = coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+  const areaPts = `${coords[0][0].toFixed(1)},${bottom} ${linePts} ${coords[coords.length - 1][0].toFixed(1)},${bottom}`;
+
+  svg.append(svgNode("polygon", {points: areaPts, fill: `url(#${gradId})`}));
+  svg.append(svgNode("polyline", {points: linePts, class: "trace"}));
+
+  const peakCoord = coords.find(([, , v]) => v === maxVal);
+  for (const [x, y] of [coords[0], coords[coords.length - 1]]) {
+    svg.append(svgNode("circle", {cx: x.toFixed(1), cy: y.toFixed(1), r: "3.2", class: "dot"}));
+  }
+  if (peakCoord && maxVal !== first && maxVal !== last) {
+    svg.append(svgNode("circle", {cx: peakCoord[0].toFixed(1), cy: peakCoord[1].toFixed(1), r: "3.5", class: "dot-peak"}));
+  }
+  figure.append(caption, svg);
   return figure;
 }
+
+const badgeMeta = {
+  hardware: ["实机", "badge badge-hw"],
+  offline: ["离线/仿真", "badge badge-off"],
+  pending: ["待补/边界", "badge badge-pend"],
+};
 
 let showcaseLoaded = false;
 async function showcase() {
@@ -807,9 +1359,11 @@ async function showcase() {
       return article;
     }));
     const soak = data.soak;
-    $("charts").replaceChildren(chart("SoC 温度", "°C", soak.temp_c, soak, 0, 55, 85),
-      chart("进程 RSS", "KiB", soak.rss_kib, soak, soak.steady_start_s, 29000, 34000),
-      chart("文件描述符", "FD", soak.fd, soak, soak.steady_start_s, 100, 110));
+    $("charts").replaceChildren(
+      chart("SoC 温度", "°C", soak.temp_c, soak, 0, 55, 85, "soak-grad-temp"),
+      chart("进程 RSS", "KiB", soak.rss_kib, soak, soak.steady_start_s, 29000, 34000, "soak-grad-rss"),
+      chart("文件描述符", "FD", soak.fd, soak, soak.steady_start_s, 100, 110, "soak-grad-fd"),
+    );
     $("architecture").replaceChildren(...data.architecture.map(([name, rk, x5]) => {
       const row = node("tr");
       const label = node("th", name);
@@ -829,7 +1383,14 @@ async function showcase() {
         const row = node("tr");
         const id = node("th", entry.id);
         id.scope = "row";
-        row.append(id, node("td", entry.title), node("td", entry.evidence), node("td", entry.result));
+        const resultCell = node("td");
+        const badges = node("span", "", "status-badges");
+        for (const key of entry.filters) {
+          const meta = badgeMeta[key];
+          if (meta) badges.append(node("span", meta[0], meta[1]));
+        }
+        resultCell.append(badges, document.createTextNode(entry.result));
+        row.append(id, node("td", entry.title), node("td", entry.evidence), resultCell);
         return row;
       }));
     };

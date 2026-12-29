@@ -9,40 +9,61 @@
 </head>
 <body>
   <header class="topbar">
-    <a class="brand" href="/" aria-label="EdgeVision Pocket Studio 首页"><span class="brand-icon" aria-hidden="true"></span><span>EdgeVision <strong>Pocket Studio</strong></span></a>
+    <a class="brand" href="/" aria-label="EdgeVision Pocket Studio 首页">
+      <span class="brand-icon" aria-hidden="true"></span>
+      <span class="brand-text">EdgeVision <strong>Pocket Studio</strong><small class="brand-edition">CINEMA</small></span>
+    </a>
     <nav aria-label="Studio 页面" role="tablist">
       <button type="button" id="live-tab" role="tab" aria-selected="true" aria-controls="live">实时控制台 <small>Live Console</small></button>
       <button type="button" id="showcase-tab" role="tab" aria-selected="false" aria-controls="showcase" tabindex="-1">阶段成果 <small>Stage Showcase</small></button>
     </nav>
     <div class="live-actions">
-      <span id="mode" class="mode">连接中</span>
+      <span id="mode" class="mode" data-mode="connecting">连接中</span>
       <button type="button" id="live-toggle" class="accent" disabled>开启实时画面</button>
     </div>
   </header>
   <main>
     <section id="live" role="tabpanel" aria-labelledby="live-tab">
       <div class="page-heading">
-        <div><h1>实时控制台</h1><p id="connection">正在读取本地遥测</p></div>
-        <button type="button" id="estop" class="danger"><span aria-hidden="true">■</span> E-STOP 急停 <kbd>Esc</kbd></button>
+        <div>
+          <h1>实时控制台</h1>
+          <p id="connection">正在读取本地遥测</p>
+        </div>
+        <button type="button" id="estop" class="danger"><span class="estop-mark" aria-hidden="true"></span> E-STOP 急停 <kbd>Esc</kbd></button>
       </div>
       <div class="console-grid">
         <section class="panel monitor" aria-labelledby="preview-title">
           <div class="panel-bar">
-            <div><h2 id="preview-title">相机预览</h2><span class="muted mono" id="resolution">640 × 360</span></div>
-            <label class="toggle"><input type="checkbox" id="rotate"> 180° 翻转</label>
+            <div class="panel-title-group">
+              <h2 id="preview-title">相机监视器</h2>
+              <span class="pill-meta mono" id="resolution">640 × 360</span>
+            </div>
+            <div class="panel-controls">
+              <label class="toggle"><input type="checkbox" id="guides" checked> 构图参考</label>
+              <label class="toggle"><input type="checkbox" id="rotate"> 180° 翻转</label>
+            </div>
           </div>
           <div class="viewfinder" id="viewfinder">
             <img id="stream" alt="X5 相机实时画面" hidden>
             <canvas id="scene" width="640" height="360" aria-label="相机视野"></canvas>
             <canvas id="hud" width="640" height="360" aria-label="点选人体框锁定主角"></canvas>
-            <span id="view-mode" class="view-label">等待遥测</span>
+            <span id="view-mode" class="view-label view-mode">等待遥测</span>
             <span id="view-subject" class="view-label subject">未锁定</span>
             <span id="servo-hud" class="view-label servo-hud" hidden></span>
             <span id="rec-clock" class="view-label rec-clock" hidden>REC 00:00</span>
             <div id="standby-card" class="standby-card" hidden>
-              <h2>实时画面待机</h2>
+              <svg class="standby-emblem" viewBox="0 0 84 84" aria-hidden="true">
+                <circle class="emblem-ring-outer" cx="42" cy="42" r="36"></circle>
+                <circle class="emblem-ring-inner" cx="42" cy="42" r="24"></circle>
+                <circle class="emblem-iris" cx="42" cy="42" r="10"></circle>
+                <line class="emblem-tick" x1="42" y1="2" x2="42" y2="11"></line>
+                <line class="emblem-tick" x1="42" y1="73" x2="42" y2="82"></line>
+                <line class="emblem-tick" x1="2" y1="42" x2="11" y2="42"></line>
+                <line class="emblem-tick" x1="73" y1="42" x2="82" y2="42"></line>
+              </svg>
+              <h2>实时监视待机</h2>
               <p id="standby-guide">板子与云台已上电？点击开启实时画面</p>
-              <button type="button" id="standby-start" class="accent">开启实时画面</button>
+              <button type="button" id="standby-start" class="accent standby-cta">开启实时画面</button>
             </div>
           </div>
           <div class="monitor-bar">
@@ -53,7 +74,7 @@
               <select id="subject-track" aria-label="点选主角"><option value="">选择主角</option></select>
               <button type="button" id="cancel" disabled>取消跟踪</button>
             </div>
-            <span class="muted mono" id="sharpness">Y 清晰度 —</span>
+            <span class="sharpness-chip mono" id="sharpness">Y 清晰度 —</span>
           </div>
           <section id="filmstrip" class="media-shelf" aria-labelledby="filmstrip-title" hidden>
             <h2 id="filmstrip-title">最近抓拍</h2>
@@ -64,9 +85,18 @@
             <ul id="recordings" class="recordings"><li>暂无录像</li></ul>
           </details>
         </section>
-        <section class="panel gimbal" aria-labelledby="gimbal-title">
-          <div class="panel-bar"><h2 id="gimbal-title">台架云台</h2><span id="gimbal-state" class="state mono">OBSERVE</span></div>
+        <section class="panel gimbal" id="gimbal-panel" data-gimbal-state="OBSERVE" aria-labelledby="gimbal-title">
+          <div class="panel-bar">
+            <div class="panel-title-group">
+              <h2 id="gimbal-title">台架云台</h2>
+              <span class="pill-meta mono">100 Hz</span>
+            </div>
+            <span id="gimbal-state" class="state mono">OBSERVE</span>
+          </div>
           <div class="gimbal-body">
+            <div class="dial-shell">
+              <canvas id="gimbal-dial" width="320" height="132" aria-label="三轴姿态与偏航软限位仪表"></canvas>
+            </div>
             <div class="axis">
               <div><span>偏航 <small>mtr_yaw</small></span><output id="yaw-angle">—</output></div>
               <meter id="yaw-limit" min="-25" max="25" low="-22" high="22" optimum="0" value="0" aria-label="偏航编码器软限位"></meter>
@@ -78,12 +108,14 @@
               <div class="axis-labels"><span>−15°</span><span>0°</span><span>+15°</span></div>
             </div>
             <div class="dpad-row">
-              <div class="dpad" aria-label="按住移动，松开归零">
-                <button type="button" class="up" data-yaw="0" data-pitch="1" aria-label="俯仰正向" disabled>↑</button>
-                <button type="button" class="left" data-yaw="-1" data-pitch="0" aria-label="偏航负向" disabled>←</button>
-                <span class="dpad-center" aria-hidden="true">●</span>
-                <button type="button" class="right" data-yaw="1" data-pitch="0" aria-label="偏航正向" disabled>→</button>
-                <button type="button" class="down" data-yaw="0" data-pitch="-1" aria-label="俯仰负向" disabled>↓</button>
+              <div class="dpad-ring">
+                <div class="dpad" aria-label="按住移动，松开归零">
+                  <button type="button" class="up" data-yaw="0" data-pitch="1" aria-label="俯仰正向" disabled>▲</button>
+                  <button type="button" class="left" data-yaw="-1" data-pitch="0" aria-label="偏航负向" disabled>◀</button>
+                  <span class="dpad-center" aria-hidden="true"></span>
+                  <button type="button" class="right" data-yaw="1" data-pitch="0" aria-label="偏航正向" disabled>▶</button>
+                  <button type="button" class="down" data-yaw="0" data-pitch="-1" aria-label="俯仰负向" disabled>▼</button>
+                </div>
               </div>
               <div class="arm-actions">
                 <label class="speed">点动速度 <select id="speed"><option>2</option><option selected>4</option><option>6</option></select> °/s</label>
@@ -92,46 +124,69 @@
                 <button type="button" id="follow" aria-pressed="false" disabled>视觉跟拍 FOLLOW</button>
               </div>
             </div>
-            <p id="gimbal-note" class="muted" aria-live="polite">按住点动，松开归零。</p>
+            <p id="gimbal-note" class="gimbal-note muted" aria-live="polite">按住点动，松开归零。</p>
             <dl class="attitude">
               <div><dt>cam_roll</dt><dd id="cam-roll">—</dd></div>
               <div><dt>cam_pitch</dt><dd id="cam-pitch">—</dd></div>
               <div><dt>cam_yaw <span>只读</span></dt><dd id="cam-yaw">—</dd></div>
             </dl>
-            <p class="muted yaw-note">IMU 绝对偏航存在漂移，不用于闭环。</p>
+            <p class="muted yaw-note">IMU 绝对偏航存在漂移，仅作只读观测，不用于闭环。</p>
           </div>
         </section>
       </div>
-      <p id="notice" class="notice" role="status"></p>
-      <p class="shortcuts" aria-label="键盘快捷键">
-        <span><kbd>Esc</kbd><kbd>Space</kbd> 急停</span>
-        <span><kbd>F</kbd> 180° 翻转</span><span><kbd>S</kbd> 抓拍</span>
-        <span><kbd>R</kbd> 回中 · ARMED</span><span><kbd>↑ ↓ ← →</kbd> 按住点动 · ARMED</span>
-      </p>
+      <div class="status-strip">
+        <p id="notice" class="notice" role="status"></p>
+        <p class="shortcuts" aria-label="键盘快捷键">
+          <span><kbd>Esc</kbd><kbd>Space</kbd> 急停</span>
+          <span><kbd>F</kbd> 180° 翻转</span>
+          <span><kbd>S</kbd> 抓拍</span>
+          <span><kbd>R</kbd> 回中 · ARMED</span>
+          <span><kbd>↑ ↓ ← →</kbd> 按住点动</span>
+        </p>
+      </div>
       <div class="telemetry" id="telemetry" aria-label="系统与串口遥测"></div>
       <div class="sparklines">
         <figure class="panel sparkline">
-          <figcaption><span>FPS</span><span>BPU ms</span></figcaption>
-          <canvas id="perf-spark" width="480" height="72" aria-label="最近 60 个 FPS 和 BPU 耗时采样"></canvas>
+          <figcaption>
+            <span class="spark-legend"><span class="legend-a">FPS</span><span class="legend-b">BPU ms</span></span>
+            <span class="spark-live mono" id="perf-live">—</span>
+          </figcaption>
+          <canvas id="perf-spark" width="540" height="84" aria-label="最近 60 个 FPS 和 BPU 耗时采样"></canvas>
         </figure>
         <figure class="panel sparkline">
-          <figcaption><span>mtr_yaw °</span><span>mtr_pitch °</span></figcaption>
-          <canvas id="axis-spark" width="480" height="72" aria-label="最近 60 个偏航与俯仰编码器角度采样"></canvas>
+          <figcaption>
+            <span class="spark-legend"><span class="legend-a">mtr_yaw °</span><span class="legend-b">mtr_pitch °</span></span>
+            <span class="spark-live mono" id="axis-live">—</span>
+          </figcaption>
+          <canvas id="axis-spark" width="540" height="84" aria-label="最近 60 个偏航与俯仰编码器角度采样"></canvas>
         </figure>
       </div>
     </section>
     <section id="showcase" role="tabpanel" aria-labelledby="showcase-tab" hidden>
-      <div class="page-heading"><div><h1>阶段成果看板</h1><p>Stage A–E6 · P0–P8 全模块与性能优化</p></div></div>
+      <div class="page-heading">
+        <div>
+          <h1>阶段成果看板</h1>
+          <p>Stage A–E6 · P0–P8 全模块与性能优化</p>
+        </div>
+      </div>
       <div id="milestones" class="milestones"></div>
       <div id="charts" class="charts"></div>
       <section class="panel architecture">
-        <div class="panel-bar"><h2>RK3588 → RDK X5</h2></div>
-        <table><thead><tr><th scope="col">工程演进</th><th scope="col">EdgeVision-RK</th><th scope="col">EdgeVision Pocket</th></tr></thead><tbody id="architecture"></tbody></table>
+        <div class="panel-bar"><h2>RK3588 → RDK X5</h2><span class="pill-meta mono">Architecture Lineage</span></div>
+        <div class="table-scroll">
+          <table><thead><tr><th scope="col">工程演进</th><th scope="col">EdgeVision-RK</th><th scope="col">EdgeVision Pocket</th></tr></thead><tbody id="architecture"></tbody></table>
+        </div>
       </section>
-      <section class="boundaries"><h2>验收边界</h2><div id="boundaries"></div></section>
+      <section class="boundaries">
+        <div class="section-heading"><h2>验收边界</h2><span class="muted mono">Verified Scope</span></div>
+        <div id="boundaries"></div>
+      </section>
       <section class="panel acceptance" aria-labelledby="acceptance-title">
         <div class="panel-bar">
-          <h2 id="acceptance-title">P0–P8 验收矩阵</h2>
+          <div class="panel-title-group">
+            <h2 id="acceptance-title">P0–P8 验收矩阵</h2>
+            <span class="pill-meta mono">27 项</span>
+          </div>
           <select id="acceptance-filter" aria-label="筛选验收状态">
             <option value="all">全部</option><option value="hardware">实机通过</option>
             <option value="offline">离线通过</option><option value="pending">延期或未验</option>
@@ -142,17 +197,19 @@
         </div>
       </section>
       <section class="panel questions" aria-labelledby="questions-title">
-        <div class="panel-bar"><h2 id="questions-title">工程取舍与面试追问</h2></div>
+        <div class="panel-bar"><h2 id="questions-title">工程取舍与面试追问</h2><span class="pill-meta mono">6 题</span></div>
         <div id="questions"></div>
       </section>
     </section>
   </main>
   <dialog id="arm-dialog" aria-labelledby="arm-title">
-    <h2 id="arm-title">确认解锁台架</h2><p>确认云台已固定，旋转范围内没有人员或障碍物。</p>
-    <form method="dialog" class="dialog-actions"><button value="cancel" autofocus>取消</button><button value="confirm" class="accent">确认解锁</button></form>
+    <h2 id="arm-title">确认解锁台架</h2>
+    <p>确认云台已固定，旋转范围内没有人员或障碍物。解锁后将启用 400 ms 死人开关。</p>
+    <form method="dialog" class="dialog-actions"><button value="cancel" autofocus>取消</button><button value="confirm" class="accent-amber">确认解锁</button></form>
   </dialog>
   <dialog id="snapshot-dialog" aria-labelledby="snapshot-title">
-    <h2 id="snapshot-title">抓拍预览</h2><img id="snapshot-image" alt="当前抓拍图像">
+    <h2 id="snapshot-title">抓拍预览</h2>
+    <img id="snapshot-image" alt="当前抓拍图像">
     <form method="dialog" class="dialog-actions"><button>关闭</button><a id="snapshot-download" class="button accent" download>下载抓拍</a></form>
   </dialog>
 </body>
