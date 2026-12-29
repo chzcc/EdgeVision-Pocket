@@ -16,7 +16,7 @@ struct BpuYoloPoseResult {
 
 class BpuYoloPoseDetector {
 public:
-    explicit BpuYoloPoseDetector(const std::string& model_path);
+    explicit BpuYoloPoseDetector(const std::string& model_path, float score_threshold = 0.35f);
     ~BpuYoloPoseDetector();
     BpuYoloPoseDetector(const BpuYoloPoseDetector&) = delete;
     BpuYoloPoseDetector& operator=(const BpuYoloPoseDetector&) = delete;

@@ -3,12 +3,14 @@
 #include "common/latest_slot.hpp"
 #include "composition/framing_anchor.hpp"
 #include "control/visual_servo.hpp"
+#include "eis/eis_stabilizer.hpp"
 #include "inference/bpu_yolo.hpp"
 #include "inference/bpu_yolo_pose.hpp"
 #include "interaction/gesture_record.hpp"
 #include "media/x5_camera.hpp"
 #include "quality/sharpness.hpp"
 #include "record/vpu_recorder.hpp"
+#include "tracking/appearance_reid.hpp"
 #include "tracking/byte_tracker.hpp"
 #include "tracking/subject_selector.hpp"
 
@@ -55,6 +57,7 @@ constexpr int height = inference::yolo_height;
 constexpr std::uint64_t fresh_ns = 150'000'000;
 constexpr std::uint64_t jpeg_publish_ns = 100'000'000;
 constexpr std::uint64_t telemetry_heartbeat_ns = 50'000'000;
+constexpr std::uint64_t idle_ns = 2'000'000'000;
 constexpr char calibration_id[] = "nominal_imx415_fl28_640x360";
 // FL2.8 and the IMX415 1.45 um pixel pitch, scaled from 3840 px to 640 px.
 constexpr double nominal_focal_px = 322.0;
@@ -73,9 +76,55 @@ std::uint64_t now_ns() {
 control::ServoConfig servo_config() {
     control::ServoConfig config;
     config.mode = control::ServoMode::ProportionalDeadzone;
-    config.max_rate_ddeg_s = 60;
+    config.max_rate_ddeg_s = 140;
     config.expected_calibration_id = calibration_id;
     return config;
+}
+
+constexpr tracking::ByteTrackConfig tracker_config() {
+    tracking::ByteTrackConfig config;
+    config.track_high_thresh = 0.45f;
+    config.track_low_thresh = 0.15f;
+    config.new_track_thresh = 0.55f;
+    config.match_thresh = 0.88f;
+    config.low_match_thresh = 0.40f;
+    config.track_buffer = 60;
+    config.max_time_lost_ns = 2'000'000'000;
+    return config;
+}
+
+constexpr tracking::SelectorConfig selector_config() {
+    tracking::SelectorConfig config;
+    config.loss_grace_ns = 2'000'000'000;
+    return config;
+}
+
+constexpr tracking::ReIdConfig reid_config() {
+    tracking::ReIdConfig config;
+    config.rotate_180 = true;
+    return config;
+}
+
+bool one_hand_raised(const inference::PoseDetection& pose) {
+    const auto& points = pose.keypoints;
+    const auto usable = [](const auto& pt) { return pt.score >= 0.45f && std::isfinite(pt.y); };
+    float head_y = static_cast<float>(height);
+    bool has_head = false;
+    for (const auto index : {0, 1, 2}) {
+        if (!usable(points[index])) continue;
+        head_y = std::min(head_y, height - points[index].y);
+        has_head = true;
+    }
+    if (!has_head) return false;
+    const auto raised = [&](const auto& wrist) {
+        return usable(wrist) && height - wrist.y < head_y - 0.04f * height;
+    };
+    const auto lowered = [&](const auto& wrist, const auto& shoulder) {
+        return !usable(wrist) || (usable(shoulder) && height - wrist.y >= height - shoulder.y);
+    };
+    const bool left = raised(points[9]), right = raised(points[10]);
+    return (left && !right && lowered(points[10], points[6])) ||
+           (right && !left && lowered(points[9], points[5]));
 }
 
 constexpr composition::AnchorConfig anchor_config() {
@@ -454,8 +503,12 @@ public:
     }
 
     bool process(FramePtr frame) {
-        const bool had_subject = selector_.current_observation().has_value();
+        const bool had_subject = selector_.state() == tracking::SubjectState::Locked;
         frame_ = std::move(frame);
+        if (!infer_this_frame(now_ns())) {
+            update_eis();
+            return false;
+        }
         if (pose_detector_) {
             auto result = pose_detector_->detect(inference::packed_yolo_frame(frame_->nv12.data(), frame_->nv12.size()),
                                                  true);
@@ -479,14 +532,18 @@ public:
             tracks_ = tracker_.update(detections, frame_->pts_ns);
         }
         const auto now = now_ns();
+        if (!pose_detections_.empty() || !tracks_.empty()) mark_activity(now);
         if (auto_lock_ && !had_subject && now >= frame_->pts_ns && now - frame_->pts_ns <= fresh_ns) {
             if (const auto id = selfie_selector_.update(tracks_, width, height)) {
                 auto_selected_ = select_track(*id).status == tracking::SelectStatus::Selected;
             }
         }
         update_subject(now);
-        if (auto_selected_ && !selector_.current_observation()) cancel();
-        return had_subject && !selector_.current_observation();
+        const bool lost_subject = selector_.state() != tracking::SubjectState::Locked;
+        if (auto_selected_ && lost_subject) cancel();
+        update_eis();
+        update_gesture();
+        return had_subject && lost_subject;
     }
 
     void command(const std::string& line) {
@@ -503,12 +560,11 @@ public:
             }
             else if (cmd == "select") select_subject(fields);
             else if (cmd == "set_framing") set_framing(fields.at("preset"));
-            else if (cmd == "set_auto_lock") {
+            else if (cmd == "set_auto_lock" || cmd == "set_eis" || cmd == "set_eco_mode" ||
+                     cmd == "set_gesture_record") {
                 const auto enable = integer(fields.at("enable"));
                 if (enable > 1) throw std::invalid_argument("expected 0 or 1");
-                auto_lock_ = enable == 1;
-                selfie_selector_.set_enabled(auto_lock_);
-                if (!auto_lock_ && auto_selected_) cancel();
+                set_option(cmd, enable == 1);
             }
             else if (cmd == "record_start") start_recording();
             else if (cmd == "record_stop") stop_recording();
@@ -529,7 +585,10 @@ public:
     void telemetry(std::uint64_t now, const CaptureStatus& status, bool final = false,
                    bool force_publish = false) {
         const bool fresh = !final && frame_ && now - frame_->pts_ns <= fresh_ns;
-        if (!fresh) cancel();
+        if (!fresh) {
+            cancel();
+            if (has_prev_y_) reset_eis();
+        }
         const bool should_publish = fresh && frame_->pts_ns != published_ && (force_publish || now >= next_publish_ns_);
         const bool first_publish = should_publish && published_ == 0;
         if (should_publish) {
@@ -541,12 +600,7 @@ public:
                 roi = {x, y, static_cast<int>(box.x2) - x, static_cast<int>(box.y2) - y};
             }
             sharpness_ = quality::SharpnessEvaluator::evaluate_y_plane(frame_->nv12.data(), width, height, width, roi);
-            if (first_publish) {
-                if (opts_.write_nv12) publish_nv12(opts_.runtime, frame_->nv12);
-                jpeg_.publish(frame_->nv12);
-                published_ = frame_->pts_ns;
-                next_publish_ns_ = now + jpeg_publish_ns;
-            }
+            if (first_publish) publish_preview(now);
         }
         const auto elapsed = now - previous_ns_;
         if (elapsed >= 1'000'000'000) {
@@ -562,7 +616,9 @@ public:
             << (frame_ ? frame_->pts_ns : 0) << ",\"borrowed\":" << lease.borrowed
             << ",\"returned\":" << lease.returned << ",\"outstanding\":" << lease.outstanding
             << ",\"duplicate_returns\":" << lease.duplicate_returns << "},\"bpu\":{\"enabled\":"
-            << (detector_ || pose_detector_) << ",\"bpu_ms\":" << infer_ms_ << "},\"tracks\":[";
+            << (detector_ || pose_detector_) << ",\"bpu_ms\":" << infer_ms_
+            << ",\"power_mode\":\"" << (eco_active_ ? "eco_10hz" : "active_30hz")
+            << "\",\"eco_mode\":" << eco_mode_ << "},\"tracks\":[";
         if (fresh) {
             const char* comma = "";
             for (const auto& t : tracks_) {
@@ -575,7 +631,19 @@ public:
         out << "],\"subject_epoch\":" << selector_.epoch() << ",\"subject_id\":";
         subject_json(out);
         framing_json(out);
-        out << ",\"auto_lock\":" << auto_lock_ << ",\"servo\":{\"status\":\"" << servo_status_
+        const auto* tracking_state = searching_ ? "searching" : selector_.locked_track_id() ? "locked" : "observing";
+        out << ",\"tracking_state\":\"" << tracking_state << "\",\"eis\":{\"enabled\":" << eis_enabled_
+            << ",\"dx_px\":" << eis_motion_.dx_px << ",\"dy_px\":" << eis_motion_.dy_px
+            << ",\"retain_w\":" << eis_win_.retain_w_ratio;
+        if (eis_enabled_ && eis_win_.w > 0 && eis_win_.h > 0) {
+            out << ",\"crop\":{\"x\":" << static_cast<double>(eis_win_.x) / width
+                << ",\"y\":" << static_cast<double>(eis_win_.y) / height
+                << ",\"w\":" << static_cast<double>(eis_win_.w) / width
+                << ",\"h\":" << static_cast<double>(eis_win_.h) / height << '}';
+        }
+        out << "},\"gesture\":{\"enabled\":" << gesture_record_enabled_
+            << ",\"cue\":\"" << gesture_cue_ << "\"},\"auto_lock\":" << auto_lock_
+            << ",\"servo\":{\"status\":\"" << servo_status_
             << "\",\"calibration_id\":\"" << calibration_id << "\",\"nominal\":true"
             << ",\"yaw_err_deg\":" << servo_output_.yaw_err_deg
             << ",\"pitch_err_deg\":" << servo_output_.pitch_err_deg
@@ -586,12 +654,7 @@ public:
             << ",\"label\":" << json_string(sharpness_label()) << "},\"record\":{\"active\":" << recording_
             << ",\"encoded\":" << record_stats_.encoded << ",\"error\":" << json_string(record_stats_.error) << "}}\n";
         std::cout << out.str() << std::flush;
-        if (should_publish && !first_publish) {
-            if (opts_.write_nv12) publish_nv12(opts_.runtime, frame_->nv12);
-            jpeg_.publish(frame_->nv12);
-            published_ = frame_->pts_ns;
-            next_publish_ns_ = now + jpeg_publish_ns;
-        }
+        if (should_publish && !first_publish) publish_preview(now);
     }
 
     void stop_recording() {
@@ -602,19 +665,167 @@ public:
         if (!record_stats_.error.empty()) throw std::runtime_error("VPU recording failed");
     }
 
+    void flush_pending_gesture() {
+        if (!pending_gesture_toggle_) return;
+        pending_gesture_toggle_ = false;
+        try {
+            if (recording_) stop_recording();
+            else start_recording();
+        } catch (const std::exception& error) {
+            record_stats_.error = error.what();
+        }
+        gesture_cue_ = recording_ ? "recording" : "cooldown";
+    }
+
     bool quitting = false;
 
 private:
-    void subject_json(std::ostream& out) const {
+    void mark_activity(std::uint64_t now) {
+        last_activity_ns_ = now;
+        eco_active_ = false;
+        eco_skip_ = 0;
+    }
+
+    bool infer_this_frame(std::uint64_t now) {
+        if (!eco_mode_ || selector_.state() == tracking::SubjectState::Locked ||
+            auto_lock_ || recording_ || !tracks_.empty()) mark_activity(now);
+        if ((!detector_ && !pose_detector_) || now - last_activity_ns_ < idle_ns) return true;
+        eco_active_ = true;
+        return ++eco_skip_ % 3 == 0;
+    }
+
+    void set_option(const std::string& cmd, bool enable) {
+        if (cmd == "set_auto_lock") {
+            auto_lock_ = enable;
+            selfie_selector_.set_enabled(auto_lock_);
+            if (auto_lock_) mark_activity(now_ns());
+            else if (auto_selected_) cancel();
+        } else if (cmd == "set_eis") {
+            if (eis_enabled_ == enable) return;
+            if (enable) {
+                prev_y_.resize(width * height);
+                eis_nv12_.resize(inference::yolo_frame_bytes);
+            }
+            eis_enabled_ = enable;
+            reset_eis();
+        } else if (cmd == "set_eco_mode") {
+            eco_mode_ = enable;
+            if (!eco_mode_) mark_activity(now_ns());
+        } else if (gesture_record_enabled_ != enable) {
+            gesture_record_enabled_ = enable;
+            gesture_wait_release_ = false;
+            pending_gesture_toggle_ = false;
+            gesture_ctrl_.cancel();
+            gesture_controller_recording_ = false;
+            gesture_cue_ = "idle";
+        }
+    }
+
+    void reset_eis() {
+        eis_ = eis::EisStabilizer{};
+        eis_motion_ = {};
+        eis_win_ = {};
+        has_prev_y_ = false;
+        has_prev_eis_box_ = false;
+    }
+
+    void update_eis() {
+        if (!eis_enabled_) return;
         const auto observation = selector_.current_observation();
-        if (observation) out << observation->track_id;
+        if (has_prev_y_) {
+            std::optional<quality::Rect> exclude;
+            if (observation || has_prev_eis_box_) {
+                auto box = observation ? observation->box : prev_eis_box_;
+                if (has_prev_eis_box_) {
+                    box.x1 = std::min(box.x1, prev_eis_box_.x1);
+                    box.y1 = std::min(box.y1, prev_eis_box_.y1);
+                    box.x2 = std::max(box.x2, prev_eis_box_.x2);
+                    box.y2 = std::max(box.y2, prev_eis_box_.y2);
+                }
+                constexpr int padding_px = 8;
+                const int x = static_cast<int>(std::floor(box.x1)) - padding_px;
+                const int y = static_cast<int>(std::floor(box.y1)) - padding_px;
+                exclude = quality::Rect{x, y, static_cast<int>(std::ceil(box.x2)) + padding_px - x,
+                                        static_cast<int>(std::ceil(box.y2)) + padding_px - y};
+            }
+            eis_motion_ = eis_.estimate_background_shift(prev_y_.data(), frame_->nv12.data(),
+                                                         width, height, width, exclude);
+            eis_win_ = eis_.update(eis_motion_, width, height);
+        }
+        has_prev_eis_box_ = observation.has_value();
+        if (observation) prev_eis_box_ = observation->box;
+        std::copy_n(frame_->nv12.data(), prev_y_.size(), prev_y_.data());
+        has_prev_y_ = true;
+    }
+
+    void publish_preview(std::uint64_t now) {
+        if (opts_.write_nv12) publish_nv12(opts_.runtime, frame_->nv12);
+        const bool stabilized = eis_enabled_ && eis_win_.w > 0 &&
+            eis_.crop_and_resize_nv12(frame_->nv12.data(), width, height, eis_win_, eis_nv12_.data());
+        jpeg_.publish(stabilized ? eis_nv12_ : frame_->nv12);
+        published_ = frame_->pts_ns;
+        next_publish_ns_ = now + jpeg_publish_ns;
+    }
+
+    void update_gesture() {
+        if (!pose_detector_ || !gesture_record_enabled_) return;
+        using interaction::GestureCue;
+        using interaction::GestureType;
+        const bool multiple = tracks_.size() > 1 || pose_detections_.size() > 1;
+        const bool raised = !multiple && pose_detections_.size() == 1 && one_hand_raised(pose_detections_.front());
+        if (!raised) gesture_wait_release_ = false;
+        auto gesture = GestureType::None;
+        if (raised && !gesture_wait_release_) {
+            // Both start and stop use the same pose. Preserve the controller's dwell/cooldown
+            // when a manual command changes the actual recorder state between gestures.
+            gesture = gesture_controller_recording_ ? GestureType::ClosedFistStop : GestureType::OpenPalmStart;
+        }
+        const auto decision = gesture_ctrl_.update(gesture, multiple, frame_->pts_ns);
+        gesture_controller_recording_ = decision.recording_active;
+        if (decision.toggle_recording) {
+            gesture_wait_release_ = true;
+            pending_gesture_toggle_ = true;
+            gesture_cue_ = recording_ ? "confirming_stop" : "confirming_start";
+        } else if (decision.cue == GestureCue::ConfirmingStart || decision.cue == GestureCue::ConfirmingStop) {
+            gesture_cue_ = recording_ ? "confirming_stop" : "confirming_start";
+        } else if (decision.cue == GestureCue::RejectedAmbiguous) {
+            gesture_cue_ = "rejected_ambiguous";
+        } else if (decision.cue == GestureCue::Cooldown) {
+            gesture_cue_ = "cooldown";
+        } else {
+            gesture_cue_ = recording_ ? "recording" : "idle";
+        }
+    }
+
+    void subject_json(std::ostream& out) const {
+        if (const auto id = selector_.locked_track_id()) out << id;
         else out << "null";
     }
 
     void update_subject(std::uint64_t now) {
-        const auto update = selector_.update(session_, selector_.epoch(), frame_->pts_ns, now, tracks_);
+        bool rebound = false;
+        tracking::UpdateResult update{tracking::UpdateStatus::NotLocked, std::nullopt};
+        if (searching_) {
+            // Always verify appearance before recovering from coasting, even if the tracker
+            // reused the original track ID on a passerby.
+            const auto matched = reid_.match(frame_->nv12.data(), width, height, tracks_);
+            if (matched && *matched == selector_.locked_track_id()) {
+                update = selector_.update(session_, selector_.epoch(), frame_->pts_ns, now, tracks_);
+            } else if (matched) {
+                rebound = selector_.rebind_track(session_, selector_.epoch(), *matched, frame_->pts_ns, now, tracks_);
+                update = rebound
+                    ? tracking::UpdateResult{tracking::UpdateStatus::Ok, selector_.current_observation()}
+                    : selector_.update(session_, selector_.epoch(), frame_->pts_ns, now, {});
+            } else {
+                update = selector_.update(session_, selector_.epoch(), frame_->pts_ns, now, {});
+            }
+        } else {
+            update = selector_.update(session_, selector_.epoch(), frame_->pts_ns, now, tracks_);
+        }
+        searching_ = update.status == tracking::UpdateStatus::Coasting;
         if (update.observation) {
             const auto& box = update.observation->box;
+            reid_.observe(frame_->nv12.data(), width, height, box);
             const inference::PoseDetection* best = nullptr;
             float best_iou = 0.30f;
             for (const auto& pose : pose_detections_) {
@@ -645,7 +856,10 @@ private:
 
     void update_plan(std::uint64_t now) {
         reference_ = composition::headroom_adjusted_reference_px(preset_, width, height, upright_box_, anchor_result_);
-        if (anchor_result_.valid) {
+        if (searching_) {
+            reset_servo();
+            servo_status_ = "searching";
+        } else if (anchor_result_.valid) {
             const auto point = anchor_result_.anchor_px;
             servo_output_ = servo_.compute(camera_model_, {point.x, point.y}, {reference_.x, reference_.y},
                                            frame_->pts_ns, now, 0.0, anchor_result_.gain_scale);
@@ -712,6 +926,8 @@ private:
 
     void cancel() {
         selector_.cancel();
+        searching_ = false;
+        reid_.reset();
         auto_selected_ = false;
         selfie_selector_.set_enabled(false);
         selfie_selector_.set_enabled(auto_lock_);
@@ -723,6 +939,7 @@ private:
         constexpr tracking::FrameTransform transform{width, height, width, height};
         const auto found = std::find_if(tracks_.begin(), tracks_.end(), [id](const auto& t) { return t.track_id == id; });
         if (found == tracks_.end()) return {tracking::SelectStatus::NoTarget, selector_.epoch()};
+        reid_.reset();
         return selector_.select({(found->x1 + found->x2) / 2, (found->y1 + found->y2) / 2},
                                 transform, {*found}, frame_->pts_ns - 1);
     }
@@ -730,6 +947,7 @@ private:
     void select_subject(const Fields& fields) {
         cancel();
         const auto now = now_ns();
+        mark_activity(now);
         if (!frame_ || now < frame_->pts_ns || now - frame_->pts_ns > fresh_ns) {
             throw std::runtime_error("no fresh camera frame");
         }
@@ -747,6 +965,7 @@ private:
     }
 
     void start_recording() {
+        mark_activity(now_ns());
         if (recording_) return;
         if (!frame_ || now_ns() - frame_->pts_ns > fresh_ns) throw std::runtime_error("no fresh camera frame");
         const auto stamp = std::chrono::system_clock::now().time_since_epoch().count();
@@ -773,8 +992,10 @@ private:
     inference::BpuYoloDetector* detector_;
     inference::BpuYoloPoseDetector* pose_detector_;
     JpegPublisher jpeg_;
-    tracking::ByteTracker tracker_;
-    tracking::SubjectSelector selector_;
+    tracking::ByteTracker tracker_{tracker_config()};
+    tracking::SubjectSelector selector_{selector_config()};
+    tracking::ReIdMatcher reid_{reid_config()};
+    bool searching_ = false;
     static_assert(!interaction::SelfieSelector::authorizes_gimbal_motion);
     interaction::SelfieSelector selfie_selector_;
     bool auto_lock_ = false;
@@ -800,6 +1021,27 @@ private:
     FramePtr frame_;
     record::VpuStats record_stats_{};
     bool recording_ = false;
+    static_assert(!interaction::GestureRecordController::authorizes_gimbal_motion);
+    interaction::GestureRecordController gesture_ctrl_;
+    bool gesture_record_enabled_ = false;
+    bool gesture_controller_recording_ = false;
+    bool gesture_wait_release_ = false;
+    bool pending_gesture_toggle_ = false;
+    const char* gesture_cue_ = "idle";
+    static_assert(!eis::EisStabilizer::feeds_back_to_gimbal);
+    eis::EisStabilizer eis_;
+    eis::EisMotion eis_motion_{};
+    eis::EisCropWindow eis_win_{};
+    bool eis_enabled_ = false;
+    bool has_prev_y_ = false;
+    bool has_prev_eis_box_ = false;
+    tracking::Detection prev_eis_box_{};
+    std::vector<std::uint8_t> prev_y_;
+    std::vector<std::uint8_t> eis_nv12_;
+    bool eco_mode_ = true;
+    bool eco_active_ = false;
+    std::uint64_t last_activity_ns_ = now_ns();
+    std::uint64_t eco_skip_ = 0;
     double infer_ms_ = 0;
     double fps_ = 0;
     std::uint64_t previous_ns_ = now_ns();
@@ -836,7 +1078,7 @@ int run(const Options& opts) {
     X5Camera camera((opts.runtime / "lifecycle.csv").string(), {record::record_width, record::record_height});
     std::unique_ptr<inference::BpuYoloDetector> detector;
     std::unique_ptr<inference::BpuYoloPoseDetector> pose_detector;
-    if (opts.bpu && opts.pose_mode) pose_detector = std::make_unique<inference::BpuYoloPoseDetector>(opts.model);
+    if (opts.bpu && opts.pose_mode) pose_detector = std::make_unique<inference::BpuYoloPoseDetector>(opts.model, 0.22f);
     else if (opts.bpu) detector = std::make_unique<inference::BpuYoloDetector>(opts.model);
     bool ok = true;
     {
@@ -861,6 +1103,7 @@ int run(const Options& opts) {
                     studio.telemetry(now, capture.status(), false, subject_lost);
                     due = now + telemetry_heartbeat_ns;
                 }
+                studio.flush_pending_gesture();
             }
         } catch (const std::exception& error) {
             std::cerr << "Studio bridge: " << error.what() << '\n';

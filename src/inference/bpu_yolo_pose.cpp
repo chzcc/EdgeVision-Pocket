@@ -62,6 +62,8 @@ struct BpuYoloPoseDetector::Impl {
     bool dma_in_flight = false;
     YoloPosePostProcess postprocess;
 
+    explicit Impl(float score_threshold) : postprocess(score_threshold) {}
+
     ~Impl() {
         if (dma_in_flight) {
             std::fprintf(stderr, "bpu_yolo_pose: skipping tensor/model free while BPU DMA may still be in flight\n");
@@ -129,7 +131,8 @@ struct BpuYoloPoseDetector::Impl {
     }
 };
 
-BpuYoloPoseDetector::BpuYoloPoseDetector(const std::string& model_path) : impl_(std::make_unique<Impl>()) {
+BpuYoloPoseDetector::BpuYoloPoseDetector(const std::string& model_path, float score_threshold)
+    : impl_(std::make_unique<Impl>(score_threshold)) {
     impl_->init(model_path);
 }
 

@@ -314,6 +314,11 @@ input[type="checkbox"] { accent-color: var(--green); width: 14px; height: 14px; 
   color: var(--green);
   box-shadow: 0 0 16px rgba(184, 242, 128, 0.18);
 }
+.view-label.subject[data-searching="true"] {
+  border-color: rgba(242, 184, 102, 0.48);
+  background: rgba(33, 24, 14, 0.84);
+  color: var(--amber);
+}
 .view-label.servo-hud {
   inset: auto auto 12px 12px;
   color: var(--green);
@@ -371,6 +376,16 @@ input[type="checkbox"] { accent-color: var(--green); width: 14px; height: 14px; 
   background: rgba(9, 12, 16, 0.42);
 }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.media-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 15px;
+  padding: 7px 12px;
+  border-top: 1px solid var(--line);
+  background: rgba(9, 12, 16, 0.55);
+  color: var(--ink-dim);
+  font-size: 0.75rem;
+}
 .sharpness-chip {
   padding: 4px 9px;
   border: 1px solid var(--line);

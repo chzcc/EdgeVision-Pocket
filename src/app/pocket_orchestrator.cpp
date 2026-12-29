@@ -80,6 +80,7 @@ const char* name(UpdateStatus status) {
         case UpdateStatus::Expired: return "expired";
         case UpdateStatus::AmbiguousCrossing: return "ambiguous_crossing";
         case UpdateStatus::TargetLost: return "target_lost";
+        case UpdateStatus::Coasting: return "coasting";
     }
     return "unknown";
 }

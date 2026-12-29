@@ -1,10 +1,13 @@
 #include "common/bounded_queue.hpp"
 #include "common/latest_slot.hpp"
+#include "tracking/appearance_reid.hpp"
 #include "tracking/subject_selector.hpp"
 
+#include <cmath>
 #include <cstdlib>
 #include <future>
 #include <iostream>
+#include <numeric>
 #include <stdexcept>
 #include <thread>
 
@@ -70,6 +73,99 @@ void authorization() {
     }
     s.reset_session(2);
     CHECK(!s.current_observation() && s.state() == SubjectState::Observing);
+}
+
+void coasting() {
+    SelectorConfig config;
+    config.loss_grace_ns = 2'000'000'000;
+    SubjectSelector selector(config);
+    selector.reset_session(1);
+    const auto selected = selector.select({2, 2}, plain, {a}, 1);
+    const auto epoch = selected.epoch;
+    CHECK(selected.status == SelectStatus::Selected);
+    CHECK(selector.update(1, epoch, 2, 2, {a}).status == UpdateStatus::Ok);
+    const auto missed = selector.update(1, epoch, 10, 10, {});
+    CHECK(missed.status == UpdateStatus::Coasting && !missed.observation);
+    CHECK(!selector.current_observation() && selector.locked_track_id() == a.track_id);
+    CHECK(selector.state() == SubjectState::Locked && selector.epoch() == epoch);
+
+    const auto edge = 10 + config.loss_grace_ns;
+    CHECK(selector.update(1, epoch, edge, edge, {}).status == UpdateStatus::Coasting);
+    CHECK(selector.state() == SubjectState::Locked && selector.epoch() == epoch);
+    CHECK(selector.update(1, epoch, edge + 1, edge + 1, {}).status == UpdateStatus::TargetLost);
+    CHECK(selector.state() == SubjectState::Hold && selector.epoch() != epoch && selector.locked_track_id() == 0);
+
+    const auto recovery = selector.select({2, 2}, plain, {a}, edge + 2).epoch;
+    CHECK(selector.update(1, recovery, edge + 3, edge + 3, {}).status == UpdateStatus::Coasting);
+    const auto recovered = selector.update(1, recovery, edge + 4, edge + 4, {a});
+    CHECK(recovered.status == UpdateStatus::Ok && recovered.observation);
+    CHECK(recovered.observation->track_id == a.track_id && recovered.observation->epoch == recovery);
+}
+
+void rebind() {
+    SelectorConfig config;
+    config.loss_grace_ns = 2'000'000'000;
+    SubjectSelector selector(config);
+    selector.reset_session(1);
+    auto replacement = b;
+    replacement.track_id = 8;
+    auto crossing = replacement;
+    crossing.track_id = 9;
+    const auto epoch = selector.select({2, 2}, plain, {a}, 1).epoch;
+    CHECK(!selector.rebind_track(1, epoch, 8, 2, 2, {replacement}));
+    CHECK(selector.update(1, epoch, 2, 2, {replacement}).status == UpdateStatus::Coasting);
+    CHECK(!selector.rebind_track(1, epoch, 8, 2, 2, {replacement}));
+    CHECK(!selector.rebind_track(2, epoch, 8, 3, 3, {replacement}));
+    CHECK(!selector.rebind_track(1, epoch + 1, 8, 3, 3, {replacement}));
+    CHECK(!selector.rebind_track(1, epoch, 8, 4, 3, {replacement}));
+    CHECK(!selector.rebind_track(1, epoch, 8, 3, 4 + config.max_observation_age_ns, {replacement}));
+    CHECK(!selector.rebind_track(1, epoch, 8, 3, 3, {replacement, replacement}));
+    CHECK(!selector.rebind_track(1, epoch, 8, 3, 3, {replacement, crossing}));
+    const auto edge = 2 + config.loss_grace_ns;
+    CHECK(!selector.rebind_track(1, epoch, 8, edge + 1, edge + 1, {replacement}));
+    CHECK(selector.rebind_track(1, epoch, 8, edge, edge, {replacement}));
+    const auto observation = selector.current_observation();
+    CHECK(observation && observation->track_id == 8 && observation->obs_ns == edge);
+    CHECK(selector.epoch() == epoch && selector.locked_track_id() == 8 && observation->epoch == epoch);
+    CHECK(!selector.rebind_track(1, epoch, 7, edge + 1, edge + 1, {a}));
+}
+
+void appearance() {
+    constexpr int width = 120, height = 64;
+    std::vector<std::uint8_t> frame(width * height * 3 / 2);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) frame[y * width + x] = x >= 40 && x < 72 ? 160 : 96;
+    }
+    for (int y = 0; y < height / 2; ++y) {
+        for (int x = 0; x < width; x += 2) {
+            const bool center = x >= 40 && x < 72;
+            const auto offset = width * height + y * width + x;
+            frame[offset] = center ? 180 : 64;
+            frame[offset + 1] = center ? 64 : 180;
+        }
+    }
+    const Detection subject{0, 0, 32, 56, .9f, 0}, other{40, 0, 72, 56, .9f, 0};
+    AppearanceFeature first{}, second{};
+    CHECK(extract_nv12_appearance(frame.data(), width, height, subject, first));
+    CHECK(extract_nv12_appearance(frame.data(), width, height, other, second));
+    CHECK(std::abs(std::accumulate(first.begin(), first.begin() + 16, 0.0f) - 0.25f) < 1e-5f);
+    CHECK(std::abs(std::accumulate(first.begin() + 16, first.begin() + 40, 0.0f) - 0.375f) < 1e-5f);
+    CHECK(std::abs(std::accumulate(first.begin() + 40, first.end(), 0.0f) - 0.375f) < 1e-5f);
+    CHECK(bhattacharyya_similarity(first, first) > 0.99f);
+    CHECK(bhattacharyya_similarity(first, second) < 0.1f);
+    CHECK(!extract_nv12_appearance(frame.data(), width, height, {1, 1, 2, 2}, second));
+
+    const TrackedObject match{12, 0, .9f, 0, 0, 32, 56};
+    const TrackedObject distractor{13, 0, .9f, 40, 0, 72, 56};
+    const TrackedObject lookalike{14, 0, .9f, 72, 0, 104, 56};
+    ReIdMatcher matcher;
+    CHECK(!matcher.match(frame.data(), width, height, {match}));
+    matcher.observe(frame.data(), width, height, subject);
+    CHECK(matcher.match(frame.data(), width, height, {distractor, match}) == 12);
+    CHECK(!matcher.match(frame.data(), width, height, {distractor}));
+    CHECK(!matcher.match(frame.data(), width, height, {match, distractor, lookalike}));
+    matcher.reset();
+    CHECK(!matcher.match(frame.data(), width, height, {match}));
 }
 
 void expiry() {
@@ -184,6 +280,9 @@ void queues() {
 int main() {
     mapping();
     authorization();
+    coasting();
+    rebind();
+    appearance();
     expiry();
     queues();
     for (auto scene : {Scene::Single, Scene::Stand, Scene::Turn, Scene::Cross, Scene::Occluded, Scene::Exit}) {

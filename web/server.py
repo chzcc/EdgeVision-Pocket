@@ -33,6 +33,11 @@ MOCK_FRAME_NS = 1_000_000_000 // 30
 NOMINAL_FOCAL_PX = 322.0
 CALIBRATION_ID = "nominal_imx415_fl28_640x360"
 FRAMING_REFERENCES = {"center": 0.50, "left_third": 0.33, "right_third": 0.67}
+MEDIA_OPTIONS = {
+    "/api/stabilization/eis": ("eis_enabled", "set_eis"),
+    "/api/power/eco": ("eco_mode", "set_eco_mode"),
+    "/api/record/gesture": ("gesture_record_enabled", "set_gesture_record"),
+}
 
 
 def servo_telemetry(status="idle", yaw=0.0, pitch=0.0, yaw_rate=0.0, pitch_rate=0.0):
@@ -196,14 +201,20 @@ class Studio:
         self.live_barrier_ns = -1
         self.stop_requested = False
         self.subject_lock = threading.Lock()
+        self.subject_binding_lock = threading.Lock()
         self.subject_id = None
         self.subject_epoch = None
         self.subject_generation = 0
         self.subject_barrier = -1
         self.framing_preset = "center"
         self.auto_lock = False
+        self.eis_enabled = False
+        self.eco_mode = True
+        self.gesture_record_enabled = False
         self.record_lock = threading.Lock()
+        self.record_state_lock = threading.Lock()
         self.record_started = None
+        self.record_sample = None
         self.mock_lock = threading.Lock()
         self.mock_key = self.mock_sample = None
         self.mock_active = False
@@ -249,6 +260,12 @@ class Studio:
                     bridge.wait_ready()
                     bridge.send("set_framing", {"preset": self.framing_preset}, reply=False)
                     bridge.send("set_auto_lock", {"enable": int(self.auto_lock)}, reply=False)
+                    if self.eis_enabled:
+                        bridge.send("set_eis", {"enable": 1}, reply=False)
+                    if not self.eco_mode:
+                        bridge.send("set_eco_mode", {"enable": 0}, reply=False)
+                    if self.gesture_record_enabled:
+                        bridge.send("set_gesture_record", {"enable": 1}, reply=False)
                 previous = self.gimbal.snapshot()
                 controller = self._controller(port, bridge, previous["epoch"] + 1)
                 controller.set_follow_profile(previous["follow_profile"])
@@ -298,7 +315,9 @@ class Studio:
                         self.gimbal.close()
                     finally:
                         self.bridge = None
-                        self.record_started = None
+                        with self.record_state_lock:
+                            self.record_started = None
+                            self.record_sample = None
                         self.last_stop_mono = time.monotonic()
                         self.last_stop_error = "; ".join(errors) if errors else None
                         self.live_state = "STANDBY"
@@ -365,16 +384,48 @@ class Studio:
             self.mock_sample = (camera, tracks, subject if selected else None, framing, servo)
             return self.mock_sample
 
+    def _set_subject_binding(self, subject, epoch=None):
+        with self.subject_binding_lock:
+            self.subject_id, self.subject_epoch = subject, epoch
+
+    def _matches_subject(self, bridge, latest, visible):
+        # FOLLOW calls this under the gimbal lock. Binding updates have their own lock.
+        subject, epoch = latest.get("subject_id"), latest.get("subject_epoch")
+        with self.subject_binding_lock:
+            if subject is None or self.subject_id is None or self.subject_epoch is None or epoch != self.subject_epoch:
+                return False
+            if subject == self.subject_id:
+                return True
+            # Only a validated bridge rebind can report a different visible ID in the selected epoch.
+            if (visible and type(subject) is int and subject > 0 and latest.get("tracking_state") == "locked"
+                    and bridge is self.bridge and latest is bridge.latest):
+                self.subject_id = subject
+                return True
+            return False
+
     def _follow_plan(self, bridge, now, feedback):
         if bridge:
-            latest = bridge.latest
-            camera = latest.get("camera", {})
-            servo = latest.get("servo", {})
-            subject = latest.get("subject_id")
-            if (subject is None or subject != self.subject_id or self.subject_epoch is None
-                    or latest.get("subject_epoch") != self.subject_epoch
-                    or not latest.get("framing", {}).get("anchor")
-                    or sum(track.get("track_id") == subject for track in latest.get("tracks", [])) != 1):
+            for _ in range(2):
+                latest = bridge.latest
+                camera = latest.get("camera", {})
+                servo = latest.get("servo", {})
+                subject = latest.get("subject_id")
+                if not fresh_frame(camera, now):
+                    return None
+                if servo.get("status") == "searching":
+                    if self._matches_subject(bridge, latest, False):
+                        return (0.0, 0.0)
+                    if latest is not bridge.latest:
+                        continue
+                    return None
+                visible = (bool(latest.get("framing", {}).get("anchor"))
+                           and sum(track.get("track_id") == subject for track in latest.get("tracks", [])) == 1)
+                if visible and self._matches_subject(bridge, latest, visible):
+                    break
+                if latest is not bridge.latest:
+                    continue
+                return None
+            else:
                 return None
         else:
             camera, _, subject, _, servo = self._mock_observation(now, feedback)
@@ -417,8 +468,13 @@ class Studio:
         preset, auto_lock = self.framing_preset, self.auto_lock
         framing = framing_telemetry(preset, rotated=self.mode == "x5")
         servo = servo_telemetry()
+        tracking_state = "observing"
+        eis = dict(enabled=self.eis_enabled, dx_px=0.0, dy_px=0.0, retain_w=1.0)
+        gesture = dict(enabled=self.gesture_record_enabled, cue="idle")
+        bpu = dict(power_mode="active_30hz", eco_mode=self.eco_mode)
+        started = self.record_started
         if live_state == "STANDBY":
-            camera, bpu, tracks, subject, sharpness = {"fresh": False}, {}, [], None, {}
+            camera, tracks, subject, sharpness = {"fresh": False}, [], None, {}
             record = {"active": False}
         elif self.mode == "x5":
             latest = bridge.latest if connected else {}
@@ -428,15 +484,29 @@ class Studio:
             if type(camera.get("frame_pts_ns")) is int:
                 camera["frame_age_ms"] = round((frame_now - camera["frame_pts_ns"]) / 1e6, 1)
             tracks = latest.get("tracks", []) if camera.get("fresh") else []
-            bpu = latest.get("bpu", {})
+            bpu.update(latest.get("bpu", {}))
+            eis.update(latest.get("eis", {}))
+            gesture.update(latest.get("gesture", {}))
+            tracking_state = latest.get("tracking_state", "observing")
             record = latest.get("record", {"active": False})
+            with self.record_state_lock:
+                if (connected and bridge is self.bridge and latest is bridge.latest and not self.stop_requested
+                        and latest is not self.record_sample and type(record.get("active")) is bool
+                        and "record" in latest):
+                    if record["active"] and self.record_started is None:
+                        self.record_started = time.monotonic()
+                    elif not record["active"]:
+                        self.record_started = None
+                    self.record_sample = latest
+                started = self.record_started
             reported_subject = latest.get("subject_id")
             with self.subject_lock:
-                manual = (reported_subject is not None and reported_subject == self.subject_id
-                          and latest.get("subject_epoch") == self.subject_epoch)
+                visible = sum(track.get("track_id") == reported_subject for track in tracks) == 1
+                manual = camera["fresh"] and self._matches_subject(bridge, latest, visible)
+                searching = (tracking_state == "searching" and latest.get("servo", {}).get("status") == "searching")
                 # Expose the automatic composition lock without installing a manual follow epoch.
-                automatic = auto_lock and bool(tracks) and camera["frame_pts_ns"] > self.subject_barrier
-                subject = reported_subject if tracks and (manual or automatic) else None
+                automatic = auto_lock and camera["fresh"] and camera["frame_pts_ns"] > self.subject_barrier
+                subject = reported_subject if (manual or automatic) and (visible or searching) else None
             if subject is not None:
                 reported = latest.get("framing", {})
                 framing.update({name: reported[name] for name in ("anchor", "source", "face_points") if name in reported})
@@ -448,13 +518,14 @@ class Studio:
         else:
             age = time.monotonic() - self.start
             camera, tracks, subject, framing, servo = self._mock_observation(now, controller.feedback)
-            bpu = dict(bpu_ms=14 + 0.7 * math.sin(age), enabled=True)
+            tracking_state = "locked" if subject is not None else "observing"
+            bpu.update(bpu_ms=14 + 0.7 * math.sin(age), enabled=True)
             sharpness = dict(laplacian_var=112 + 4 * math.sin(age), label="sharp")
             record = dict(active=False, simulated=True)
-        started = self.record_started
         if live_state == "LIVE" and started is not None and (self.mode == "mock" or connected):
             record = {**record, "active": True, "elapsed_s": time.monotonic() - started}
         return dict(mode=self.mode, camera=camera, bpu=bpu, tracks=tracks, subject_id=subject,
+                    tracking_state=tracking_state, eis=eis, gesture=gesture,
                     framing=framing, auto_lock=auto_lock, servo=servo, sharpness=sharpness, system=self._system(bridge),
                     gimbal=controller.snapshot(), record=record, live_state=live_state,
                     standby_supported=True, bridge_connected=connected)
@@ -491,8 +562,7 @@ class Studio:
             self.subject_barrier = stamp
             self.subject_generation += 1
             generation = self.subject_generation
-            self.subject_id = None
-            self.subject_epoch = None
+            self._set_subject_binding(None)
             bridge = self.bridge
             if bridge:
                 if not bridge.ready():
@@ -504,15 +574,14 @@ class Studio:
                            if (track["track_id"] == track_id if track_id is not None else hit(track, x, y))]
                 if len(matches) != 1:
                     raise ControlError(409, "no unique visible subject")
-                self.subject_id = matches[0]
+                self._set_subject_binding(matches[0])
                 return {"subject_id": self.subject_id}
         result = bridge.wait(command_id)
         with self.subject_lock:
             if generation != self.subject_generation:
                 raise ControlError(409, "subject selection was revoked")
-            self.subject_epoch = result["subject_epoch"]
-            self.subject_id = result["subject_id"]
-            return {"subject_id": self.subject_id}
+            self._set_subject_binding(result["subject_id"], result["subject_epoch"])
+            return {"subject_id": result["subject_id"]}
 
     def cancel(self):
         with self.subject_lock:
@@ -520,8 +589,7 @@ class Studio:
             self.gimbal.cancel_follow(now)
             self.subject_barrier = now
             self.subject_generation += 1
-            self.subject_id = None
-            self.subject_epoch = None
+            self._set_subject_binding(None)
             bridge = self.bridge
             if bridge:
                 try:
@@ -539,11 +607,13 @@ class Studio:
             if bridge:
                 ident = bridge.send("record_start" if active else "record_stop")
                 result = bridge.wait(ident, timeout=5)
-                if result["recording"]:
-                    if self.record_started is None:
-                        self.record_started = time.monotonic()
-                else:
-                    self.record_started = None
+                with self.record_state_lock:
+                    if result["recording"]:
+                        if self.record_started is None:
+                            self.record_started = time.monotonic()
+                    else:
+                        self.record_started = None
+                    self.record_sample = bridge.latest
                 return {key: value for key, value in result.items()
                         if key not in ("type", "id", "ok", "subject_epoch")}
             if active and self.record_started is None:
@@ -690,6 +760,17 @@ class Studio:
                 self.bridge.send("set_auto_lock", {"enable": int(enable)}, reply=False)
             self.auto_lock = enable
             return {"auto_lock": enable}
+        elif path in MEDIA_OPTIONS:
+            if self.live_state == "LIVE" and stamp <= self.live_barrier_ns:
+                raise ControlError(409, "stale live session request")
+            enable = body.get("enable")
+            if type(enable) is not bool:
+                raise ControlError(400, "enable must be a boolean")
+            setting, command = MEDIA_OPTIONS[path]
+            if self.live_state == "LIVE" and self.mode == "x5" and self.bridge:
+                self.bridge.send(command, {"enable": int(enable)}, reply=False)
+            setattr(self, setting, enable)
+            return {setting: enable}
         elif path == "/api/gimbal/profile":
             if self.live_state == "LIVE":
                 if stamp <= self.live_barrier_ns:

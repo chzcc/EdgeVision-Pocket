@@ -13,8 +13,9 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree
 
-from web.gimbal_controller import (ControlError, DEAD_MAN_NS, FOLLOW_PROFILES, Feedback, GimbalController,
-                                   PERIOD_NS, RECENTER_NS, decode_feedback, request_frame)
+from web.gimbal_controller import (ControlError, DEAD_MAN_NS, FEEDBACK_NS, FOLLOW_PROFILES, Feedback,
+                                   GimbalController, HARD_LIMIT_MARGIN_DEG, MAX_RATE, PERIOD_NS, PITCH_LIMIT,
+                                   RECENTER_NS, YAW_LIMIT, decode_feedback, request_frame)
 from web.server import FRAME_FRESH_NS, Studio, StudioServer, main, servo_telemetry
 
 
@@ -41,6 +42,8 @@ class StudioServerTest(unittest.TestCase):
         self.studio.record(False)
         self.studio.framing_preset = "center"
         self.studio.auto_lock = False
+        self.studio.eis_enabled = self.studio.gesture_record_enabled = False
+        self.studio.eco_mode = True
         self.studio.gimbal.set_follow_profile("standard")
 
     def request(self, path, body=None, headers=None):
@@ -241,7 +244,7 @@ class StudioServerTest(unittest.TestCase):
             self.assertEqual((code, data["gimbal_state"]), (200, "FOLLOW"))
             gimbal = self.wait_for_gimbal(lambda g: g["nonzero_cmds"] > 0)
             self.assertEqual((gimbal["yaw_dps"], gimbal["pitch_dps"], gimbal["roll_dps"], gimbal["ctrl_hex"]),
-                             (6, -6, 0, "90 90 90"))
+                             (10, -10, 0, "90 90 90"))
             gimbal = self.wait_for_gimbal(lambda g: g["state"] == "OBSERVE")
             self.assertEqual((gimbal["state"], gimbal["ctrl_hex"], gimbal["reason"]),
                              ("OBSERVE", "90 90 00", "dead-man timeout"))
@@ -301,6 +304,25 @@ class StudioServerTest(unittest.TestCase):
             self.assertEqual(self.request("/api/gimbal/profile", {"profile": profile})[2], {"follow_profile": profile})
             self.assertEqual(self.request("/api/telemetry")[2]["gimbal"]["follow_profile"], profile)
         self.assertEqual(self.request("/api/gimbal/profile", {"profile": "fast"})[0], 400)
+
+    def test_media_option_endpoints_and_stale_live_barrier(self):
+        options = (("/api/stabilization/eis", "eis_enabled", "eis", "enabled"),
+                   ("/api/power/eco", "eco_mode", "bpu", "eco_mode"),
+                   ("/api/record/gesture", "gesture_record_enabled", "gesture", "enabled"))
+        for path, setting, group, key in options:
+            with self.subTest(path=path):
+                self.assertEqual(self.request(path, {"enable": 1})[0], 400)
+                for enable in (True, False):
+                    self.assertEqual(self.request(path, {"enable": enable})[2], {setting: enable})
+                    data = self.request("/api/telemetry")[2]
+                    self.assertIs(data[group][key], enable)
+                    self.assertFalse(data["gimbal"]["armed"])
+                    self.assertEqual(data["gimbal"]["nonzero_cmds"], 0)
+        with patch.object(self.studio, "live_barrier_ns", time.perf_counter_ns() + 3_000_000_000):
+            for path, setting, _, _ in options:
+                with self.subTest(path=path):
+                    self.assertEqual(self.request(path, {"enable": True})[0], 409)
+                    self.assertFalse(getattr(self.studio, setting))
 
     def test_recordings_only_list_h264_files_and_basenames(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -429,6 +451,12 @@ class StudioLifecycleTest(unittest.TestCase):
         self.assertFalse(data["gimbal"]["armed"])
         self.assertEqual(data["gimbal"]["nonzero_cmds"], 0)
         self.assertIsNone(studio._follow_plan(bridge, now, Feedback()))
+        bridge.latest = {**bridge.latest, "tracks": [], "tracking_state": "searching",
+                         "framing": {"anchor": None}, "servo": servo_telemetry("searching")}
+        data = studio.telemetry()
+        self.assertEqual((data["subject_id"], data["tracking_state"], data["servo"]["status"]),
+                         (7, "searching", "idle"))
+        self.assertIsNone(studio._follow_plan(bridge, now, Feedback()))
 
     def test_concurrent_x5_start_opens_only_one_port_and_bridge(self):
         with tempfile.TemporaryDirectory() as directory, patch("web.server.SerialPort") as port, \
@@ -495,6 +523,78 @@ class StudioLifecycleTest(unittest.TestCase):
             self.assertFalse(camera["fresh"])
             self.assertEqual(camera["frame_age_ms"], 151.0)
 
+    def test_searching_holds_follow_at_zero_then_accepts_rebound_id(self):
+        bridge = Mock()
+        now = 2_000_000_000
+        studio = Studio(bridge=bridge, start_worker=False)
+        studio.subject_id, studio.subject_epoch = 7, 2
+        controller = studio.gimbal
+        controller.clock = lambda: now
+        bridge.latest = dict(camera=dict(fresh=True, frame_pts_ns=now - 1), tracks=[{"track_id": 7}],
+                             subject_id=7, subject_epoch=2, tracking_state="locked", framing={"anchor": [0.4, 0.3]},
+                             servo=servo_telemetry("active", yaw_rate=3, pitch_rate=-2))
+        controller.arm(True)
+        now += 1
+        controller.follow(True, epoch=controller.epoch, sequence=1)
+        controller.tick()
+        self.assertNotEqual(controller.output, (0, 0))
+        now += PERIOD_NS
+        bridge.latest = {**bridge.latest, "tracks": [], "framing": {"anchor": None},
+                         "tracking_state": "searching", "servo": servo_telemetry("searching")}
+        self.assertEqual(studio._follow_plan(bridge, now, Feedback()), (0, 0))
+        controller.follow(True, epoch=controller.epoch, sequence=2)
+        controller.tick()
+        self.assertEqual((controller.state, controller.output), ("FOLLOW", (0, 0)))
+        with patch("web.server.time.perf_counter_ns", return_value=now):
+            sample = studio.telemetry()
+        self.assertEqual((sample["subject_id"], sample["tracking_state"], sample["servo"]["status"]),
+                         (7, "searching", "searching"))
+        bridge.latest = {**bridge.latest, "subject_id": 8}
+        self.assertIsNone(studio._follow_plan(bridge, now, Feedback()))
+        bridge.latest = {**bridge.latest, "tracking_state": "locked", "tracks": [{"track_id": 8}],
+                         "framing": {"anchor": [.5, .5]}, "servo": servo_telemetry("active", yaw_rate=1, pitch_rate=2)}
+        now += PERIOD_NS
+        controller.tick()
+        self.assertEqual((controller.state, studio.subject_id, studio.subject_epoch), ("FOLLOW", 8, 2))
+        self.assertNotEqual(controller.output, (0, 0))
+        bridge.latest = {**bridge.latest, "subject_epoch": 3}
+        self.assertIsNone(studio._follow_plan(bridge, now, Feedback()))
+
+    def test_x5_media_options_restore_and_gesture_recording_telemetry(self):
+        with tempfile.TemporaryDirectory() as directory, patch("web.server.SerialPort"), \
+                patch("web.server.Bridge") as bridge:
+            studio = Studio(mode="x5", standby=True, start_worker=False, record_dir=Path(directory))
+            self.addCleanup(studio.close)
+            media = bridge.return_value
+            media.wait.return_value = {"recording": False}
+            studio.post("/api/stabilization/eis", {"enable": True}, time.perf_counter_ns())
+            studio.post("/api/power/eco", {"enable": False}, time.perf_counter_ns())
+            studio.post("/api/record/gesture", {"enable": True}, time.perf_counter_ns())
+            studio.start_live()
+            media.send.assert_has_calls([call("set_eis", {"enable": 1}, reply=False),
+                                         call("set_eco_mode", {"enable": 0}, reply=False),
+                                         call("set_gesture_record", {"enable": 1}, reply=False)])
+            studio.post("/api/power/eco", {"enable": True}, time.perf_counter_ns())
+            media.send.assert_called_with("set_eco_mode", {"enable": 1}, reply=False)
+            now = time.perf_counter_ns()
+            media.latest = dict(camera=dict(fresh=True, frame_pts_ns=now - 1), record={"active": True},
+                                bpu=dict(power_mode="active_30hz", eco_mode=True),
+                                eis=dict(enabled=True, dx_px=-1, dy_px=2, retain_w=.9),
+                                gesture=dict(enabled=True, cue="recording"))
+            data = studio.telemetry()
+            self.assertEqual(data["eis"], media.latest["eis"])
+            self.assertEqual(data["gesture"], media.latest["gesture"])
+            self.assertEqual(data["bpu"], media.latest["bpu"])
+            self.assertIn("elapsed_s", data["record"])
+            self.assertIsNotNone(studio.record_started)
+            self.assertTrue(studio.status()["recording"])
+            media.latest = {**media.latest, "record": {"active": False}, "bpu": dict(power_mode="eco_10hz", eco_mode=True)}
+            data = studio.telemetry()
+            self.assertEqual(data["bpu"]["power_mode"], "eco_10hz")
+            self.assertFalse(data["record"]["active"])
+            self.assertIsNone(studio.record_started)
+            self.assertFalse(studio.status()["recording"])
+
 
 class GimbalControllerTest(unittest.TestCase):
     def setUp(self):
@@ -540,15 +640,15 @@ class GimbalControllerTest(unittest.TestCase):
 
     def test_clamp_and_explicit_zero(self):
         self.arm()
-        self.assertEqual(self.jog(90, -15), (8, -8))
+        self.assertEqual(self.jog(90, -15), (MAX_RATE, -MAX_RATE))
         self.advance()
         self.assertEqual(self.gimbal.snapshot()["roll_dps"], 0)
         self.assertEqual(self.jog(0, 0), (0, 0))
         self.assertEqual(self.gimbal.snapshot()["ctrl_hex"], "90 90 00")
 
     def test_soft_limits_use_encoder_signs_and_ignore_cam_yaw(self):
-        for axis, angle, rates in (("mtr_yaw", 25, (4, 1)), ("mtr_yaw", -25, (-4, 1)),
-                                   ("mtr_pitch", 15, (1, -4)), ("mtr_pitch", -15, (1, 4))):
+        for axis, angle, rates in (("mtr_yaw", YAW_LIMIT, (4, 1)), ("mtr_yaw", -YAW_LIMIT, (-4, 1)),
+                                   ("mtr_pitch", PITCH_LIMIT, (1, -4)), ("mtr_pitch", -PITCH_LIMIT, (1, 4))):
             with self.subTest(axis=axis, angle=angle):
                 self.arm()
                 self.gimbal.feedback = replace(Feedback(cam_yaw=-179), **{axis: angle})
@@ -568,7 +668,7 @@ class GimbalControllerTest(unittest.TestCase):
         self.arm()
         self.jog(4, 1)
         self.advance()
-        self.gimbal.feedback = Feedback(mtr_yaw=25)
+        self.gimbal.feedback = Feedback(mtr_yaw=YAW_LIMIT)
         self.advance()
         gimbal = self.gimbal.snapshot()
         self.assertEqual((gimbal["yaw_dps"], gimbal["pitch_dps"], gimbal["state"]), (0, 0, "OBSERVE"))
@@ -617,7 +717,7 @@ class GimbalControllerTest(unittest.TestCase):
             self.assertEqual(frame[7], 0x90)
             self.assertEqual(frame[10], control)
             self.assertEqual(struct.unpack_from("<h", frame, 8)[0], round(pitch * 10))
-            self.assertEqual(struct.unpack_from("<h", frame, 11)[0], 80 if yaw else 0)
+            self.assertEqual(struct.unpack_from("<h", frame, 11)[0], 140 if yaw else 0)
             self.assertEqual(frame[13:38], bytes(25))
             self.assertEqual(int.from_bytes(frame[-2:], "big"), binascii.crc_hqx(frame[:38], 0))
         body = bytes.fromhex("b5 9a 26 00 09 00") + struct.pack("<9h", 1, 2, 3, 11, 22, -17900, 1501, 997, -2501)
@@ -670,7 +770,8 @@ class GimbalControllerTest(unittest.TestCase):
 
     def test_follow_profile_validation_and_clamp(self):
         self.gimbal.follow_plan = lambda now, feedback: (99, -99)
-        for name, max_rate in (("cinema", 4.0), ("standard", 6.0), ("sport", 8.0)):
+        self.assertEqual(FOLLOW_PROFILES, {"cinema": (6.0, 22.0), "standard": (10.0, 36.0), "sport": (14.0, 55.0)})
+        for name, (max_rate, _) in FOLLOW_PROFILES.items():
             self.gimbal.set_follow_profile(name)
             self.assertEqual(self.gimbal.snapshot()["follow_profile"], name)
             self.assertEqual(self.gimbal._follow_rates(self.now), ((max_rate, -max_rate), None))
@@ -687,25 +788,26 @@ class GimbalControllerTest(unittest.TestCase):
         self.gimbal.follow(True, epoch=self.gimbal.epoch, sequence=1)
         for i in range(1, 6):
             self.advance()
-            self.assertEqual(self.gimbal.output, (i / 5, -i / 5))
+            self.assertEqual(self.gimbal.output, (i * 3 / 10, -i * 3 / 10))
         self.gimbal.follow_plan = lambda now, feedback: (-4, 2)
         self.advance()
-        self.assertEqual(self.gimbal.output, (0.8, -0.8))
+        self.assertEqual(self.gimbal.output, (1.2, -1.2))
         self.advance(3 * PERIOD_NS)
-        self.assertEqual(self.gimbal.output, (0.3, -0.3))
+        self.assertEqual(self.gimbal.output, (0.5, -0.5))
         self.gimbal.follow_plan = lambda now, feedback: None
         self.advance()
         self.assertEqual((self.gimbal.state, self.gimbal.output), ("OBSERVE", (0, 0)))
 
-    def test_follow_tapers_outward_both_axes_and_revokes_at_limit(self):
-        self.gimbal.follow_plan = lambda now, feedback: (8, -8)
-        for yaw, pitch, expected in ((21.0, 11.0, (6, -6)), (22.0, 12.0, (4.5, -4.5)),
-                                     (23.0, 14.0, (3, -1.5)), (-24.0, -14.0, (6, -6))):
+    def test_follow_tapers_and_holds_at_both_soft_limits(self):
+        self.assertEqual((YAW_LIMIT, PITCH_LIMIT, HARD_LIMIT_MARGIN_DEG), (65.0, 35.0, 5.0))
+        self.gimbal.follow_plan = lambda now, feedback: (12, -12)
+        for yaw, pitch, expected in ((59.0, 29.0, (10, -10)), (60.5, 30.5, (7.5, -7.5)),
+                                     (62.0, 33.5, (5, -2.5)), (-63.5, -33.5, (10, -10))):
             with self.subTest(yaw=yaw, pitch=pitch):
                 self.gimbal.feedback = Feedback(mtr_yaw=yaw, mtr_pitch=pitch)
                 self.assertEqual(self.gimbal._follow_rates(self.now), (expected, None))
-        self.gimbal.follow_plan = lambda now, feedback: (-8, 8)
-        self.assertEqual(self.gimbal._follow_rates(self.now), ((-1.5, 1.5), None))
+        self.gimbal.follow_plan = lambda now, feedback: (-12, 12)
+        self.assertEqual(self.gimbal._follow_rates(self.now), ((-2.5, 2.5), None))
 
         self.gimbal.follow_plan = lambda now, feedback: (6, -6)
         self.gimbal.follow_slew = True
@@ -714,14 +816,21 @@ class GimbalControllerTest(unittest.TestCase):
         self.gimbal.follow(True, epoch=self.gimbal.epoch, sequence=1)
         for _ in range(15):
             self.advance()
-        self.assertEqual(self.gimbal.output, (3, -3))
-        self.gimbal.feedback = Feedback(mtr_yaw=24.0, mtr_pitch=14.0)
+        self.assertEqual(self.gimbal.output, (4.5, -4.5))
+        self.gimbal.feedback = Feedback(mtr_yaw=YAW_LIMIT, mtr_pitch=PITCH_LIMIT)
         self.advance()
-        self.assertEqual(self.gimbal.output, (1.5, -1.5))
-        self.gimbal.feedback = Feedback(mtr_pitch=15.0)
+        self.assertEqual((self.gimbal.state, self.gimbal.output), ("FOLLOW", (0, 0)))
+        self.assertTrue(self.gimbal.snapshot()["boundary_hold"])
+        self.gimbal.feedback = Feedback(mtr_yaw=69.9)
         self.advance()
-        self.assertEqual((self.gimbal.state, self.gimbal.output, self.gimbal.reason),
-                         ("OBSERVE", (0, 0), "encoder soft limit"))
+        self.assertEqual((self.gimbal.state, self.gimbal.output), ("FOLLOW", (0, -0.3)))
+        self.gimbal.feedback = Feedback(mtr_yaw=69.9, mtr_pitch=39.9)
+        self.gimbal.follow_plan = lambda now, feedback: (-6, 6)
+        self.advance()
+        self.advance()
+        self.assertLess(self.gimbal.output[0], 0)
+        self.assertGreater(self.gimbal.output[1], 0)
+        self.assertFalse(self.gimbal.snapshot()["boundary_hold"])
 
     def test_follow_tick_revokes_on_loss_or_encoder_limit(self):
         for failure in ("loss", "yaw", "pitch"):
@@ -736,9 +845,9 @@ class GimbalControllerTest(unittest.TestCase):
                 if failure == "loss":
                     self.gimbal.follow_plan = lambda now, feedback: None
                 elif failure == "yaw":
-                    self.gimbal.feedback = Feedback(mtr_yaw=25)
+                    self.gimbal.feedback = Feedback(mtr_yaw=YAW_LIMIT + HARD_LIMIT_MARGIN_DEG)
                 else:
-                    self.gimbal.feedback = Feedback(mtr_pitch=15)
+                    self.gimbal.feedback = Feedback(mtr_pitch=PITCH_LIMIT + HARD_LIMIT_MARGIN_DEG)
                 self.advance()
                 self.assertEqual((self.gimbal.state, self.gimbal.output, self.gimbal.ctrl_hex),
                                  ("OBSERVE", (0, 0), "90 90 00"))
@@ -757,6 +866,26 @@ class GimbalControllerTest(unittest.TestCase):
                     self.gimbal.follow(True, epoch=self.gimbal.epoch, sequence=1)
                 self.assertEqual(result.exception.status, 403)
                 self.assertEqual((self.gimbal.state, self.gimbal.output), ("OBSERVE", (0, 0)))
+
+    def test_follow_port_jitter_holds_one_tick_and_revokes_at_30_ms(self):
+        port = Mock()
+        port.read.return_value = Feedback()
+        self.gimbal = GimbalController(port, clock=lambda: self.now, follow_slew=True,
+                                       follow_plan=lambda now, feedback: (4, -3))
+        self.gimbal.tick()
+        self.arm()
+        epoch = self.gimbal.epoch
+        self.gimbal.follow(True, epoch=epoch, sequence=1)
+        self.advance()
+        self.assertNotEqual(port.write.call_args.args[0], request_frame())
+        self.advance(25_000_000)
+        self.assertEqual(port.write.call_args.args[0], request_frame())
+        self.assertEqual((self.gimbal.state, self.gimbal.epoch), ("FOLLOW", epoch))
+        self.advance()
+        self.assertNotEqual(port.write.call_args.args[0], request_frame())
+        self.advance(FEEDBACK_NS)
+        self.assertEqual(port.write.call_args.args[0], request_frame())
+        self.assertEqual((self.gimbal.state, self.gimbal.reason), ("OBSERVE", "missed UART tick"))
 
     def test_distinct_unready_revocation_reasons(self):
         # Bridge frame stale while ARMED.

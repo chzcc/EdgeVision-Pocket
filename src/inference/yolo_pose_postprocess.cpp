@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 
 namespace pocket::inference {
 namespace {
@@ -33,7 +34,11 @@ bool dense_pose_output(std::size_t index, PoseTensorLayout layout,
     return byte_size == bytes;
 }
 
-YoloPosePostProcess::YoloPosePostProcess() {
+YoloPosePostProcess::YoloPosePostProcess(float score_threshold) {
+    if (!(0.0f < score_threshold && score_threshold < 1.0f))
+        throw std::invalid_argument("pose score threshold must be between zero and one");
+    const double threshold = score_threshold;
+    threshold_logit_ = static_cast<float>(std::log(threshold / (1.0 - threshold)));
     std::size_t cells = 0;
     for (const int stride : yolo_strides) {
         const int grid = yolo_side / stride;
@@ -43,16 +48,17 @@ YoloPosePostProcess::YoloPosePostProcess() {
     candidates_.reserve(cells);
 }
 
-YoloPoseResult YoloPosePostProcess::decode(const std::array<YoloTensorView, 9>& tensors) const {
+YoloPoseResult::Status YoloPosePostProcess::decode_into(const std::array<YoloTensorView, 9>& tensors,
+                                                        std::vector<PoseDetection>& out) const {
     using Status = YoloPoseResult::Status;
+    out.clear();
     for (std::size_t index = 0; index < tensors.size(); ++index) {
         const auto& tensor = tensors[index];
         const auto& shape = yolo_pose_output_shapes[index];
         const auto size = static_cast<std::size_t>(shape[1] * shape[2] * shape[3]);
-        if (!tensor.data || tensor.shape != shape || tensor.size != size) return {Status::invalid_tensor, {}};
+        if (!tensor.data || tensor.shape != shape || tensor.size != size) return Status::invalid_tensor;
     }
 
-    static const float threshold_logit = static_cast<float>(std::log(0.35 / 0.65));
     candidate_cells_.clear();
     candidates_.clear();
     for (std::size_t level = 0; level < yolo_strides.size(); ++level) {
@@ -60,8 +66,8 @@ YoloPoseResult YoloPosePostProcess::decode(const std::array<YoloTensorView, 9>& 
         const auto* classes = tensors[level * 3].data;
         for (int index = 0; index < grid * grid; ++index) {
             const float score = classes[index];
-            if (!std::isfinite(score)) return {Status::nonfinite_tensor, {}};
-            if (score >= threshold_logit) candidate_cells_.push_back({level, index, score});
+            if (!std::isfinite(score)) return Status::nonfinite_tensor;
+            if (score >= threshold_logit_) candidate_cells_.push_back({level, index, score});
         }
     }
 
@@ -76,7 +82,7 @@ YoloPoseResult YoloPosePostProcess::decode(const std::array<YoloTensorView, 9>& 
         // Inspect all class logits, but read box and keypoint values only for cells above threshold.
         // This avoids streaming the dense auxiliary heads and still checks cells suppressed by NMS.
         if (!finite(box, box_channels) || !finite(keypoints, keypoint_channels)) {
-            return {Status::nonfinite_tensor, {}};
+            return Status::nonfinite_tensor;
         }
         const int stride = yolo_strides[cell.level];
         const int grid = yolo_side / stride;
@@ -106,8 +112,15 @@ YoloPoseResult YoloPosePostProcess::decode(const std::array<YoloTensorView, 9>& 
         }
     }
     for (auto& detection : candidates_) detail::clip_letterboxed_box(detection.box);
-    // The result owns its detections independently of the scratch used for the next frame.
-    return {Status::ok, candidates_};
+    // Reuse the caller's pre-allocated vector capacity in steady state.
+    out.assign(candidates_.begin(), candidates_.end());
+    return Status::ok;
+}
+
+YoloPoseResult YoloPosePostProcess::decode(const std::array<YoloTensorView, 9>& tensors) const {
+    YoloPoseResult result;
+    result.status = decode_into(tensors, result.detections);
+    return result;
 }
 
 composition::PoseKeypoints to_pose_keypoints(const PoseDetection& detection) {

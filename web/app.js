@@ -14,6 +14,14 @@ const gimbalPanel = $("gimbal-panel");
 const framingPreset = $("framing-preset");
 const autoLock = $("auto-lock");
 const followProfile = $("follow-profile");
+const mediaOptions = [
+  [$("eis-toggle"), "stabilization/eis", data => data.eis?.enabled],
+  [$("gesture-toggle"), "record/gesture", data => data.gesture?.enabled],
+  [$("eco-toggle"), "power/eco", data => data.bpu.eco_mode],
+];
+const pendingMediaOptions = new Set();
+const axisLimit = (g, axis) => g?.[`${axis}_limit`] ?? (axis === "yaw" ? 65 : 35);
+const taperDegrees = 6;
 const anchorLabels = {eye_midpoint: "EYE", face_partial: "FACE", shoulder_fallback: "SHOULDER",
   head_safe_bbox: "HEAD", bbox_baseline: "BBOX"};
 const view = {mode: null, telemetry: null, epoch: -1, state: "OBSERVE", ready: false, live: null, online: false};
@@ -129,6 +137,9 @@ function syncLive(state) {
   $("record").disabled = !view.online || !live || livePending || recordPending ||
     !(view.telemetry?.camera.fresh || view.telemetry?.record.active);
   $("cancel").disabled = !view.online || !live || livePending;
+  for (const [input] of mediaOptions) {
+    input.disabled = !view.online || !live || livePending || pendingMediaOptions.has(input);
+  }
   if (!live) {
     closeStream();
     $("servo-hud").hidden = $("rec-clock").hidden = true;
@@ -139,7 +150,7 @@ function syncLive(state) {
       $("perf-live").textContent = "—";
       $("axis-live").textContent = "—";
       sparkline("perf-spark", perfHistory, [[0, 40], [0, 35]]);
-      sparkline("axis-spark", axisHistory, [[-25, 25], [-15, 15]]);
+      sparkline("axis-spark", axisHistory, axisRanges(view.telemetry?.gimbal));
     }
     void refreshRecordings();
   }
@@ -148,6 +159,7 @@ function syncLive(state) {
 const telemetryFields = [
   ["capture_fps", t => number(t.camera.capture_fps, 2, " FPS")],
   ["bpu_ms", t => t.bpu.enabled ? number(t.bpu.bpu_ms, 2, " ms") : "—"],
+  ["BPU 频率", t => t.bpu.enabled ? (t.bpu.power_mode === "eco_10hz" ? "ECO 10Hz" : "30Hz") : "—"],
   ["FrameLease 借 / 还", t => t.camera.borrowed === undefined ? "—" : `${t.camera.borrowed} / ${t.camera.returned}`],
   ["FD", t => t.system.fd ?? "—"],
   ["RSS", t => number(t.system.rss_kib, 0, " KiB")],
@@ -174,6 +186,30 @@ function syncFramingControls(data) {
   if (!framingPreset.disabled) framingPreset.value = data.framing?.preset ?? "center";
   if (!autoLock.disabled) autoLock.checked = data.auto_lock === true;
   if (!followProfile.disabled) followProfile.value = data.gimbal.follow_profile ?? "standard";
+  for (const [input, , enabled] of mediaOptions) {
+    if (!pendingMediaOptions.has(input)) input.checked = enabled(data) === true;
+  }
+}
+
+function axisRanges(g) {
+  return ["yaw", "pitch"].map(axis => {
+    const limit = axisLimit(g, axis);
+    return [-limit, limit];
+  });
+}
+
+function syncAxisMeter(g, axis) {
+  const meter = $(`${axis}-limit`);
+  const limit = axisLimit(g, axis);
+  if (meter.max !== limit) {
+    meter.min = -limit;
+    meter.max = limit;
+    meter.low = -(limit - taperDegrees);
+    meter.high = limit - taperDegrees;
+    meter.nextElementSibling.firstElementChild.textContent = `−${limit}°`;
+    meter.nextElementSibling.lastElementChild.textContent = `+${limit}°`;
+  }
+  meter.value = g[`mtr_${axis}`] ?? 0;
 }
 
 function showTelemetry(data) {
@@ -196,12 +232,15 @@ function showTelemetry(data) {
   $("view-mode").textContent = data.mode === "mock" ? "MOCK / CINEMA" :
     stream.hidden ? "X5 / 等待画面" : "X5 / MJPEG";
   const subject = data.subject_id;
+  const searching = data.tracking_state === "searching" && subject != null;
   const autoPreview = Boolean(data.auto_lock && data.servo?.status === "idle" && subject != null);
   const anchorLabel = anchorLabels[data.framing?.source];
   $("view-subject").textContent = subject == null ? "未锁定" :
+    searching ? `搜寻中 #${subject}` :
     autoPreview ? `自动构图 #${subject} · 请点选主角后跟拍` :
     `主角 #${subject}${anchorLabel ? ` · ${anchorLabel}` : ""}`;
-  $("view-subject").dataset.locked = subject != null && !autoPreview;
+  $("view-subject").dataset.locked = subject != null && !autoPreview && !searching;
+  $("view-subject").dataset.searching = searching;
   syncFramingControls(data);
   $("sharpness").textContent = `Y 清晰度 ${number(data.sharpness.laplacian_var)}`;
   if (data.sharpness.label) $("sharpness").title = data.sharpness.label;
@@ -234,8 +273,8 @@ function showTelemetry(data) {
   }
   $("yaw-angle").textContent = number(g.mtr_yaw, 2, "°");
   $("pitch-angle").textContent = number(g.mtr_pitch, 2, "°");
-  $("yaw-limit").value = g.mtr_yaw ?? 0;
-  $("pitch-limit").value = g.mtr_pitch ?? 0;
+  syncAxisMeter(g, "yaw");
+  syncAxisMeter(g, "pitch");
   $("cam-roll").textContent = number(g.cam_roll, 2, "°");
   $("cam-pitch").textContent = number(g.cam_pitch, 2, "°");
   $("cam-yaw").textContent = number(g.cam_yaw, 2, "°");
@@ -249,9 +288,11 @@ function showTelemetry(data) {
     "missed UART tick": "UART 漏 tick，授权已撤销。",
     "follow observation unavailable": "跟拍观测失效，授权已撤销。", "subject changed": "主角已变更，授权已撤销。",
   };
-  const profileCaps = {cinema: 4, standard: 6, sport: 6};
-  const followCap = profileCaps[g.follow_profile] ?? 6;
+  const profileCaps = {cinema: 6, standard: 10, sport: 14};
+  const followCap = profileCaps[g.follow_profile] ?? 10;
   $("gimbal-note").textContent = g.state === "RECENTERING" ? "回中中 · 90 90 00" :
+    g.state === "FOLLOW" && searching ? "目标短暂遮挡，搜寻中（保持零速）" :
+    g.state === "FOLLOW" && g.boundary_hold ? "已达软限位边界，等待目标回框" :
     g.state === "FOLLOW" ? `视觉跟拍中 · ±${followCap} °/s` :
     reasons[g.reason] || (g.recenter_result === "centered" && !g.reason ? "已回中 · |mtr_yaw| ≤ 1.5°" : "按住点动，松开归零。");
   telemetryFields.forEach(([, value], index) => { telemetryValues[index].textContent = value(data); });
@@ -267,7 +308,7 @@ function showTelemetry(data) {
     $("perf-live").textContent = `${number(fps, 1)} FPS · ${number(bpu, 1)} ms`;
     $("axis-live").textContent = `Y ${number(yaw, 1, "°")} · P ${number(pitch, 1, "°")}`;
     sparkline("perf-spark", perfHistory, [[0, 40], [0, 35]]);
-    sparkline("axis-spark", axisHistory, [[-25, 25], [-15, 15]]);
+    sparkline("axis-spark", axisHistory, axisRanges(g));
   }
   for (const id of tracks.keys()) if (!ids.includes(id)) tracks.delete(id);
   for (const track of data.tracks) {
@@ -470,14 +511,16 @@ function drawGimbalDial(g, active) {
   dial.lineTo(Math.round(w * 0.50) + 0.5, h - 14);
   dial.stroke();
 
-  // Right: Yaw Encoder Arc (-25..+25 deg)
+  // Right: yaw encoder arc.
   const yx = Math.round(w * 0.75);
   const yy = Math.round(h * 0.66);
   const yr = Math.min(54, Math.round(w * 0.18));
   const arcSpan = Math.PI * 0.78;
   const startA = -Math.PI / 2 - arcSpan / 2;
   const endA = -Math.PI / 2 + arcSpan / 2;
-  const angleFor = (deg) => -Math.PI / 2 + (Math.max(-25, Math.min(25, deg)) / 25) * (arcSpan / 2);
+  const limit = axisLimit(g, "yaw");
+  const caution = Math.max(0, limit - taperDegrees);
+  const angleFor = (deg) => -Math.PI / 2 + (Math.max(-limit, Math.min(limit, deg)) / limit) * (arcSpan / 2);
 
   // Background track
   dial.strokeStyle = "rgba(148, 163, 184, 0.18)";
@@ -487,25 +530,25 @@ function drawGimbalDial(g, active) {
   dial.arc(yx, yy, yr, startA, endA);
   dial.stroke();
 
-  // Safe mint sector (-22..+22)
+  // Mint sector before the soft-limit taper.
   dial.strokeStyle = yawValid ? "rgba(184, 242, 128, 0.48)" : "rgba(148, 163, 184, 0.28)";
   dial.lineWidth = 5;
   dial.beginPath();
-  dial.arc(yx, yy, yr, angleFor(-22), angleFor(22));
+  dial.arc(yx, yy, yr, angleFor(-caution), angleFor(caution));
   dial.stroke();
 
   // Amber caution sectors
   dial.strokeStyle = "rgba(242, 184, 102, 0.72)";
   dial.lineWidth = 5;
   dial.beginPath();
-  dial.arc(yx, yy, yr, angleFor(-25), angleFor(-22));
+  dial.arc(yx, yy, yr, angleFor(-limit), angleFor(-caution));
   dial.stroke();
   dial.beginPath();
-  dial.arc(yx, yy, yr, angleFor(22), angleFor(25));
+  dial.arc(yx, yy, yr, angleFor(caution), angleFor(limit));
   dial.stroke();
 
   // Red soft-limit end ticks & zero tick
-  for (const deg of [-25, 0, 25]) {
+  for (const deg of [-limit, 0, limit]) {
     const a = angleFor(deg);
     dial.strokeStyle = deg === 0 ? palette.ink : palette.red;
     dial.lineWidth = deg === 0 ? 1.5 : 2.2;
@@ -518,7 +561,7 @@ function drawGimbalDial(g, active) {
   // Needle
   const na = angleFor(yawDeg);
   const needleColor = !yawValid ? palette.muted :
-    Math.abs(yawDeg) >= 22 ? palette.amber :
+    Math.abs(yawDeg) >= caution ? palette.amber :
     view.state === "ARMED" ? palette.amber : palette.mint;
   dial.save();
   if (yawValid) {
@@ -784,8 +827,30 @@ function mockScene() {
   fill(scene, vig, 0, 0, width, height);
 }
 
+function eisCrop() {
+  const eis = view.telemetry?.eis;
+  const crop = eis?.enabled && eis.crop;
+  return crop && crop.w > 0 && crop.h > 0 ? crop : null;
+}
+
+function rawToDisplay(x, y) {
+  const crop = eisCrop();
+  const cx = crop ? (x - crop.x) / crop.w : x;
+  const cy = crop ? (y - crop.y) / crop.h : y;
+  return rotate.checked ? [1 - cx, 1 - cy] : [cx, cy];
+}
+
+function displayToRaw(x, y) {
+  const cx = rotate.checked ? 1 - x : x;
+  const cy = rotate.checked ? 1 - y : y;
+  const crop = eisCrop();
+  return crop ? [crop.x + cx * crop.w, crop.y + cy * crop.h] : [cx, cy];
+}
+
 function displayBox(t) {
-  return rotate.checked ? {x1: 1 - t.x2, y1: 1 - t.y2, x2: 1 - t.x1, y2: 1 - t.y1} : t;
+  const [ax, ay] = rawToDisplay(t.x1, t.y1);
+  const [bx, by] = rawToDisplay(t.x2, t.y2);
+  return {x1: Math.min(ax, bx), y1: Math.min(ay, by), x2: Math.max(ax, bx), y2: Math.max(ay, by)};
 }
 
 function drawCornerBrackets(x, y, w, h, color, locked) {
@@ -813,7 +878,8 @@ function drawCornerBrackets(x, y, w, h, color, locked) {
 }
 
 function drawErrorVector(anchor, refX, refY) {
-  const [x, y] = anchor.map((value, i) => (rotate.checked ? 1 - value : value) * (i ? height : width));
+  const [nx, ny] = rawToDisplay(anchor[0], anchor[1]);
+  const [x, y] = [nx * width, ny * height];
   const angle = Math.atan2(y - refY, x - refX);
   const dist = Math.hypot(x - refX, y - refY);
   hud.save();
@@ -851,8 +917,9 @@ function drawFacePoints(points) {
   for (const [name, color] of [["left_eye", palette.cyan], ["right_eye", palette.cyan], ["nose", palette.amber]]) {
     const point = points[name];
     if (!point) continue;
-    const x = (rotate.checked ? 1 - point[0] : point[0]) * width;
-    const y = (rotate.checked ? 1 - point[1] : point[1]) * height;
+    const [nx, ny] = rawToDisplay(point[0], point[1]);
+    const x = nx * width;
+    const y = ny * height;
     hud.fillStyle = color;
     hud.beginPath();
     hud.arc(x, y, 2.5, 0, Math.PI * 2);
@@ -1159,6 +1226,22 @@ for (const [input, path, key] of [[framingPreset, "framing/preset", "preset"],
   });
 }
 
+for (const [input, path, enabled] of mediaOptions) {
+  input.addEventListener("change", async () => {
+    pendingMediaOptions.add(input);
+    input.disabled = true;
+    try {
+      await post(path, {enable: input.checked}, {signal: AbortSignal.timeout(900)});
+    } catch (error) {
+      if (view.telemetry) input.checked = enabled(view.telemetry) === true;
+      notice(error.message, true);
+    } finally {
+      pendingMediaOptions.delete(input);
+      syncLive(view.live);
+    }
+  });
+}
+
 for (const button of directions) {
   button.addEventListener("pointerdown", event => {
     if (event.button !== 0 || !event.isPrimary) return;
@@ -1266,8 +1349,7 @@ $("hud").addEventListener("click", event => {
   const bounds = event.currentTarget.getBoundingClientRect();
   const x = (event.clientX - bounds.left) / bounds.width;
   const y = (event.clientY - bounds.top) / bounds.height;
-  const srcX = rotate.checked ? 1 - x : x;
-  const srcY = rotate.checked ? 1 - y : y;
+  const [srcX, srcY] = displayToRaw(x, y);
   if (![...tracks.values()].some(({draw}) => {
     return draw.x1 <= srcX && srcX < draw.x2 && draw.y1 <= srcY && srcY < draw.y2;
   })) return;

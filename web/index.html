@@ -76,6 +76,11 @@
             </div>
             <span class="sharpness-chip mono" id="sharpness">Y 清晰度 —</span>
           </div>
+          <div class="media-options" aria-label="实时影像设置">
+            <label class="toggle"><input type="checkbox" id="eis-toggle" disabled> 电子防抖 EIS</label>
+            <label class="toggle"><input type="checkbox" id="gesture-toggle" disabled> 手势录控</label>
+            <label class="toggle"><input type="checkbox" id="eco-toggle" checked disabled> 空闲节能 10Hz</label>
+          </div>
           <section id="filmstrip" class="media-shelf" aria-labelledby="filmstrip-title" hidden>
             <h2 id="filmstrip-title">最近抓拍</h2>
             <div id="snapshots" class="filmstrip"></div>
@@ -99,13 +104,13 @@
             </div>
             <div class="axis">
               <div><span>偏航 <small>mtr_yaw</small></span><output id="yaw-angle">—</output></div>
-              <meter id="yaw-limit" min="-25" max="25" low="-22" high="22" optimum="0" value="0" aria-label="偏航编码器软限位"></meter>
-              <div class="axis-labels"><span>−25°</span><span>0°</span><span>+25°</span></div>
+              <meter id="yaw-limit" min="-65" max="65" low="-59" high="59" optimum="0" value="0" aria-label="偏航编码器软限位"></meter>
+              <div class="axis-labels"><span>−65°</span><span>0°</span><span>+65°</span></div>
             </div>
             <div class="axis">
               <div><span>俯仰 <small>mtr_pitch</small></span><output id="pitch-angle">—</output></div>
-              <meter id="pitch-limit" min="-15" max="15" low="-13" high="13" optimum="0" value="0" aria-label="俯仰编码器软限位"></meter>
-              <div class="axis-labels"><span>−15°</span><span>0°</span><span>+15°</span></div>
+              <meter id="pitch-limit" min="-35" max="35" low="-29" high="29" optimum="0" value="0" aria-label="俯仰编码器软限位"></meter>
+              <div class="axis-labels"><span>−35°</span><span>0°</span><span>+35°</span></div>
             </div>
             <div class="dpad-row">
               <div class="dpad-ring">
@@ -134,9 +139,9 @@
               </select>
               <label for="follow-profile">跟拍手感</label>
               <select id="follow-profile">
-                <option value="cinema">柔和 4°/s</option>
-                <option value="standard" selected>标准 6°/s</option>
-                <option value="sport">敏捷 6°/s · 高响应</option>
+                <option value="cinema">柔和 6°/s</option>
+                <option value="standard" selected>标准 10°/s</option>
+                <option value="sport">敏捷 14°/s</option>
               </select>
               <label class="toggle framing-auto" title="跟拍前请手动选择主角"><input type="checkbox" id="auto-lock"> 自动人像居中</label>
             </div>

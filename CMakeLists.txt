@@ -55,6 +55,7 @@ add_library(pocket_modes STATIC src/modes/shoot_mode.cpp)
 target_include_directories(pocket_modes PUBLIC src)
 
 add_library(pocket_tracking STATIC src/tracking/byte_tracker.cpp src/tracking/subject_selector.cpp
+    src/tracking/appearance_reid.cpp
     src/tracking/track_eval.cpp)
 target_include_directories(pocket_tracking PUBLIC src)
 target_link_libraries(pocket_tracking PUBLIC Threads::Threads)

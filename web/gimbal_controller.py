@@ -13,14 +13,16 @@ import threading
 import time
 
 
-YAW_LIMIT, PITCH_LIMIT = 25.0, 15.0
-MAX_RATE = 8.0
+YAW_LIMIT, PITCH_LIMIT = 65.0, 35.0
+HARD_LIMIT_MARGIN_DEG = 5.0
+MAX_RATE = 14.0
+FOLLOW_RATE = 10.0
 FOLLOW_PROFILES = {
-    "cinema": (4.0, 18.0),
-    "standard": (6.0, 28.0),
-    "sport": (8.0, 45.0),
+    "cinema": (6.0, 22.0),
+    "standard": (FOLLOW_RATE, 36.0),
+    "sport": (14.0, 55.0),
 }
-SOFT_LIMIT_TAPER_DEG = 4.0
+SOFT_LIMIT_TAPER_DEG = 6.0
 PERIOD_NS = 10_000_000
 DEAD_MAN_NS = 400_000_000
 RECENTER_NS = 6_000_000_000
@@ -144,6 +146,7 @@ class GimbalController:
         self.follow_plan = follow_plan
         self.follow_slew = follow_slew
         self.follow_profile = "standard"
+        self.boundary_hold = False
         self.lock = threading.Lock()
         self.wake = threading.Event()
         self.stopping = threading.Event()
@@ -191,6 +194,7 @@ class GimbalController:
         self.intent_epoch = None
         self.deadline_ns = 0
         self.rates = self.output = (0.0, 0.0)
+        self.boundary_hold = False
         self.ctrl_hex = "90 90 00"
         self.nonzero_cmds = 0
         self.reason = reason
@@ -336,19 +340,27 @@ class GimbalController:
         reason = self._unready_reason(now)
         if reason:
             return zero, reason
+        if self._follow_hard_limit():
+            return zero, "encoder soft limit"
         plan = self.follow_plan(now, self.feedback)
         if not isinstance(plan, (tuple, list)) or len(plan) != 2 or any(
                 type(rate) is not int and (type(rate) is not float or not math.isfinite(rate)) for rate in plan):
             return zero, "follow observation unavailable"
         max_rate, _ = FOLLOW_PROFILES[self.follow_profile]
+        axes = self._follow_limit_axes()
+        self.boundary_hold = any(abs(angle) >= limit and rate * angle > 0
+                                 for rate, (angle, limit) in zip(plan, axes))
         rates = tuple(self._taper(max(-max_rate, min(max_rate, rate)), angle, limit)
-                      for rate, (angle, limit) in zip(plan, self._follow_limit_axes()))
-        if (abs(self.feedback.mtr_yaw) >= YAW_LIMIT or abs(self.feedback.mtr_pitch) >= PITCH_LIMIT
-                or self._outward(rates)):
-            return zero, "encoder soft limit"
+                      for rate, (angle, limit) in zip(plan, axes))
         return rates, None
 
+    def _follow_hard_limit(self):
+        return any(abs(angle) >= limit + HARD_LIMIT_MARGIN_DEG for angle, limit in self._follow_limit_axes())
+
     def _outward(self, rates):
+        if self.state == "FOLLOW":
+            return any(rate * angle > 0 and abs(angle) >= limit + HARD_LIMIT_MARGIN_DEG
+                       for rate, (angle, limit) in zip(rates, self._follow_limit_axes()))
         return any(rate * angle > 0 and abs(angle) + abs(rate) * (FEEDBACK_NS / 1e9) >= limit
                    for rate, (angle, limit) in zip(rates, self._follow_limit_axes()))
 
@@ -372,7 +384,7 @@ class GimbalController:
                 if reason:
                     self._revoke(reason, now)
                     return self.output
-                if self.follow_slew:
+                if self.follow_slew and any(rates):
                     max_rate, max_accel = FOLLOW_PROFILES[self.follow_profile]
                     dt = max(0, min(elapsed, 2 * PERIOD_NS)) / 1e9
                     # The wire uses tenths of a degree/s. Round the step down to stay inside the budget.
@@ -403,12 +415,18 @@ class GimbalController:
         with self.lock:
             now = self.clock() if now is None else now
             elapsed = PERIOD_NS if self.last_tick is None else now - self.last_tick
+            jitter_hold = False
             if self.last_tick is not None:
                 self.intervals.append(elapsed / 1e6)
                 if self.port is not None and elapsed >= 2 * PERIOD_NS and self.state != "OBSERVE":
-                    self._revoke("missed UART tick", now)
+                    if self.state == "FOLLOW" and elapsed < FEEDBACK_NS:
+                        jitter_hold = True
+                    else:
+                        self._revoke("missed UART tick", now)
             self.last_tick = now
             self.output = self._command(now, elapsed)
+            if jitter_hold:
+                self.output = (0.0, 0.0)
             packet = request_frame(*self.output)
             self.ctrl_hex = " ".join(f"{packet[index]:02x}" for index in (4, 7, 10))
             self.sent += 1
@@ -457,15 +475,10 @@ class GimbalController:
                 self.valid += 1
                 self.feedback, self.feedback_ns = feedback, self.clock()
                 limit_hit = (
-                    self.state in ("ARMED", "FOLLOW")
-                    and (abs(feedback.mtr_yaw) > YAW_LIMIT or abs(feedback.mtr_pitch) > PITCH_LIMIT
-                         or self._outward(self.output))
-                ) or (
-                    self.state == "FOLLOW"
-                    and (abs(feedback.mtr_yaw) >= YAW_LIMIT or abs(feedback.mtr_pitch) >= PITCH_LIMIT)
-                ) or (
-                    self.state == "RECENTERING"
-                    and (abs(feedback.mtr_yaw) > YAW_LIMIT or abs(feedback.mtr_pitch) > PITCH_LIMIT)
+                    self._follow_hard_limit() if self.state == "FOLLOW" else
+                    self.state in ("ARMED", "RECENTERING") and (
+                        abs(feedback.mtr_yaw) > YAW_LIMIT or abs(feedback.mtr_pitch) > PITCH_LIMIT
+                        or self.state == "ARMED" and self._outward(self.output))
                 )
                 if not feedback.safe or limit_hit:
                     was_moving = any(self.output)
@@ -485,7 +498,8 @@ class GimbalController:
                             roll_dps=0, nonzero_cmds=self.nonzero_cmds, reason=self.reason,
                             recenter_result=self.recenter_result, ready=self._ready(self.clock()),
                             valid_ratio=self.valid / self.sent if self.sent else None,
-                            yaw_limit=YAW_LIMIT, pitch_limit=PITCH_LIMIT, follow_profile=self.follow_profile)
+                            yaw_limit=YAW_LIMIT, pitch_limit=PITCH_LIMIT, follow_profile=self.follow_profile,
+                            boundary_hold=self.boundary_hold)
         ordered = sorted(intervals)
         feedback["p95_ms"] = ordered[math.ceil(0.95 * len(ordered)) - 1] if ordered else None
         return feedback

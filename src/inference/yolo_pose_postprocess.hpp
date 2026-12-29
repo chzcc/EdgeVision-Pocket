@@ -32,11 +32,13 @@ void rotate_pose_detections_180(std::vector<PoseDetection>& detections);
 
 class YoloPosePostProcess {
 public:
-    YoloPosePostProcess();
+    explicit YoloPosePostProcess(float score_threshold = 0.35f);
     YoloPosePostProcess(const YoloPosePostProcess&) = delete;
     YoloPosePostProcess& operator=(const YoloPosePostProcess&) = delete;
     // Single-owner scratch storage. Do not call decode concurrently on one instance.
     YoloPoseResult decode(const std::array<YoloTensorView, 9>& tensors) const;
+    YoloPoseResult::Status decode_into(const std::array<YoloTensorView, 9>& tensors,
+                                       std::vector<PoseDetection>& out) const;
 
 private:
     struct Cell {
@@ -44,6 +46,7 @@ private:
         int index;
         float logit;
     };
+    float threshold_logit_;
     mutable std::vector<Cell> candidate_cells_;
     mutable std::vector<PoseDetection> candidates_;
 };

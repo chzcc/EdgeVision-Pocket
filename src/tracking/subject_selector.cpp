@@ -19,6 +19,14 @@ double overlap(const TrackedObject& a, const TrackedObject& b) {
     return area > 0 ? w*h / area : 0;
 }
 
+bool ambiguous(const TrackedObject& target, const std::vector<TrackedObject>& tracks,
+               const SelectorConfig& config) {
+    return std::any_of(tracks.begin(), tracks.end(), [&](const auto& other) {
+        return other.track_id != target.track_id && other.score >= config.min_ambiguity_score &&
+               overlap(target, other) >= config.ambiguity_iou_thresh;
+    });
+}
+
 }  // namespace
 
 std::optional<Point2f> map_preview_to_source(Point2f p, const FrameTransform& t) {
@@ -41,7 +49,17 @@ void SubjectSelector::revoke(SubjectState state) {
     state_ = state;
     track_id_ = 0;
     last_obs_ns_ = 0;
+    has_lost_since_ = false;
+    lost_since_ns_ = 0;
     observation_.reset();
+}
+
+void SubjectSelector::observe(const TrackedObject& track, std::uint64_t obs_ns) {
+    has_lost_since_ = false;
+    lost_since_ns_ = 0;
+    last_obs_ns_ = obs_ns;
+    observation_ = Observation{session_id_, epoch_, obs_ns, track_id_,
+        {track.x1, track.y1, track.x2, track.y2, track.score, track.class_id}};
 }
 
 void SubjectSelector::reset_session(std::uint64_t session_id) {
@@ -87,19 +105,45 @@ UpdateResult SubjectSelector::update(std::uint64_t session_id, std::uint64_t epo
         return UpdateResult{status, {}};
     };
     if (now_ns - obs_ns > config_.max_observation_age_ns) return hold(UpdateStatus::Expired);
+    if (has_lost_since_ && (now_ns < lost_since_ns_ || now_ns - lost_since_ns_ > config_.loss_grace_ns))
+        return hold(UpdateStatus::TargetLost);
     const auto target = std::find_if(tracks.begin(), tracks.end(), [this](const auto& track) {
         return track.track_id == track_id_;
     });
-    if (target == tracks.end()) return hold(UpdateStatus::TargetLost);
-    for (const auto& other : tracks) {
-        if (other.track_id != track_id_ && other.score >= config_.min_ambiguity_score &&
-            overlap(*target, other) >= config_.ambiguity_iou_thresh)
-            return hold(UpdateStatus::AmbiguousCrossing);
+    if (target == tracks.end()) {
+        if (config_.loss_grace_ns == 0) return hold(UpdateStatus::TargetLost);
+        if (!has_lost_since_) {
+            has_lost_since_ = true;
+            lost_since_ns_ = now_ns;
+        }
+        if (now_ns < lost_since_ns_ || now_ns - lost_since_ns_ > config_.loss_grace_ns)
+            return hold(UpdateStatus::TargetLost);
+        observation_.reset();
+        last_obs_ns_ = obs_ns;
+        return {UpdateStatus::Coasting, std::nullopt};
     }
-    last_obs_ns_ = obs_ns;
-    observation_ = Observation{session_id_, epoch_, obs_ns, track_id_,
-        {target->x1, target->y1, target->x2, target->y2, target->score, target->class_id}};
+    if (ambiguous(*target, tracks, config_)) return hold(UpdateStatus::AmbiguousCrossing);
+    observe(*target, obs_ns);
     return {UpdateStatus::Ok, observation_};
+}
+
+bool SubjectSelector::rebind_track(std::uint64_t session_id, std::uint64_t epoch, std::uint64_t new_track_id,
+                                   std::uint64_t obs_ns, std::uint64_t now_ns,
+                                   const std::vector<TrackedObject>& tracks) {
+    if (session_id != session_id_ || epoch != epoch_ || state_ != SubjectState::Locked || !has_lost_since_ ||
+        obs_ns <= last_obs_ns_ || now_ns < obs_ns || now_ns - obs_ns > config_.max_observation_age_ns ||
+        now_ns < lost_since_ns_ || now_ns - lost_since_ns_ > config_.loss_grace_ns) return false;
+
+    const TrackedObject* target = nullptr;
+    for (const auto& track : tracks) {
+        if (track.track_id != new_track_id) continue;
+        if (target) return false;
+        target = &track;
+    }
+    if (!target || ambiguous(*target, tracks, config_)) return false;
+    track_id_ = new_track_id;
+    observe(*target, obs_ns);
+    return true;
 }
 
 }  // namespace pocket::tracking
