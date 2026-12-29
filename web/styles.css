@@ -416,6 +416,25 @@ input[type="checkbox"] { accent-color: var(--green); width: 14px; height: 14px; 
   box-shadow: 0 0 18px rgba(184, 242, 128, 0.16);
 }
 
+.isp-controls {
+  padding: 12px 15px 15px;
+  border-top: 1px solid var(--line);
+  background: rgba(9, 12, 16, 0.35);
+}
+.isp-controls h2 { margin: 0 0 8px; font-size: 0.86rem; }
+.isp-settings { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.isp-settings label { color: var(--ink-dim); font-size: 0.78rem; }
+.isp-settings select { margin-left: 4px; }
+.iq-readout {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(72px, 1fr));
+  gap: 5px;
+  margin: 10px 0 0;
+}
+.iq-readout div { padding: 6px 8px; border: 1px solid var(--line); border-radius: 5px; }
+.iq-readout dt { color: var(--muted); font-size: 0.68rem; }
+.iq-readout dd { margin: 3px 0 0; color: var(--amber); font-size: 0.78rem; }
+
 .media-shelf { padding: 10px 15px; border-top: 1px solid var(--line); background: rgba(9, 12, 16, 0.25); }
 .media-shelf summary, .questions summary { cursor: pointer; font-size: 0.86rem; color: var(--ink-dim); }
 .media-shelf summary:hover, .questions summary:hover { color: var(--ink); }

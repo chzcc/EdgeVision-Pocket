@@ -20,6 +20,18 @@ const mediaOptions = [
   [$("eco-toggle"), "power/eco", data => data.bpu.eco_mode],
 ];
 const pendingMediaOptions = new Set();
+const ispOptions = [
+  [$("isp-profile"), "isp/profile", "profile", "profile", "standard"],
+  [$("isp-range"), "isp/range", "range", "range_mode", "auto"],
+  [$("isp-split"), "isp/split", "enable", "split_preview", false],
+  [$("isp-face-ae"), "isp/face_ae", "enable", "face_priority_ae", true],
+];
+const profileStyle = {
+  standard: ["STANDARD", ""],
+  flat: ["FLAT", "contrast(0.86) brightness(1.10) saturate(0.87)"],
+  cinema_warm: ["CINEMA WARM", "contrast(1.08) sepia(0.15) saturate(1.05)"],
+  portrait: ["PORTRAIT", "brightness(1.04) contrast(0.96) saturate(1.04)"],
+};
 const axisLimit = (g, axis) => g?.[`${axis}_limit`] ?? (axis === "yaw" ? 65 : 35);
 const taperDegrees = 6;
 const anchorLabels = {eye_midpoint: "EYE", face_partial: "FACE", shoulder_fallback: "SHOULDER",
@@ -157,6 +169,9 @@ function syncLive(state) {
   for (const [input] of mediaOptions) {
     input.disabled = !view.online || !live || livePending || pendingMediaOptions.has(input);
   }
+  for (const [input] of ispOptions) {
+    input.disabled = !view.online || livePending || pendingMediaOptions.has(input);
+  }
   if (!live) {
     closeStream();
     $("servo-hud").hidden = $("rec-clock").hidden = true;
@@ -206,6 +221,25 @@ function syncFramingControls(data) {
   for (const [input, , enabled] of mediaOptions) {
     if (!pendingMediaOptions.has(input)) input.checked = enabled(data) === true;
   }
+}
+
+function writeIspControl(input, value) {
+  if (input.type === "checkbox") input.checked = value === true;
+  else input.value = value;
+}
+
+function showIq(data) {
+  for (const [input, , , setting, fallback] of ispOptions) {
+    if (!pendingMediaOptions.has(input)) writeIspControl(input, data.iq?.[setting] ?? fallback);
+  }
+  const iq = data.camera.fresh ? data.iq : null;
+  const casts = {warm: "偏暖", neutral: "中性", cool: "偏冷"};
+  $("iq-p50").textContent = number(iq?.luma_p50, 2);
+  $("iq-clip").textContent = number(iq?.highlight_clip_pct, 1, "%");
+  $("iq-wb").textContent = casts[iq?.wb_cast] ?? "—";
+  $("iq-ev").textContent = number(iq?.ae_ev_bias, 2, " EV");
+  $("iq-shutter").textContent = number(iq?.ae_shutter_ms, 1, " ms");
+  $("iq-gain").textContent = number(iq?.ae_gain, 2, "×");
 }
 
 function axisRanges(g) {
@@ -277,6 +311,7 @@ function showTelemetry(data, startedSeq) {
   $("view-subject").dataset.locked = subject != null && !autoPreview && !searching;
   $("view-subject").dataset.searching = searching;
   syncFramingControls(data);
+  showIq(data);
   $("sharpness").textContent = `Y 清晰度 ${number(data.sharpness.laplacian_var)}`;
   if (data.sharpness.label) $("sharpness").title = data.sharpness.label;
   const trackSelect = $("subject-track");
@@ -877,6 +912,44 @@ function eisCrop() {
   return crop && crop.w > 0 && crop.h > 0 ? crop : null;
 }
 
+function gradeMock(iq) {
+  const range = iq?.range_mode === "limited" ? "contrast(1.16)" : "";
+  const filter = [range, profileStyle[iq?.profile]?.[1]].filter(Boolean).join(" ");
+  if (!filter) return;
+  scene.save();
+  if (iq.split_preview) {
+    scene.beginPath();
+    scene.rect(rotate.checked ? 0 : width / 2, 0, width / 2, height);
+    scene.clip();
+  }
+  scene.filter = filter;
+  scene.drawImage(sceneCanvas, 0, 0, width, height);
+  scene.restore();
+}
+
+function drawColorSplit(profile) {
+  const center = width / 2;
+  const label = profileStyle[profile]?.[0] ?? "STANDARD";
+  const labels = rotate.checked ? [label, "RAW"] : ["RAW", label];
+  hud.save();
+  hud.strokeStyle = palette.ink;
+  hud.lineWidth = 1;
+  hud.beginPath();
+  hud.moveTo(center, 0);
+  hud.lineTo(center, height);
+  hud.stroke();
+  hud.font = "600 10px monospace";
+  hud.textAlign = "center";
+  labels.forEach((text, index) => {
+    const x = center + (index === 0 ? -1 : 1) * 56;
+    const labelWidth = hud.measureText(text).width + 14;
+    fill(hud, "rgba(9, 12, 16, 0.88)", x - labelWidth / 2, 12, labelWidth, 19);
+    hud.fillStyle = text === "RAW" ? palette.ink : palette.amber;
+    hud.fillText(text, x, 25);
+  });
+  hud.restore();
+}
+
 function rawToDisplay(x, y) {
   const crop = eisCrop();
   const cx = crop ? (x - crop.x) / crop.w : x;
@@ -997,6 +1070,7 @@ function drawFrame() {
       }
       mockScene();
       scene.restore();
+      gradeMock(data.iq);
     } else if (live && stream.hidden) {
       fill(scene, "#0b0f14", 0, 0, width, height);
       scene.fillStyle = palette.muted;
@@ -1088,6 +1162,9 @@ function drawFrame() {
 
       if (data.framing.anchor) drawErrorVector(data.framing.anchor, center, line);
       if (data.framing.face_points) drawFacePoints(data.framing.face_points);
+      if (data.iq?.split_preview && (view.mode === "mock" || !stream.hidden)) {
+        drawColorSplit(data.iq.profile);
+      }
     }
 
     if (dialDirty) {
@@ -1348,6 +1425,31 @@ for (const [input, path, enabled] of mediaOptions) {
       syncLive(view.live);
     }
   });
+}
+
+for (const [input, path, field, setting, fallback] of ispOptions) {
+  input.addEventListener("change", async () => {
+    pendingMediaOptions.add(input);
+    input.disabled = true;
+    try {
+      const value = input.type === "checkbox" ? input.checked : input.value;
+      await post(path, {[field]: value}, {signal: AbortSignal.timeout(900)});
+    } catch (error) {
+      writeIspControl(input, view.telemetry?.iq?.[setting] ?? fallback);
+      notice(error.message, true);
+    } finally {
+      pendingMediaOptions.delete(input);
+      syncLive(view.live);
+    }
+  });
+  if (input.type === "checkbox") {
+    input.addEventListener("keydown", event => {
+      if (event.code === "Enter" && !event.repeat) {
+        event.preventDefault();
+        input.click();
+      }
+    });
+  }
 }
 
 for (const button of directions) {

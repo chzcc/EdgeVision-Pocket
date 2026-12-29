@@ -8,6 +8,8 @@
 #include "inference/bpu_yolo_pose.hpp"
 #include "interaction/gesture_record.hpp"
 #include "media/x5_camera.hpp"
+#include "quality/color_pipeline.hpp"
+#include "quality/isp_3a.hpp"
 #include "quality/sharpness.hpp"
 #include "record/vpu_recorder.hpp"
 #include "tracking/appearance_reid.hpp"
@@ -25,7 +27,9 @@
 #include <csetjmp>
 #include <csignal>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdio>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <iomanip>
@@ -33,11 +37,16 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 #include <jpeglib.h>
 #include <jerror.h>
@@ -47,10 +56,6 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
-
-#if defined(__ARM_NEON) || defined(__aarch64__)
-#include <arm_neon.h>
-#endif
 
 namespace {
 namespace fs = std::filesystem;
@@ -365,11 +370,13 @@ public:
     JpegPublisher(const JpegPublisher&) = delete;
     JpegPublisher& operator=(const JpegPublisher&) = delete;
 
-    void publish(const std::vector<std::uint8_t>& pixels, std::uint64_t pts_ns) {
+    void publish(const std::vector<std::uint8_t>& pixels, std::uint64_t pts_ns,
+                 const quality::ColorPipeline& pipeline, int split_x) {
         if (!encoder_.mem) initialize();
-        if (!encode(pixels, pts_ns)) {
+        if (!encode(pixels, pts_ns, pipeline, split_x)) {
             initialize();
-            if (!encode(pixels, pts_ns)) throw std::runtime_error("cannot encode Studio JPEG preview");
+            if (!encode(pixels, pts_ns, pipeline, split_x))
+                throw std::runtime_error("cannot encode Studio JPEG preview");
         }
         std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(tmp_.c_str(), "wb"), &std::fclose);
         if (!file) throw std::runtime_error("cannot open Studio JPEG preview");
@@ -421,7 +428,8 @@ private:
         append_output(encoder, output.block.size() - output.free_in_buffer);
     }
 
-    bool encode(const std::vector<std::uint8_t>& pixels, std::uint64_t pts_ns) {
+    bool encode(const std::vector<std::uint8_t>& pixels, std::uint64_t pts_ns,
+                const quality::ColorPipeline& pipeline, int split_x) {
         // A libjpeg jump skips only trivial scanline and destination callback locals.
         if (setjmp(error_.recovery) != 0) {
             reset();
@@ -438,27 +446,7 @@ private:
             const auto y = encoder_.next_scanline;
             const auto* luma = pixels.data() + y * width;
             const auto* chroma = pixels.data() + width * height + y / 2 * width;
-            int x = 0;
-#if defined(__ARM_NEON) || defined(__aarch64__)
-            for (; x + 16 <= width; x += 16) {
-                const auto uv = vld2_u8(chroma + x);
-                const auto u = vzip_u8(uv.val[0], uv.val[0]);
-                const auto v = vzip_u8(uv.val[1], uv.val[1]);
-                const uint8x16x3_t ycbcr{{vld1q_u8(luma + x), vcombine_u8(u.val[0], u.val[1]),
-                                         vcombine_u8(v.val[0], v.val[1])}};
-                vst3q_u8(row_.data() + 3 * x, ycbcr);
-            }
-#endif
-            for (; x < width; x += 2) {
-                const auto u = chroma[x];
-                const auto v = chroma[x + 1];
-                row_[3 * x] = luma[x];
-                row_[3 * x + 1] = u;
-                row_[3 * x + 2] = v;
-                row_[3 * x + 3] = luma[x + 1];
-                row_[3 * x + 4] = u;
-                row_[3 * x + 5] = v;
-            }
+            pipeline.grade_scanline_ycbcr(luma, chroma, width, row_.data(), split_x);
             JSAMPROW scanline = row_.data();
             jpeg_write_scanlines(&encoder_, &scanline, 1);
         }
@@ -506,12 +494,12 @@ public:
     ~PreviewWorker() { stop(); }
 
     void submit(const std::vector<std::uint8_t>& nv12, bool eis_enabled, const eis::EisCropWindow& eis_win,
-                bool write_nv12, std::uint64_t pts_ns) {
+                bool write_nv12, std::uint64_t pts_ns, quality::ColorConfig color) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (stopping_ || failed.load()) return;
             if (has_pending_) ++drops;
-            fill(slots_[pending_slot_], nv12, eis_enabled, eis_win, write_nv12, pts_ns);
+            fill(slots_[pending_slot_], nv12, eis_enabled, eis_win, write_nv12, pts_ns, color);
             has_pending_ = true;
         }
         ready_.notify_one();
@@ -519,8 +507,9 @@ public:
 
     // Startup waits for the worker to publish before emitting ready telemetry.
     void publish_sync(const std::vector<std::uint8_t>& nv12, bool eis_enabled,
-                      const eis::EisCropWindow& eis_win, bool write_nv12, std::uint64_t pts_ns) {
-        submit(nv12, eis_enabled, eis_win, write_nv12, pts_ns);
+                      const eis::EisCropWindow& eis_win, bool write_nv12, std::uint64_t pts_ns,
+                      quality::ColorConfig color) {
+        submit(nv12, eis_enabled, eis_win, write_nv12, pts_ns, color);
         std::unique_lock<std::mutex> lock(mutex_);
         ready_.wait(lock, [this] { return published.load() || failed.load() || stopping_; });
         if (!published.load()) throw std::runtime_error("cannot publish initial Studio preview");
@@ -541,25 +530,28 @@ public:
     std::atomic<std::uint64_t> published_jpeg_pts_ns{0};
 
 private:
-    struct PreviewSlot {
+    struct PreviewJob {
         std::vector<std::uint8_t> nv12 = std::vector<std::uint8_t>(inference::yolo_frame_bytes);
         std::vector<std::uint8_t> stabilized = std::vector<std::uint8_t>(inference::yolo_frame_bytes);
         bool eis_enabled = false;
         eis::EisCropWindow eis_win{};
         std::uint64_t frame_pts_ns = 0;
         bool write_nv12 = false;
+        quality::ColorConfig color{};
     };
 
-    static void fill(PreviewSlot& slot, const std::vector<std::uint8_t>& nv12, bool eis_enabled,
-                     const eis::EisCropWindow& eis_win, bool write_nv12, std::uint64_t pts_ns) {
+    static void fill(PreviewJob& slot, const std::vector<std::uint8_t>& nv12, bool eis_enabled,
+                     const eis::EisCropWindow& eis_win, bool write_nv12, std::uint64_t pts_ns,
+                     quality::ColorConfig color) {
         std::copy_n(nv12.data(), slot.nv12.size(), slot.nv12.data());
         slot.eis_enabled = eis_enabled;
         slot.eis_win = eis_win;
         slot.write_nv12 = write_nv12;
         slot.frame_pts_ns = pts_ns;
+        slot.color = color;
     }
 
-    void publish(PreviewSlot& slot) {
+    void publish(PreviewJob& slot) {
         if (slot.write_nv12) {
             const int fd = open(nv12_tmp_.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
             if (fd < 0) throw std::runtime_error("cannot open Studio NV12 preview");
@@ -577,7 +569,12 @@ private:
         }
         const bool stabilized = slot.eis_enabled && slot.eis_win.w > 0 &&
             eis_.crop_and_resize_nv12(slot.nv12.data(), width, height, slot.eis_win, slot.stabilized.data());
-        jpeg_.publish(stabilized ? slot.stabilized : slot.nv12, slot.frame_pts_ns);
+        if (!(slot.color == color_config_)) {
+            color_pipeline_ = quality::ColorPipeline(slot.color);
+            color_config_ = slot.color;
+        }
+        jpeg_.publish(stabilized ? slot.stabilized : slot.nv12, slot.frame_pts_ns, color_pipeline_,
+                      slot.color.split_preview ? width / 2 : -1);
     }
 
     void run() {
@@ -611,10 +608,12 @@ private:
     }
 
     JpegPublisher jpeg_;
+    quality::ColorConfig color_config_{};
+    quality::ColorPipeline color_pipeline_{};
     static_assert(!eis::EisStabilizer::feeds_back_to_gimbal);
     eis::EisStabilizer eis_;
     const fs::path nv12_tmp_, nv12_destination_;
-    std::array<PreviewSlot, 2> slots_{};
+    std::array<PreviewJob, 2> slots_{};
     std::mutex mutex_;
     std::condition_variable ready_;
     bool stopping_{false};
@@ -635,7 +634,7 @@ Fields parse(const std::string& line) {
         input >> std::ws;
         if (input.peek() != '"' || !(input >> std::quoted(key) >> next) || next != ':') return {};
         input >> std::ws;
-        if (key == "cmd" || key == "preset") {
+        if (key == "cmd" || key == "preset" || key == "profile" || key == "range") {
             if (input.peek() != '"' || !(input >> std::quoted(value))) return {};
             if (std::any_of(value.begin(), value.end(), [](unsigned char ch) {
                 return !(std::isalnum(ch) || ch == '_');
@@ -731,7 +730,7 @@ public:
         : opts_(opts), capture_(capture), recorder_(recorder), detector_(detector), pose_detector_(pose_detector),
           preview_worker_(opts.runtime), legacy_rotation_(detector ? inference::yolo_frame_bytes : 0) {
         selector_.reset_session(session_);
-        telemetry_buf_.reserve(4096);
+        telemetry_buf_.reserve(4864);
         if (pose_detector_) {
             pose_detections_.reserve(32);
             pose_boxes_.reserve(32);
@@ -796,6 +795,22 @@ public:
             }
             else if (cmd == "select") select_subject(fields);
             else if (cmd == "set_framing") set_framing(fields.at("preset"));
+            else if (cmd == "set_color_profile") {
+                const auto profile = quality::parse_color_profile(fields.at("profile"));
+                if (!profile) throw std::invalid_argument("invalid color profile");
+                color_profile_ = *profile;
+                update_record_color();
+            } else if (cmd == "set_color_range") {
+                const auto range = quality::parse_color_range_mode(fields.at("range"));
+                if (!range) throw std::invalid_argument("invalid color range");
+                color_range_mode_ = *range;
+                update_record_color();
+            } else if (cmd == "set_split_preview" || cmd == "set_ae_face_priority") {
+                const auto& enable = fields.at("enable");
+                if (enable != "0" && enable != "1") throw std::invalid_argument("expected 0 or 1");
+                if (cmd == "set_split_preview") split_preview_ = enable == "1";
+                else face_priority_ae_ = enable == "1";
+            }
             else if (cmd == "set_auto_lock" || cmd == "set_eis" || cmd == "set_eco_mode" ||
                      cmd == "set_gesture_record") {
                 const auto enable = integer(fields.at("enable"));
@@ -848,8 +863,10 @@ public:
                 roi = {x, y, static_cast<int>(box.x2) - x, static_cast<int>(box.y2) - y};
             }
             sharpness_ = quality::SharpnessEvaluator::evaluate_y_plane(frame_->nv12.data(), width, height, width, roi);
+            update_iq();
             if (first_publish) {
-                preview_worker_.publish_sync(frame_->nv12, eis_enabled_, eis_win_, opts_.write_nv12, frame_->pts_ns);
+                preview_worker_.publish_sync(frame_->nv12, eis_enabled_, eis_win_, opts_.write_nv12,
+                                             frame_->pts_ns, color_config());
             }
         }
         const auto elapsed = now - previous_ns_;
@@ -907,7 +924,9 @@ public:
             << ",\"tenengrad_mean\":" << sharpness_.tenengrad_mean << ",\"contrast_std\":" << sharpness_.contrast_std
             << ",\"label\":";
         out.quoted(sharpness_label());
-        out << "},\"record\":{\"active\":" << recording_ << ",\"encoded\":" << record_stats_.encoded
+        out << '}';
+        iq_json(out);
+        out << ",\"record\":{\"active\":" << recording_ << ",\"encoded\":" << record_stats_.encoded
             << ",\"error\":";
         out.quoted(record_stats_.error);
         out << "}}";
@@ -916,7 +935,8 @@ public:
         std::cout.flush();
         if (should_publish) {
             if (!first_publish) {
-                preview_worker_.submit(frame_->nv12, eis_enabled_, eis_win_, opts_.write_nv12, frame_->pts_ns);
+                preview_worker_.submit(frame_->nv12, eis_enabled_, eis_win_, opts_.write_nv12,
+                                       frame_->pts_ns, color_config());
             }
             published_ = frame_->pts_ns;
             last_preview_ns_ = now;
@@ -952,6 +972,86 @@ public:
     bool quitting = false;
 
 private:
+    quality::ColorConfig color_config() const {
+        auto range = quality::ColorRange::Unknown;
+        switch (color_range_mode_) {
+            case quality::ColorRangeMode::Auto: break;
+            case quality::ColorRangeMode::Limited: range = quality::ColorRange::Limited; break;
+            case quality::ColorRangeMode::Full: range = quality::ColorRange::Full; break;
+        }
+        quality::ColorConfig config;
+        config.profile = color_profile_;
+        config.input = {quality::ColorMatrix::Bt601, range};
+        config.output = {quality::ColorMatrix::Bt601, quality::ColorRange::Full};
+        config.split_preview = split_preview_;
+        return config;
+    }
+
+    void update_record_color() {
+        auto config = color_config();
+        config.split_preview = false;
+        recorder_.set_color_config(config);
+    }
+
+    static std::optional<quality::Rect> face_roi_in_isp(const composition::PoseKeypoints& upright) {
+        float min_x = width, min_y = height, max_x = 0, max_y = 0;
+        int count = 0;
+        for (const auto* point : {&upright.left_eye, &upright.right_eye, &upright.nose,
+                                  &upright.left_ear, &upright.right_ear}) {
+            if (!std::isfinite(point->score) || point->score < anchor_config().min_face_score ||
+                !std::isfinite(point->x) || !std::isfinite(point->y) ||
+                point->x < 0 || point->x > width || point->y < 0 || point->y > height) continue;
+            min_x = std::min(min_x, width - point->x);
+            min_y = std::min(min_y, height - point->y);
+            max_x = std::max(max_x, width - point->x);
+            max_y = std::max(max_y, height - point->y);
+            ++count;
+        }
+        if (count < 2) return std::nullopt;
+        const float padding = std::max(6.0f, 0.35f * (max_x - min_x));
+        const int x = static_cast<int>(std::floor(min_x - padding));
+        const int y = static_cast<int>(std::floor(min_y - padding));
+        return quality::Rect{x, y, static_cast<int>(std::ceil(max_x + padding)) - x,
+                            static_cast<int>(std::ceil(max_y + padding)) - y};
+    }
+
+    void update_iq() {
+        const auto subject = selector_.current_observation();
+        float motion = eis_motion_px_s_;
+        if (subject && iq_subject_ && subject->epoch == iq_subject_->epoch &&
+            subject->track_id == iq_subject_->track_id && subject->obs_ns > iq_subject_->obs_ns) {
+            const auto& a = iq_subject_->box;
+            const auto& b = subject->box;
+            const double delta = std::hypot((b.x1 + b.x2 - a.x1 - a.x2) / 2,
+                                            (b.y1 + b.y2 - a.y1 - a.y2) / 2);
+            motion = std::max(motion, static_cast<float>(delta * 1e9 / (subject->obs_ns - iq_subject_->obs_ns)));
+        }
+        iq_subject_ = subject;
+        const bool locked = subject && subject->obs_ns == frame_->pts_ns &&
+                            selector_.state() == tracking::SubjectState::Locked;
+        iq_metrics_ = isp_3a_.analyze(frame_->nv12.data(), width, height, width,
+                                     locked ? face_roi_ : std::nullopt, motion, color_config().input,
+                                     face_priority_ae_);
+    }
+
+    void iq_json(TelemetryWriter& out) const {
+        out << ",\"iq\":{\"profile\":";
+        out.quoted(quality::color_profile_name(color_profile_));
+        out << ",\"range_mode\":";
+        out.quoted(quality::color_range_mode_name(color_range_mode_));
+        out << ",\"split_preview\":" << split_preview_ << ",\"face_priority_ae\":" << face_priority_ae_
+            << ",\"luma_p10\":" << iq_metrics_.luma_p10 << ",\"luma_p50\":" << iq_metrics_.luma_p50
+            << ",\"luma_p90\":" << iq_metrics_.luma_p90
+            << ",\"highlight_clip_pct\":" << iq_metrics_.highlight_clip_pct
+            << ",\"shadow_clip_pct\":" << iq_metrics_.shadow_clip_pct
+            << ",\"face_luma\":" << iq_metrics_.face_luma
+            << ",\"wb_cb_err\":" << iq_metrics_.wb_cb_err << ",\"wb_cr_err\":" << iq_metrics_.wb_cr_err
+            << ",\"wb_cast\":";
+        out.quoted(iq_metrics_.wb_cast);
+        out << ",\"ae_ev_bias\":" << iq_metrics_.ae_ev_bias << ",\"ae_shutter_ms\":" << iq_metrics_.ae_shutter_ms
+            << ",\"ae_gain\":" << iq_metrics_.ae_gain << '}';
+    }
+
     void mark_activity(std::uint64_t now) {
         last_activity_ns_ = now;
         eco_active_ = false;
@@ -993,6 +1093,7 @@ private:
         prev_eis_frame_.reset();
         eis_ = eis::EisStabilizer{};
         eis_motion_ = {};
+        eis_motion_px_s_ = 0;
         eis_win_ = {};
         has_prev_eis_box_ = false;
     }
@@ -1018,6 +1119,9 @@ private:
             }
             eis_motion_ = eis_.estimate_background_shift(prev_eis_frame_->nv12.data(), frame_->nv12.data(),
                                                          width, height, width, exclude);
+            eis_motion_px_s_ = eis_motion_.valid && frame_->pts_ns > prev_eis_frame_->pts_ns
+                ? static_cast<float>(std::hypot(eis_motion_.dx_px, eis_motion_.dy_px) * 1e9 /
+                                     (frame_->pts_ns - prev_eis_frame_->pts_ns)) : 0.0f;
             eis_win_ = eis_.update(eis_motion_, width, height);
         }
         has_prev_eis_box_ = observation.has_value();
@@ -1097,6 +1201,7 @@ private:
             inference::detail::rotate_box_180(upright_box_);
             // The upper edge of a portrait is the lower edge of the raw ISP frame.
             anchor_result_ = anchor_.update(upright_pose, upright_box_, frame_->pts_ns);
+            face_roi_ = best ? face_roi_in_isp(upright_pose) : std::nullopt;
         } else {
             clear_framing();
         }
@@ -1169,6 +1274,7 @@ private:
         anchor_.reset();
         anchor_result_ = {};
         has_face_points_ = false;
+        face_roi_.reset();
         upright_box_ = {};
         reference_ = composition::preset_reference_px(preset_, width, height);
     }
@@ -1263,6 +1369,14 @@ private:
     control::ServoOutput servo_output_{};
     const char* servo_status_ = "idle";
     quality::SharpnessMetrics sharpness_{};
+    quality::Isp3AEngine isp_3a_{};
+    quality::Isp3AMetrics iq_metrics_{};
+    std::optional<quality::Rect> face_roi_;
+    std::optional<tracking::Observation> iq_subject_;
+    quality::ColorProfile color_profile_ = quality::ColorProfile::Standard;
+    quality::ColorRangeMode color_range_mode_ = quality::ColorRangeMode::Auto;
+    bool split_preview_ = false;
+    bool face_priority_ae_ = true;
     std::string telemetry_buf_;
     std::vector<tracking::TrackedObject> tracks_;
     std::vector<inference::PoseDetection> pose_detections_;
@@ -1281,6 +1395,7 @@ private:
     static_assert(!eis::EisStabilizer::feeds_back_to_gimbal);
     eis::EisStabilizer eis_;
     eis::EisMotion eis_motion_{};
+    float eis_motion_px_s_ = 0;
     eis::EisCropWindow eis_win_{};
     bool eis_enabled_ = false;
     bool has_prev_eis_box_ = false;

@@ -47,6 +47,8 @@ class StudioServerTest(unittest.TestCase):
         self.studio.auto_lock = False
         self.studio.eis_enabled = self.studio.gesture_record_enabled = False
         self.studio.eco_mode = True
+        self.studio.iq_settings.update(profile="standard", range_mode="auto",
+                                       split_preview=False, face_priority_ae=True)
         self.studio.gimbal.set_follow_profile("standard")
 
     def request(self, path, body=None, headers=None):
@@ -87,6 +89,43 @@ class StudioServerTest(unittest.TestCase):
         for path, kind in (("/styles.css", "text/css"), ("/app.js", "text/javascript")):
             self.assertEqual(self.request(path)[:2], (200, kind))
         self.assertEqual(self.request("/server.py")[0], 404)
+
+    def test_isp_controls_and_mock_iq(self):
+        settings = (
+            ("profile", {"profile": "cinema_warm"}, {"profile": "cinema_warm"}),
+            ("range", {"range": "limited"}, {"range_mode": "limited"}),
+            ("split", {"enable": True}, {"split_preview": True}),
+            ("face_ae", {"enable": False}, {"face_priority_ae": False}),
+        )
+        for path, body, expected in settings:
+            with self.subTest(path=path):
+                self.assertEqual(self.request("/api/isp/" + path, body), (200, "application/json", expected))
+        code, _, telemetry = self.request("/api/telemetry")
+        self.assertEqual(code, 200)
+        iq = telemetry["iq"]
+        for _, _, expected in settings:
+            self.assertEqual({key: iq[key] for key in expected}, expected)
+        self.assertLess(iq["luma_p10"], iq["luma_p50"])
+        self.assertLess(iq["luma_p50"], iq["luma_p90"])
+        self.assertIn(iq["wb_cast"], {"warm", "neutral", "cool"})
+        for field in ("highlight_clip_pct", "shadow_clip_pct", "face_luma", "wb_cb_err", "wb_cr_err",
+                      "ae_ev_bias", "ae_shutter_ms", "ae_gain"):
+            self.assertIsInstance(iq[field], (int, float))
+
+    def test_isp_controls_reject_invalid_payloads(self):
+        for path, body in (("profile", {"profile": "dlog"}), ("profile", {"profile": ["flat"]}),
+                           ("range", {"range": "bt709"}), ("range", {"range": True}),
+                           ("split", {"enable": 1}), ("face_ae", {"enable": "false"}),
+                           ("split", {"enable": True, "extra": False}), ("face_ae", {})):
+            with self.subTest(path=path, body=body):
+                self.assertEqual(self.request("/api/isp/" + path, body)[0], 400)
+        request = Request(self.url + "/api/isp/split", data=b'{"enable":false,"enable":true}',
+                          headers={"Content-Type": "application/json"})
+        with self.assertRaises(HTTPError) as error:
+            urlopen(request, timeout=3)
+        self.assertEqual(error.exception.code, 400)
+        error.exception.close()
+        self.assertFalse(self.studio.telemetry()["iq"]["split_preview"])
 
     def test_status_and_telemetry(self):
         code, _, status = self.request("/api/status")
@@ -375,6 +414,36 @@ class StudioServerTest(unittest.TestCase):
 
 
 class StudioLifecycleTest(unittest.TestCase):
+    def test_x5_isp_settings_sync_on_start_and_appear_in_telemetry(self):
+        with tempfile.TemporaryDirectory() as directory, patch("web.server.SerialPort") as serial, \
+                patch("web.server.Bridge") as bridge:
+            studio = Studio(mode="x5", no_gimbal=True, standby=True, start_worker=False,
+                            record_dir=Path(directory))
+            self.addCleanup(studio.close)
+            media = bridge.return_value
+            media.connected.return_value = True
+            media.wait.return_value = {"recording": False}
+            for setting, body in (("profile", {"profile": "portrait"}), ("range", {"range": "full"}),
+                                  ("split", {"enable": True}), ("face_ae", {"enable": False})):
+                studio.post("/api/isp/" + setting, body, time.perf_counter_ns())
+            media.send.assert_not_called()
+            studio.start_live()
+            media.send.assert_has_calls([call("set_color_profile", {"profile": "portrait"}, reply=False),
+                                         call("set_color_range", {"range": "full"}, reply=False),
+                                         call("set_split_preview", {"enable": 1}, reply=False),
+                                         call("set_ae_face_priority", {"enable": 0}, reply=False)])
+            studio.post("/api/isp/range", {"range": "limited"}, time.perf_counter_ns())
+            media.send.assert_called_with("set_color_range", {"range": "limited"}, reply=False)
+            media.latest = {"camera": {"fresh": True, "frame_pts_ns": time.perf_counter_ns()},
+                            "iq": {"profile": "portrait", "range_mode": "limited", "luma_p50": 0.55,
+                                   "split_preview": True, "face_priority_ae": False, "ae_shutter_ms": 10.0}}
+            iq = studio.telemetry()["iq"]
+            for key, value in media.latest["iq"].items():
+                self.assertEqual(iq[key], value)
+            serial.assert_not_called()
+            bridge_src = (Path(__file__).resolve().parents[1] / "src/app/studio_bridge.cpp").read_text(encoding="utf-8")
+            self.assertIn('key == "profile" || key == "range"', bridge_src)
+
     def test_x5_no_gimbal_disables_motion_in_standby_and_live(self):
         with tempfile.TemporaryDirectory() as directory, patch("web.server.SerialPort") as serial, \
                 patch("web.server.Bridge") as bridge_type:
@@ -410,6 +479,8 @@ class StudioLifecycleTest(unittest.TestCase):
                     worker.join()
                     studio.close()
             serial.assert_not_called()
+            bridge_src = (Path(__file__).resolve().parents[1] / "src/app/studio_bridge.cpp").read_text(encoding="utf-8")
+            self.assertIn('key == "profile" || key == "range"', bridge_src)
             bridge_type.assert_called_once()
         mock = Studio(mode="mock", no_gimbal=True, start_worker=False)
         self.addCleanup(mock.close)

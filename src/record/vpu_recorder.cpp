@@ -1,5 +1,7 @@
 #include "record/vpu_recorder.hpp"
 
+#include "quality/color_pipeline.hpp"
+
 #include <hb_media_codec.h>
 
 #include <algorithm>
@@ -7,8 +9,8 @@
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
-#include <cstring>
 #include <fcntl.h>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <unistd.h>
@@ -60,14 +62,27 @@ public:
         started_ = true;
     }
 
-    std::size_t write(const Frame& frame, std::uint64_t pts_us, std::FILE* video) {
+    std::size_t write(const Frame& frame, std::uint64_t pts_us, std::FILE* video,
+                      std::mutex& config_mutex, const quality::ColorConfig& config) {
+        quality::ColorConfig snapshot;
+        {
+            std::lock_guard<std::mutex> lock(config_mutex);
+            snapshot = config;
+        }
+        if (!(snapshot == color_config_)) {
+            color_pipeline_ = quality::ColorPipeline(snapshot);
+            color_config_ = snapshot;
+        }
         media_codec_buffer_t input{};
         check_codec("VPU dequeue input", hb_mm_mc_dequeue_input_buffer(&context_, &input, codec_timeout_ms));
         if (!input.vframe_buf.vir_ptr[0] || !input.vframe_buf.vir_ptr[1]) {
             throw std::runtime_error("VPU input is missing an NV12 plane");
         }
-        std::memcpy(input.vframe_buf.vir_ptr[0], frame.nv12.data(), luma_bytes);
-        std::memcpy(input.vframe_buf.vir_ptr[1], frame.nv12.data() + luma_bytes, record_bytes - luma_bytes);
+        color_pipeline_.grade_nv12_planes(frame.nv12.data(), frame.nv12.data() + luma_bytes,
+                                          record_width, record_height, record_width,
+                                          reinterpret_cast<std::uint8_t*>(input.vframe_buf.vir_ptr[0]),
+                                          reinterpret_cast<std::uint8_t*>(input.vframe_buf.vir_ptr[1]),
+                                          record_width);
         input.vframe_buf.pts = pts_us;
         check_codec("VPU queue input", hb_mm_mc_queue_input_buffer(&context_, &input, codec_timeout_ms));
 
@@ -97,6 +112,8 @@ public:
     }
 
 private:
+    quality::ColorConfig color_config_{};
+    quality::ColorPipeline color_pipeline_{};
     media_codec_context_t context_{};
     bool initialized_ = false;
     bool started_ = false;
@@ -130,8 +147,8 @@ bool write_ppm(std::FILE* file, const Frame& frame) {
 }
 
 struct VpuRecorder::Session {
-    Session(const std::filesystem::path& output, VpuOptions settings)
-        : stem(output), options(settings), queue(settings.queue_capacity) {}
+    Session(const std::filesystem::path& output, VpuOptions settings, VpuRecorder& recorder)
+        : stem(output), options(settings), queue(settings.queue_capacity), owner(recorder) {}
 
     bool space_available() {
         const auto dir = stem.has_parent_path() ? stem.parent_path() : std::filesystem::path(".");
@@ -171,7 +188,8 @@ struct VpuRecorder::Session {
                 if (!stats.encoded) first_ns = frame->pts_ns;
                 const auto pts_us = (frame->pts_ns - first_ns) / 1000;
                 if (stats.encoded && pts_us <= last_pts_us) throw std::runtime_error("VPU PTS regressed");
-                const auto bytes = encoder.write(*frame, pts_us, video.get());
+                const auto bytes = encoder.write(*frame, pts_us, video.get(), owner.color_mutex_,
+                                                 owner.color_config_);
                 if (std::fprintf(pts.get(), "%" PRIu32 ",%" PRIu64 ",%" PRIu64 ",%zu\n",
                                  frame->id, frame->pts_ns, pts_us, bytes) < 0) {
                     throw std::runtime_error("write VPU PTS audit failed");
@@ -199,6 +217,7 @@ struct VpuRecorder::Session {
     const VpuOptions options;
     const Clock::time_point started = Clock::now();
     BoundedRecordQueue queue;
+    VpuRecorder& owner;
     VpuStats stats;
     std::thread worker;
 };
@@ -209,9 +228,14 @@ VpuRecorder::~VpuRecorder() { stop(); }
 
 void VpuRecorder::start(const std::filesystem::path& stem, VpuOptions options) {
     if (std::atomic_load(&session_)) throw std::logic_error("recording is already active");
-    auto session = std::make_shared<Session>(stem, options);
+    auto session = std::make_shared<Session>(stem, options, *this);
     session->worker = std::thread([session] { session->run(); });
     std::atomic_store(&session_, std::move(session));
+}
+
+void VpuRecorder::set_color_config(quality::ColorConfig config) {
+    std::lock_guard<std::mutex> lock(color_mutex_);
+    color_config_ = config;
 }
 
 bool VpuRecorder::offer(const FramePtr& frame) {

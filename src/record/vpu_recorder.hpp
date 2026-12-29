@@ -1,8 +1,13 @@
 #pragma once
 
+#include "quality/color_spec.hpp"
 #include "record/record_policy.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <string>
 
 namespace pocket::record {
@@ -38,9 +43,12 @@ public:
     void start(const std::filesystem::path& stem, VpuOptions options);
     bool offer(const FramePtr& frame);
     VpuStats stop();
+    void set_color_config(quality::ColorConfig config);
 
 private:
     struct Session;
+    std::mutex color_mutex_;
+    quality::ColorConfig color_config_{};
     std::shared_ptr<Session> session_;
 };
 

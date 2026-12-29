@@ -81,6 +81,32 @@
             <label class="toggle"><input type="checkbox" id="gesture-toggle" disabled> 手势录控</label>
             <label class="toggle"><input type="checkbox" id="eco-toggle" checked disabled> 空闲节能 10Hz</label>
           </div>
+          <section class="isp-controls" aria-labelledby="isp-title">
+            <h2 id="isp-title">ISP 色彩与画质</h2>
+            <div class="isp-settings">
+              <label>色彩 <select id="isp-profile" disabled>
+                <option value="standard">Standard</option>
+                <option value="flat">Flat</option>
+                <option value="cinema_warm">Cinema Warm</option>
+                <option value="portrait">Portrait</option>
+              </select></label>
+              <label>范围 <select id="isp-range" disabled>
+                <option value="auto">Auto</option>
+                <option value="limited">Limited → Full</option>
+                <option value="full">Full</option>
+              </select></label>
+              <label class="toggle"><input type="checkbox" id="isp-split" disabled> A/B 分屏对比</label>
+              <label class="toggle"><input type="checkbox" id="isp-face-ae" checked disabled> 人脸优先 AE</label>
+            </div>
+            <dl class="iq-readout">
+              <div><dt>P50</dt><dd id="iq-p50">—</dd></div>
+              <div><dt>高光截断%</dt><dd id="iq-clip">—</dd></div>
+              <div><dt>WB 偏色</dt><dd id="iq-wb">—</dd></div>
+              <div><dt>EV</dt><dd id="iq-ev">—</dd></div>
+              <div><dt>快门</dt><dd id="iq-shutter">—</dd></div>
+              <div><dt>增益</dt><dd id="iq-gain">—</dd></div>
+            </dl>
+          </section>
           <section id="filmstrip" class="media-shelf" aria-labelledby="filmstrip-title" hidden>
             <h2 id="filmstrip-title">最近抓拍</h2>
             <div id="snapshots" class="filmstrip"></div>

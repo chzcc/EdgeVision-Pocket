@@ -49,6 +49,14 @@
 
 > **可选扩展（原 P8）**：光学 AF（须先证电动马达）、EIS（须先证高帧率原始 IMU）、手势录像与学习站，在 Stage D 后按求职目标择一推进。
 
+## Stage G 嵌入式影像与客观画质
+
+| 工单 | 交付 | 状态 |
+|---|---|---|
+| [G1](workorders/G1_ISP_COLOR_3A_AND_IQ_LAB.md) | NV12 色彩配置、软件 3A 建议、ΔE2000 评估、ISP 后端控制契约、JPEG/VPU 集成与 Studio A/B | 已离线实现，待 X5 GCC 11.2.0 原生构建、CTest 与基准复验 |
+| G2 | X5 硬件 ISP 能力、3A 参数读回与编码 VUI 探测 | 待上电后验证 |
+| G3 | ColorChecker 同场景 A/B，比较预览和录像并记录 ΔE2000 | 待采样与评估 |
+
 ## 与 EdgeVision-RK 的技术演进与分工
 
 | 分类 | 内容 |

@@ -3,7 +3,10 @@
 #include "focus/af_controller.hpp"
 #include "inference/yolo_pose_postprocess.hpp"
 #include "interaction/gesture_record.hpp"
+#include "quality/color_pipeline.hpp"
 #include "quality/focus_bench.hpp"
+#include "quality/iq_evaluator.hpp"
+#include "quality/isp_3a.hpp"
 #include "quality/sharpness.hpp"
 #include "stabilization/horizon_estimator.hpp"
 #include "tracking/appearance_reid.hpp"
@@ -13,6 +16,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -30,17 +34,18 @@ namespace {
 namespace fs = std::filesystem;
 using namespace pocket;
 constexpr auto usage = "Usage: pocket_p_bench --out <DIR> [--p4-step] [--p4-ab] [--p6-horizon]"
-                       " [--p7-focus] [--p8-af] [--p8-eis] [--p8-gesture] [--perf-modules] [--all]\n";
+                       " [--p7-focus] [--p8-af] [--p8-eis] [--p8-gesture] [--perf-modules] [--isp-bench] [--all]\n";
 
 struct Options {
     fs::path out;
     bool step{}, ab{}, horizon{}, focus{};
     bool p8_af{}, p8_eis{}, p8_gesture{};
     bool perf_modules{};
+    bool isp_bench{};
 
     bool extensions_selected() const { return p8_af || p8_eis || p8_gesture; }
     void select_all() {
-        step = ab = horizon = focus = p8_af = p8_eis = p8_gesture = perf_modules = true;
+        step = ab = horizon = focus = p8_af = p8_eis = p8_gesture = perf_modules = isp_bench = true;
     }
 };
 
@@ -69,6 +74,8 @@ Options parse_options(int argc, char** argv) {
             options.p8_gesture = true;
         } else if (arg == "--perf-modules") {
             options.perf_modules = true;
+        } else if (arg == "--isp-bench") {
+            options.isp_bench = true;
         } else if (arg == "--all") {
             options.select_all();
         } else {
@@ -77,7 +84,7 @@ Options parse_options(int argc, char** argv) {
     }
     if (options.out.empty()) throw std::invalid_argument("--out is required");
     if (!(options.step || options.ab || options.horizon || options.focus || options.extensions_selected() ||
-          options.perf_modules))
+          options.perf_modules || options.isp_bench))
         options.select_all();
     return options;
 }
@@ -367,6 +374,26 @@ PerfResult perf_appearance() {
     });
 }
 
+template <std::size_t N>
+bool report_modules(std::ostream& summary, const fs::path& out, const std::string& group,
+                    const std::array<std::pair<const char*, PerfResult>, N>& modules) {
+    std::ostringstream json;
+    json.imbue(std::locale::classic());
+    json << std::boolalpha << "{\n";
+    bool passed = true;
+    for (const auto& [name, result] : modules) {
+        json << "    \"" << name << "\": {\"iterations\": " << perf_iterations
+             << ", \"p50_us\": " << result.p50_us << ", \"p95_us\": " << result.p95_us
+             << ", \"max_us\": " << result.max_us << ", \"passed\": " << result.passed << "},\n";
+        passed = result.passed && passed;
+    }
+    json << "    \"passed\": " << passed << "\n  }";
+    const auto contents = json.str();
+    write_report(out / (group + ".json"), contents + '\n');
+    summary << "  \"" << group << "\": " << contents << ",\n";
+    return passed;
+}
+
 bool report_perf_modules(std::ostream& summary, const fs::path& out) {
     const auto frame = perf_image(perf_y_bytes * 3 / 2);
     const auto sharpness = measure([&] {
@@ -383,21 +410,56 @@ bool report_perf_modules(std::ostream& summary, const fs::path& out) {
         {"appearance_reid", perf_appearance()},
         {"sharpness_y_plane", sharpness},
     }};
-    std::ostringstream json;
-    json.imbue(std::locale::classic());
-    json << std::boolalpha << "{\n";
-    bool passed = true;
-    for (const auto& [name, result] : modules) {
-        json << "    \"" << name << "\": {\"iterations\": " << perf_iterations
-             << ", \"p50_us\": " << result.p50_us << ", \"p95_us\": " << result.p95_us
-             << ", \"max_us\": " << result.max_us << ", \"passed\": " << result.passed << "},\n";
-        passed = result.passed && passed;
-    }
-    json << "    \"passed\": " << passed << "\n  }";
-    const auto contents = json.str();
-    write_report(out / "perf_modules.json", contents + '\n');
-    summary << "  \"perf_modules\": " << contents << ",\n";
-    return passed;
+    return report_modules(summary, out, "perf_modules", modules);
+}
+
+bool report_isp_bench(std::ostream& summary, const fs::path& out) {
+    using namespace quality;
+    const ColorSpec limited{ColorMatrix::Bt601, ColorRange::Limited};
+    const ColorSpec full{ColorMatrix::Bt601, ColorRange::Full};
+    const ColorPipeline cinema({ColorProfile::CinemaWarm, limited, full});
+    const ColorPipeline portrait({ColorProfile::Portrait, limited, full});
+    const auto preview = perf_image(perf_y_bytes * 3 / 2);
+    std::array<std::uint8_t, perf_width * 3> scanline{};
+    const auto jpeg_rows = measure([&] {
+        bool passed = true;
+        for (int y = 0; y < perf_height; ++y) {
+            const auto* luma = preview.data() + y * perf_width;
+            const auto* chroma = preview.data() + perf_y_bytes + y / 2 * perf_width;
+            cinema.grade_scanline_ycbcr(luma, chroma, perf_width, scanline.data());
+            passed = passed && scanline[0] <= 244;
+        }
+        return passed;
+    });
+
+    constexpr int video_width = 1920, video_height = 1080;
+    constexpr int video_y_bytes = video_width * video_height;
+    auto video = perf_image(video_y_bytes * 3 / 2);
+    video[video.size() - 2] = 128;
+    video.back() = 128;
+    std::vector<std::uint8_t> graded(video.size());
+    const auto nv12 = measure([&] {
+        portrait.grade_nv12_planes(video.data(), video.data() + video_y_bytes, video_width, video_height,
+                                   video_width, graded.data(), graded.data() + video_y_bytes, video_width);
+        return graded.front() <= 247 && graded.back() == 130;
+    });
+    Isp3AEngine isp;
+    const auto advisor = measure([&] {
+        const auto metrics = isp.analyze(preview.data(), perf_width, perf_height, perf_width,
+                                         Rect{260, 80, 120, 110}, 0, limited);
+        return metrics.has_face_roi && metrics.luma_p10 <= metrics.luma_p50 &&
+               metrics.luma_p50 <= metrics.luma_p90 && std::isfinite(metrics.ae_ev_bias) &&
+               metrics.ae_shutter_ms > 0;
+    });
+    const auto delta_e = measure([] {
+        const auto value = delta_e_2000({50, 2.6772, -79.7751}, {50, 0, -82.7485});
+        return std::abs(value - 2.0425) < 1e-4;
+    });
+    const std::array<std::pair<const char*, PerfResult>, 4> modules{{
+        {"grade_scanline_ycbcr_640x360", jpeg_rows}, {"grade_nv12_planes_1920x1080", nv12},
+        {"isp_3a_640x360", advisor}, {"delta_e_2000", delta_e},
+    }};
+    return report_modules(summary, out, "isp_bench", modules);
 }
 
 }  // namespace
@@ -419,6 +481,7 @@ int main(int argc, char** argv) {
         if (options.horizon) passed = report_horizon(json, options.out) && passed;
         if (options.focus) passed = report_focus(json, options.out) && passed;
         if (options.perf_modules) passed = report_perf_modules(json, options.out) && passed;
+        if (options.isp_bench) passed = report_isp_bench(json, options.out) && passed;
         if (options.extensions_selected()) {
             std::ostringstream p8;
             p8.imbue(std::locale::classic());

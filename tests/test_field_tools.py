@@ -1,6 +1,8 @@
 import csv
+from contextlib import redirect_stderr
 import io
 import json
+import stat
 import subprocess
 import sys
 import tempfile
@@ -10,7 +12,7 @@ from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from scripts.field import batch_p3_eval, bench_eco_and_pose, stitch_panorama
+from scripts.field import batch_p3_eval, bench_eco_and_pose, iq_eval, stitch_panorama
 
 
 FIELD_SCRIPTS = Path(__file__).resolve().parents[1] / "scripts" / "field"
@@ -54,6 +56,93 @@ class FieldToolsTest(unittest.TestCase):
 
     def read_json(self, name):
         return json.loads((self.output / name).read_text(encoding="utf-8"))
+
+    def test_iq_sharma_reference_pairs(self):
+        pairs = (
+            ((50, 2.6772, -79.7751), (50, 0, -82.7485), 2.0425),
+            ((50, 3.1571, -77.2803), (50, 0, -82.7485), 2.8615),
+            ((50, -1.1848, -84.8006), (50, 0, -82.7485), 1.0000),
+            ((50, 2.4900, -0.0010), (50, -2.4900, 0.0010), 7.1792),
+            ((50, 2.4900, -0.0010), (50, -2.4900, 0.0011), 7.2195),
+        )
+        for reference, sample, expected in pairs:
+            with self.subTest(reference=reference, sample=sample):
+                self.assertAlmostEqual(iq_eval.delta_e_2000(reference, sample), expected, delta=1e-4)
+                self.assertAlmostEqual(iq_eval.delta_e_2000(sample, reference), expected, delta=1e-4)
+
+    def test_iq_reports_ramp_and_preview_record_consistency(self):
+        source = self.root / "chart.json"
+        reference = self.root / "reference.json"
+        references = [[100, 100, 100], [180, 90, 60]]
+        reference.write_text(json.dumps({"references": references}), encoding="utf-8")
+        data = dict(samples=[[103, 100, 98], references[1]], grayscale=[0, 0.0625, 0.25, 0.5625, 1],
+                    preview=references, recording=references)
+        source.write_text(json.dumps(data), encoding="utf-8")
+        result = self.run_tool("iq_eval.py", "--input", source, "--reference", reference)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = self.read_json("IQ_REPORT.json")
+        self.assertTrue(report["passed"] and report["grayscale_monotonic"])
+        self.assertAlmostEqual(report["grayscale_gamma"], 2)
+        self.assertAlmostEqual(report["grayscale_rms_error"], 0)
+        self.assertEqual(report["consistency_mean_de"], 0)
+        self.assertGreater(report["max_delta_e"], report["mean_delta_e"])
+        self.assertGreater(report["mean_delta_c"], 0)
+        self.assertIn("**PASS**", (self.output / "IQ_REPORT.md").read_text(encoding="utf-8"))
+        data["recording"] = [[0, 0, 0], [0, 0, 0]]
+        data["grayscale"] = [0, 0.75, 0.5, 1]
+        source.write_text(json.dumps(data), encoding="utf-8")
+        result = self.run_tool("iq_eval.py", "--input", source, "--reference", reference)
+        self.assertEqual(result.returncode, 1)
+        report = self.read_json("IQ_REPORT.json")
+        self.assertFalse(report["passed"] or report["grayscale_monotonic"])
+        self.assertGreater(report["consistency_mean_de"], 3)
+
+    def test_iq_rejects_malformed_json_and_invalid_types(self):
+        source = self.root / "chart.json"
+        valid = '{"references":[[128,128,128]],"samples":[[128,128,128]],"grayscale":[0,0.5,1]}'
+        malformed = ("{", valid.replace("0.5", "NaN"), valid.replace("0.5", "1e999"),
+                     valid.replace("0.5", "true"), valid.replace("[128,128,128]", "[true,128,128]"),
+                     valid.replace("[128,128,128]", "[256,128,128]"),
+                     valid[:-1] + ',"grayscale":[0,0.5,1]}',
+                     valid[:-1] + ',"preview":[[128,128,128]]}')
+        for value in malformed:
+            with self.subTest(value=value):
+                source.write_text(value, encoding="utf-8")
+                self.assertEqual(self.run_tool("iq_eval.py", "--input", source).returncode, 1)
+                self.assertFalse(self.output.exists())
+
+    def test_iq_rejects_symlinked_parents_and_leaves(self):
+        data = '{"references":[[128,128,128]],"samples":[[128,128,128]],"grayscale":[0,0.5,1]}'
+        real = self.root / "real"
+        real.mkdir()
+        source = real / "chart.json"
+        source.write_text(data, encoding="utf-8")
+        parent_link = self.root / "linked"
+        leaf_link = self.root / "linked.json"
+        out_leaf = self.output / "IQ_REPORT.json"
+        self.output.mkdir()
+        lstat = iq_eval.os.lstat
+
+        # Match the field acceptance tests and exercise lstat even without Windows symlink privileges.
+        for link, input_path, output_path in (
+                (parent_link, parent_link / source.name, self.output),
+                (leaf_link, leaf_link, self.output),
+                (out_leaf, source, self.output),
+                (parent_link, source, parent_link / "out")):
+            with self.subTest(link=link, input_path=input_path, output_path=output_path):
+                def lstat_with_link(path, *args, **kwargs):
+                    if Path(path) == link:
+                        return SimpleNamespace(st_mode=stat.S_IFLNK)
+                    return lstat(path, *args, **kwargs)
+
+                stderr = io.StringIO()
+                with patch.object(iq_eval.os, "lstat", side_effect=lstat_with_link), redirect_stderr(stderr):
+                    status = iq_eval.main(["--input", str(input_path), "--out", str(output_path)])
+                self.assertEqual(status, 1)
+                self.assertIn("symlinked path rejected", stderr.getvalue())
+        self.assertEqual(source.read_text(encoding="utf-8"), data)
+        self.assertEqual(list(self.output.iterdir()), [])
+        self.assertFalse((parent_link / "out").exists())
 
     def run_focus(self):
         return self.run_tool("eval_p7a_focus.py", "--input-dir", self.root / "captures")

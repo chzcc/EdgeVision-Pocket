@@ -41,6 +41,13 @@ MEDIA_OPTIONS = {
     "/api/power/eco": ("eco_mode", "set_eco_mode"),
     "/api/record/gesture": ("gesture_record_enabled", "set_gesture_record"),
 }
+ISP_OPTIONS = {
+    "/api/isp/profile": ("profile", "profile", "set_color_profile", ("standard", "flat", "cinema_warm", "portrait")),
+    "/api/isp/range": ("range_mode", "range", "set_color_range", ("auto", "limited", "full")),
+    "/api/isp/split": ("split_preview", "enable", "set_split_preview", ()),
+    "/api/isp/face_ae": ("face_priority_ae", "enable", "set_ae_face_priority", ()),
+}
+ISP_DEFAULTS = dict(profile="standard", range_mode="auto", split_preview=False, face_priority_ae=True)
 LIVE_GIMBAL_PATHS = ("/api/gimbal/arm", "/api/gimbal/jog", "/api/gimbal/follow",
                      "/api/gimbal/recenter", "/api/gimbal/preset")
 JPEG_MAX_AGE_NS = 750_000_000
@@ -70,6 +77,13 @@ def finite_unit(value):
 
 def hit(track, x, y):
     return track["x1"] <= x < track["x2"] and track["y1"] <= y < track["y2"]
+
+
+def unique_isp_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate ISP setting")
+    return result
 
 
 class Bridge:
@@ -257,6 +271,7 @@ class Studio:
         self.eis_enabled = False
         self.eco_mode = True
         self.gesture_record_enabled = False
+        self.iq_settings = dict(ISP_DEFAULTS)
         self.record_lock = threading.Lock()
         self.record_state_lock = threading.Lock()
         self.record_started = None
@@ -319,6 +334,10 @@ class Studio:
                         bridge.send("set_eco_mode", {"enable": 0}, reply=False)
                     if self.gesture_record_enabled:
                         bridge.send("set_gesture_record", {"enable": 1}, reply=False)
+                    for setting, field, command, choices in ISP_OPTIONS.values():
+                        value = self.iq_settings[setting]
+                        if value != ISP_DEFAULTS[setting]:
+                            bridge.send(command, {field: value if choices else int(value)}, reply=False)
                 previous = self.gimbal.snapshot()
                 controller = self._controller(port, bridge, previous["epoch"] + 1)
                 controller.set_follow_profile(previous["follow_profile"])
@@ -552,6 +571,10 @@ class Studio:
         eis = dict(enabled=self.eis_enabled, dx_px=0.0, dy_px=0.0, retain_w=1.0)
         gesture = dict(enabled=self.gesture_record_enabled, cue="idle")
         bpu = dict(power_mode="active_30hz", eco_mode=self.eco_mode)
+        iq = dict(self.iq_settings, luma_p10=None, luma_p50=None, luma_p90=None,
+                  highlight_clip_pct=None, shadow_clip_pct=None, face_luma=None,
+                  wb_cb_err=None, wb_cr_err=None, wb_cast=None, ae_ev_bias=None,
+                  ae_shutter_ms=None, ae_gain=None)
         started = self.record_started
         if live_state == "STANDBY":
             camera, tracks, subject, sharpness = {"fresh": False}, [], None, {}
@@ -595,17 +618,27 @@ class Studio:
             if manual and subject is not None:
                 servo = latest.get("servo", servo)
             sharpness = latest.get("sharpness", {}) if camera.get("fresh") else {}
+            if camera["fresh"]:
+                iq.update(latest.get("iq", {}))
         else:
             age = time.monotonic() - self.start
             camera, tracks, subject, framing, servo = self._mock_observation(now, controller.feedback)
             tracking_state = "locked" if subject is not None else "observing"
             bpu.update(bpu_ms=14 + 0.7 * math.sin(age), enabled=True)
             sharpness = dict(laplacian_var=112 + 4 * math.sin(age), label="sharp")
+            flicker = math.sin(age * 0.65)
+            face = subject is not None
+            iq.update(luma_p10=0.11 + 0.01 * flicker, luma_p50=0.43 + 0.02 * flicker,
+                      luma_p90=0.79 + 0.03 * flicker, highlight_clip_pct=1.2 + 0.3 * flicker,
+                      shadow_clip_pct=0.5 - 0.15 * flicker, face_luma=0.52 + 0.02 * flicker if face else 0.0,
+                      wb_cb_err=-2.6 + 0.5 * flicker, wb_cr_err=3.0 + 0.4 * flicker, wb_cast="warm",
+                      ae_ev_bias=(0.26 if face and iq["face_priority_ae"] else 0.12) + 0.04 * flicker,
+                      ae_shutter_ms=10.0, ae_gain=1.14 + 0.03 * flicker)
             record = dict(active=False, simulated=True)
         if live_state == "LIVE" and started is not None and (self.mode == "mock" or connected):
             record = {**record, "active": True, "elapsed_s": time.monotonic() - started}
         return dict(instance_id=self.instance_id, mode=self.mode, camera=camera, bpu=bpu, tracks=tracks, subject_id=subject,
-                    tracking_state=tracking_state, eis=eis, gesture=gesture,
+                    tracking_state=tracking_state, eis=eis, gesture=gesture, iq=iq,
                     framing=framing, auto_lock=auto_lock, servo=servo, sharpness=sharpness, system=self._system(bridge),
                     gimbal=dict(controller.snapshot(), no_gimbal=self.no_gimbal), record=record, live_state=live_state,
                     standby_supported=True, bridge_connected=connected)
@@ -931,6 +964,19 @@ class Studio:
                 self.bridge.send(command, {"enable": int(enable)}, reply=False)
             setattr(self, setting, enable)
             return {setting: enable}
+        elif path in ISP_OPTIONS:
+            setting, field, command, choices = ISP_OPTIONS[path]
+            value = body.get(field)
+            valid = type(value) is str and value in choices if choices else type(value) is bool
+            if set(body) != {field} or not valid:
+                raise ControlError(400, f"invalid ISP {field}")
+            if self.live_state == "LIVE":
+                if stamp <= self.live_barrier_ns:
+                    raise ControlError(409, "stale live session request")
+                if self.mode == "x5" and self.bridge:
+                    self.bridge.send(command, {field: value if choices else int(value)}, reply=False)
+            self.iq_settings[setting] = value
+            return {setting: value}
         elif path == "/api/gimbal/profile":
             if self.live_state == "LIVE":
                 if stamp <= self.live_barrier_ns:
@@ -1074,7 +1120,8 @@ class StudioHandler(BaseHTTPRequestHandler):
                 raise ControlError(400, "invalid JSON body length")
             if length and self.headers.get_content_type() != "application/json":
                 raise ControlError(415, "expected application/json")
-            body = json.loads(raw_body) if length else {}
+            hook = unique_isp_object if path in ISP_OPTIONS else None
+            body = json.loads(raw_body, object_pairs_hook=hook) if length else {}
             if not isinstance(body, dict):
                 raise ControlError(400, "expected a JSON object")
             self._json(200, studio.post(path, body, stamp))

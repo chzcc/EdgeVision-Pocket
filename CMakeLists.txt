@@ -61,7 +61,8 @@ target_include_directories(pocket_tracking PUBLIC src)
 target_link_libraries(pocket_tracking PUBLIC Threads::Threads)
 
 add_library(pocket_imaging STATIC src/composition/framing_anchor.cpp src/quality/sharpness.cpp
-    src/quality/focus_bench.cpp src/stabilization/horizon_estimator.cpp)
+    src/quality/focus_bench.cpp src/stabilization/horizon_estimator.cpp
+    src/quality/color_pipeline.cpp src/quality/isp_3a.cpp src/quality/iq_evaluator.cpp)
 target_include_directories(pocket_imaging PUBLIC src)
 target_link_libraries(pocket_yolo_postprocess PUBLIC pocket_imaging pocket_tracking)
 
@@ -149,14 +150,14 @@ if(POCKET_ENABLE_X5_SDK)
     add_executable(pocket_record_bench src/app/record_bench.cpp src/media/x5_camera.cpp
         src/inference/bpu_yolo.cpp src/record/vpu_recorder.cpp)
     target_include_directories(pocket_record_bench SYSTEM PRIVATE "${x5_dnn_include}")
-    target_link_libraries(pocket_record_bench PRIVATE pocket_record pocket_yolo_postprocess
+    target_link_libraries(pocket_record_bench PRIVATE pocket_record pocket_yolo_postprocess pocket_imaging
         pocket_tracking pocket_x5_sensors "${x5_cam}" "${x5_vpf}" "${x5_hbmem}" "${x5_dnn}"
         "${x5_multimedia}")
 
     add_executable(pocket_app src/app/pocket_app.cpp src/media/x5_camera.cpp
         src/inference/bpu_yolo.cpp src/record/vpu_recorder.cpp)
     target_include_directories(pocket_app SYSTEM PRIVATE "${x5_dnn_include}")
-    target_link_libraries(pocket_app PRIVATE pocket_app_core pocket_core pocket_yolo_postprocess pocket_extensions
+    target_link_libraries(pocket_app PRIVATE pocket_app_core pocket_core pocket_yolo_postprocess pocket_extensions pocket_imaging
         pocket_x5_sensors "${x5_cam}" "${x5_vpf}" "${x5_hbmem}" "${x5_dnn}" "${x5_multimedia}" util)
 
     find_package(JPEG REQUIRED)
@@ -213,6 +214,10 @@ if(BUILD_TESTING)
     add_executable(test_composition_quality tests/composition/test_composition_quality.cpp)
     target_link_libraries(test_composition_quality PRIVATE pocket_imaging)
     add_test(NAME composition_quality COMMAND test_composition_quality)
+
+    add_executable(test_color_and_3a tests/quality/test_color_and_3a.cpp)
+    target_link_libraries(test_color_and_3a PRIVATE pocket_imaging)
+    add_test(NAME color_and_3a COMMAND test_color_and_3a)
 
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         find_package(Python3 COMPONENTS Interpreter REQUIRED)
