@@ -160,11 +160,19 @@ class GimbalController:
         self.last_tick = None
         self.intervals = deque(maxlen=600)
 
+    def _unready_reason(self, now):
+        if self.stopping.is_set():
+            return "shutdown"
+        if self.feedback is None or not self.feedback.safe:
+            return "unsafe UART feedback"
+        if self.port is not None and (self.feedback_ns is None or not (0 <= now - self.feedback_ns < FEEDBACK_NS)):
+            return "UART feedback stale"
+        if not self.live_ready():
+            return "bridge frame stale"
+        return None
+
     def _ready(self, now):
-        return (not self.stopping.is_set() and self.feedback is not None and self.feedback.safe
-                and self.live_ready()
-                and (self.port is None or (self.feedback_ns is not None
-                     and 0 <= now - self.feedback_ns < FEEDBACK_NS)))
+        return self._unready_reason(now) is None
 
     def _revoke(self, reason, now, result=None):
         if self.state == "RECENTERING":
@@ -302,8 +310,9 @@ class GimbalController:
 
     def _follow_rates(self, now):
         zero = (0.0, 0.0)
-        if not self._ready(now):
-            return zero, "feedback or bridge lost"
+        reason = self._unready_reason(now)
+        if reason:
+            return zero, reason
         plan = self.follow_plan(now, self.feedback)
         if plan is None or any(type(rate) is not int and
                                (type(rate) is not float or not math.isfinite(rate)) for rate in plan):
@@ -322,8 +331,10 @@ class GimbalController:
                                               (-pitch, self.feedback.mtr_pitch, PITCH_LIMIT)))
 
     def _command(self, now):
-        if self.state != "OBSERVE" and not self._ready(now):
-            self._revoke("feedback or bridge lost", now)
+        if self.state != "OBSERVE":
+            reason = self._unready_reason(now)
+            if reason:
+                self._revoke(reason, now)
         if self.state == "RECENTERING":
             if now >= self.deadline_ns:
                 self._revoke("recenter timed out", now, "timeout")

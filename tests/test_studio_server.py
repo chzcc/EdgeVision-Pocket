@@ -390,6 +390,30 @@ class StudioLifecycleTest(unittest.TestCase):
         bridge.latest["tracks"].append({"track_id": 7})
         self.assertIsNone(studio._follow_plan(bridge, now, Feedback()))
 
+    def test_x5_telemetry_reports_frame_age_and_freshness_at_30hz(self):
+        studio = Studio(mode="x5", standby=True, start_worker=False)
+        bridge = Mock()
+        bridge.connected.return_value = True
+        studio.bridge = bridge
+        studio.live_state = "LIVE"
+        now = 2_000_000_000
+        with patch("web.server.time.perf_counter_ns", return_value=now):
+            # 30 Hz bridge cadence (~33 ms) with 25 ms capture-to-publish latency -> age ~58 ms.
+            bridge.latest = dict(camera=dict(fresh=True, frame_pts_ns=now - 58_000_000))
+            camera = studio.telemetry()["camera"]
+            self.assertTrue(camera["fresh"])
+            self.assertEqual(camera["frame_age_ms"], 58.0)
+            # At exact 150 ms boundary, still fresh.
+            bridge.latest = dict(camera=dict(fresh=True, frame_pts_ns=now - FRAME_FRESH_NS))
+            camera = studio.telemetry()["camera"]
+            self.assertTrue(camera["fresh"])
+            self.assertEqual(camera["frame_age_ms"], 150.0)
+            # 1 ms past 150 ms boundary -> stale.
+            bridge.latest = dict(camera=dict(fresh=True, frame_pts_ns=now - FRAME_FRESH_NS - 1_000_000))
+            camera = studio.telemetry()["camera"]
+            self.assertFalse(camera["fresh"])
+            self.assertEqual(camera["frame_age_ms"], 151.0)
+
 
 class GimbalControllerTest(unittest.TestCase):
     def setUp(self):
@@ -597,6 +621,28 @@ class GimbalControllerTest(unittest.TestCase):
                     self.gimbal.follow(True, epoch=self.gimbal.epoch, sequence=1)
                 self.assertEqual(result.exception.status, 403)
                 self.assertEqual((self.gimbal.state, self.gimbal.output), ("OBSERVE", (0, 0)))
+
+    def test_distinct_unready_revocation_reasons(self):
+        # Bridge frame stale while ARMED.
+        live_ok = [True]
+        gimbal = GimbalController(clock=lambda: self.now, live_ready=lambda: live_ok[0])
+        gimbal.arm(True)
+        live_ok[0] = False
+        self.now += PERIOD_NS
+        gimbal.tick()
+        self.assertEqual((gimbal.state, gimbal.reason), ("OBSERVE", "bridge frame stale"))
+
+        # UART feedback stale while ARMED on a port-backed controller.
+        port = Mock()
+        port.read.return_value = Feedback()
+        gimbal = GimbalController(port, clock=lambda: self.now, live_ready=lambda: True)
+        gimbal.feedback = Feedback()
+        gimbal.feedback_ns = self.now
+        gimbal.arm(True)
+        gimbal.feedback_ns = self.now - 30_000_000
+        self.now += PERIOD_NS
+        gimbal.tick()
+        self.assertEqual((gimbal.state, gimbal.reason), ("OBSERVE", "UART feedback stale"))
 
 
 if __name__ == "__main__":

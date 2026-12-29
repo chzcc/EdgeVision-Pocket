@@ -225,7 +225,11 @@ function showTelemetry(data) {
   const reasons = {
     "dead-man timeout": "心跳已超时，授权已撤销。", "encoder soft limit": "编码器软限位，授权已撤销。",
     "recenter timed out": "6 秒内未进入回中容差。", "emergency stop": "急停已撤权。",
-    "feedback or bridge lost": "反馈或桥接丢失，授权已撤销。", "missed UART tick": "UART 漏 tick，授权已撤销。",
+    "feedback or bridge lost": "反馈或桥接丢失，授权已撤销。",
+    "bridge frame stale": "相机帧超时，授权已撤销。",
+    "UART feedback stale": "云台反馈超时，授权已撤销。",
+    "unsafe UART feedback": "云台反馈异常，授权已撤销。",
+    "missed UART tick": "UART 漏 tick，授权已撤销。",
     "follow observation unavailable": "跟拍观测失效，授权已撤销。", "subject changed": "主角已变更，授权已撤销。",
   };
   $("gimbal-note").textContent = g.state === "RECENTERING" ? "回中中 · 90 90 00" :
@@ -1126,7 +1130,12 @@ $("arm").addEventListener("click", () => {
 $("arm-dialog").addEventListener("close", async () => {
   const epoch = armEpoch;
   armEpoch = null;
-  if ($("arm-dialog").returnValue !== "confirm" || $("arm").disabled || epoch !== view.epoch || document.hidden) return;
+  if ($("arm-dialog").returnValue !== "confirm") return;
+  if ($("arm").disabled || epoch !== view.epoch) {
+    if (!document.hidden) notice("遥测状态已变化，请重新点击解锁台架。", true);
+    return;
+  }
+  if (document.hidden) return;
   const seq = ++armSeq;
   armPending = true;
   try {

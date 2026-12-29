@@ -399,7 +399,10 @@ class Studio:
         elif self.mode == "x5":
             latest = bridge.latest if connected else {}
             camera = dict(latest.get("camera", {}))
-            camera["fresh"] = bool(fresh_frame(camera, time.perf_counter_ns()))
+            frame_now = time.perf_counter_ns()
+            camera["fresh"] = bool(fresh_frame(camera, frame_now))
+            if type(camera.get("frame_pts_ns")) is int:
+                camera["frame_age_ms"] = round((frame_now - camera["frame_pts_ns"]) / 1e6, 1)
             tracks = latest.get("tracks", []) if camera.get("fresh") else []
             bpu = latest.get("bpu", {})
             record = latest.get("record", {"active": False})

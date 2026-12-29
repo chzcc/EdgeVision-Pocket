@@ -47,7 +47,8 @@ using record::FramePtr;
 constexpr int width = inference::yolo_width;
 constexpr int height = inference::yolo_height;
 constexpr std::uint64_t fresh_ns = 150'000'000;
-constexpr std::uint64_t telemetry_ns = 100'000'000;
+constexpr std::uint64_t jpeg_publish_ns = 100'000'000;
+constexpr std::uint64_t telemetry_heartbeat_ns = 50'000'000;
 constexpr char calibration_id[] = "nominal_imx415_fl28_640x360";
 // FL2.8 and the IMX415 1.45 um pixel pitch, scaled from 3840 px to 640 px.
 constexpr double nominal_focal_px = 322.0;
@@ -444,7 +445,9 @@ public:
                    bool force_publish = false) {
         const bool fresh = !final && frame_ && now - frame_->pts_ns <= fresh_ns;
         if (!fresh) cancel();
-        if (fresh && frame_->pts_ns != published_ && (force_publish || now >= next_publish_ns_)) {
+        const bool should_publish = fresh && frame_->pts_ns != published_ && (force_publish || now >= next_publish_ns_);
+        const bool first_publish = should_publish && published_ == 0;
+        if (should_publish) {
             quality::Rect roi{0, 0, width, height};
             if (const auto subject = selector_.current_observation()) {
                 const auto& box = subject->box;
@@ -453,10 +456,12 @@ public:
                 roi = {x, y, static_cast<int>(box.x2) - x, static_cast<int>(box.y2) - y};
             }
             sharpness_ = quality::SharpnessEvaluator::evaluate_y_plane(frame_->nv12.data(), width, height, width, roi);
-            if (opts_.write_nv12) publish_nv12(opts_.runtime, frame_->nv12);
-            jpeg_.publish(frame_->nv12);
-            published_ = frame_->pts_ns;
-            next_publish_ns_ = now + telemetry_ns;
+            if (first_publish) {
+                if (opts_.write_nv12) publish_nv12(opts_.runtime, frame_->nv12);
+                jpeg_.publish(frame_->nv12);
+                published_ = frame_->pts_ns;
+                next_publish_ns_ = now + jpeg_publish_ns;
+            }
         }
         const auto elapsed = now - previous_ns_;
         if (elapsed >= 1'000'000'000) {
@@ -498,6 +503,12 @@ public:
             << ",\"label\":" << json_string(sharpness_label()) << "},\"record\":{\"active\":" << recording_
             << ",\"encoded\":" << record_stats_.encoded << ",\"error\":" << json_string(record_stats_.error) << "}}\n";
         std::cout << out.str() << std::flush;
+        if (should_publish && !first_publish) {
+            if (opts_.write_nv12) publish_nv12(opts_.runtime, frame_->nv12);
+            jpeg_.publish(frame_->nv12);
+            published_ = frame_->pts_ns;
+            next_publish_ns_ = now + jpeg_publish_ns;
+        }
     }
 
     void stop_recording() {
@@ -667,9 +678,9 @@ int run(const Options& opts) {
                 command_input(studio, pending, processed_frame ? 0 : 10);
                 if (studio.quitting) break;
                 const auto now = now_ns();
-                if (now >= due || subject_lost) {
+                if (processed_frame || subject_lost || now >= due) {
                     studio.telemetry(now, capture.status(), false, subject_lost);
-                    due = now + telemetry_ns;
+                    due = now + telemetry_heartbeat_ns;
                 }
             }
         } catch (const std::exception& error) {

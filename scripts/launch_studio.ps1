@@ -101,8 +101,8 @@ exit "$rc"
     $remoteScript = ($remoteScript -f $remoteDir, $Port) -replace '\r\n', [string][char]10
     $destination = '{0}@{1}' -f $X5User, $X5Host
     $forward = '{0}:127.0.0.1:{0}' -f $Port
-    $childArgs = @('-T', '-o', 'ExitOnForwardFailure=yes', '-o', 'ServerAliveInterval=5',
-        '-o', 'ServerAliveCountMax=2', '-L', $forward, '--', $destination,
+    $childArgs = @('-T', '-o', 'ExitOnForwardFailure=yes', '-o', 'ServerAliveInterval=15',
+        '-o', 'ServerAliveCountMax=4', '-L', $forward, '--', $destination,
         ('sh -c ' + (Quote-RemoteArgument $remoteScript)))
 }
 

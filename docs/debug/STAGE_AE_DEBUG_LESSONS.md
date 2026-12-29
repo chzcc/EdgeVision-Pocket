@@ -99,4 +99,18 @@
 - **`[NOTE]` 根因与修复**：GCC `11.2.0`（X5）与 `12.2.0`（Docker）在 `-O3 -Wall -Wextra -Werror` 下对 `src/control/gate.hpp`（`last_joints_`、`last_output_ns_`、`intent_`）及 `src/interaction/gesture_record.{hpp,cpp}`（`candidate_`、`confirm_since_`、`last_update_ns_`、`last_toggle_ns_`）中的私有 `std::optional<T>` 触发误报。替换为显式 `bool has_..._{false}; T ..._{};` 成员对并保留全部公共签名与状态机语义。
 - **验证**：彻底移除 `-Wno-maybe-uninitialized` 后，Docker GCC `12.2.0` Release 零警告零错误，RDK X5 GCC `11.2.0` Release 项目 C++ 源码零警告零错误（仅第三方 `vp_sensors.c` 有 13 条既有 `-Wunused-result`），X5 原生 CTest **`26/26` 通过**（`17.11 sec`）。
 
+---
+
+## B1-ARM-001　`100 ms` 遥测节流 + flush 前 JPEG 编码叠加导致 `frame_pts_ns` 越过 `150 ms` 误撤权
+
+- **状态**：已修复并实机验证（等待现场重新点动/FOLLOW 验收）
+- **`[BUG]` 现象**：Live Studio X5 实机联调中，`capture_fps = 29.82 FPS`、`valid_ratio = 99.995%`、`camera.fresh = true`，但用户点击「解锁台架」后云台立刻回落至 `OBSERVE`（`epoch` 累增至 `18`、`nonzero_cmds = 0`），提示 `feedback or bridge lost`。
+- **定位证据**：`web/server.py` 在每 10 ms UART 控制 tick 中检查 `0 <= now - frame_pts_ns <= FRAME_FRESH_NS (150 ms)`；而 `src/app/studio_bridge.cpp` 原将遥测 JSON 节流为 `100 ms`，且在 flush JSON **之前**执行 `jpeg_.publish()`（~10–15 ms）。叠加采集→BPU 推理耗时后，`bridge.latest["camera"]["frame_pts_ns"]` 年龄在下一条遥测到达前常达到 `155–210 ms`，触发 `bridge.ready()` 周期性闪烁为 `False` 并在 `GimbalController._command()` 中立即撤权。次生体验问题：`web/app.js` 在确认解锁弹窗打开期间若 `#arm` 因短暂失效被禁用，点击确认后会静默返回无提示。
+- **修复**：
+  1. `src/app/studio_bridge.cpp`：将 30 Hz 遥测 JSON 推送与 10 Hz JPEG 发布解耦（`jpeg_publish_ns = 100 ms`、`telemetry_heartbeat_ns = 50 ms`，主循环在 `processed_frame || subject_lost || now >= due` 时立即输出遥测）；仅首次发布（`published_ == 0`）保持 JSON 前写 `live.jpg`，稳态帧在 flush JSON **之后**执行 `jpeg_.publish()`。
+  2. `web/gimbal_controller.py` / `web/server.py` / `web/app.js`：不放宽任何安全阈值（`FRAME_FRESH_NS = 150 ms`、`FEEDBACK_NS = 30 ms` 不变），拆分精确撤权原因（`bridge frame stale` / `UART feedback stale` / `unsafe UART feedback` / `shutdown`），在 X5 遥测中暴露 `camera.frame_age_ms`，并在确认弹窗期间状态变更时弹出中文提示。
+  3. `scripts/launch_studio.ps1`：将 SSH keepalive 由 `5 s × 2` 放宽至 `15 s × 4` 以抗住板载 Wi-Fi 瞬时抖动。
+  4. `tests/test_studio_server.py`：新增精确撤权原因与 30 Hz `frame_age_ms`/150 ms 边界回归测试（全量 **`100 tests OK, skipped=11`**）。
+- **复测**：X5 严格 Release 零警告编译 `pocket_studio_bridge` 与 `pocket_p7a_capture` 后，连续 30 次 100 ms 间隔只读采样（`OBSERVE`，未解锁）：**`fresh = 30/30`、`ready = 30/30`**，`frame_age_ms` **`min = 14.1 / p50 = 36.9 / max = 82.0 ms`**（稳态 `capture_fps = 29.79 FPS`、`bpu_ms = 9.57 ms`、`valid_ratio = 0.99925`、`p95_ms = 10.24 ms`、`FrameLease 248/248`、`FD = 73`、`RSS = 17,344 KiB`、`temp = 66.3°C`）。
+
 [返回排障索引](INDEX.md) · [记录规则](../DEBUG.md)
