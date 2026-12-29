@@ -58,6 +58,83 @@ void framing() {
     CHECK(!baseline.update({}, {}, 2).valid);
 }
 
+void face_head_framing() {
+    const pocket::tracking::Detection box{10, 10, 90, 210};
+    FramingAnchor anchor({AnchorMode::FaceHeadPriority});
+    PoseKeypoints pose{{40, 90, .8f}, {60, 110, .8f}, {80, 135, .9f},
+                       {10, 170, .9f}, {90, 190, .9f}, {}, {110, 115, .45f}};
+    auto result = anchor.update(pose, box, 1);
+    CHECK(result.valid && result.source == AnchorSource::EyeMidpoint && result.gain_scale == 1);
+    CHECK(result.anchor_px.x == 50 && result.anchor_px.y == 100);
+
+    pose.left_eye.score = pose.right_eye.score = 0;
+    result = anchor.update(pose, box, 2);
+    CHECK(result.valid && result.source == AnchorSource::FacePartial && result.gain_scale == .9f);
+    CHECK(std::abs(result.anchor_px.x - 90) < .001f);
+    CHECK(std::abs(result.anchor_px.y - 128.3333f) < .001f);
+
+    pose.nose.score = pose.right_ear.score = 0;
+    result = anchor.update(pose, box, 1'500'000'001);
+    CHECK(result.valid && result.source == AnchorSource::ShoulderFallback && result.gain_scale == .5f);
+    CHECK(result.anchor_px.x == 50 && result.anchor_px.y == 100);
+
+    result = anchor.update(pose, box, 1'500'000'002);
+    CHECK(result.valid && result.source == AnchorSource::HeadSafeBbox && result.gain_scale == .45f);
+    CHECK(result.anchor_px.x == 50 && result.anchor_px.y == 54);
+    CHECK(!anchor.update({}, {10, 10, std::numeric_limits<float>::infinity(), 210}, 1'500'000'003).valid);
+
+    anchor.reset();
+    pose.nose.score = .9f;
+    CHECK(anchor.update(pose, box, 10).source == AnchorSource::FacePartial);
+    pose.nose.score = 0;
+    result = anchor.update(pose, box, 11);
+    CHECK(result.source == AnchorSource::ShoulderFallback && result.anchor_px.y == 135);
+    pose.nose.score = pose.left_eye.score = .9f;
+    CHECK(anchor.update(pose, box, 12).source == AnchorSource::FacePartial);
+    pose.nose.score = pose.left_eye.score = 0;
+    result = anchor.update(pose, box, 13);
+    CHECK(result.source == AnchorSource::ShoulderFallback && result.anchor_px.y == 112.5f);
+}
+
+void one_euro_and_headroom() {
+    AnchorConfig config;
+    config.mode = AnchorMode::FaceHeadPriority;
+    config.enable_one_euro = true;
+    FramingAnchor anchor(config);
+    std::uint64_t now = 1;
+    const auto update = [&](float x, float y) {
+        PoseKeypoints pose{};
+        pose.left_eye = pose.right_eye = {x, y, 1};
+        return anchor.update(pose, {}, now);
+    };
+    CHECK(update(100, 80).anchor_px.x == 100);
+    for (int i = 0; i < 20; ++i) {
+        now += 33'333'333;
+        const float jitter = i % 2 ? 2.0f : -2.0f;
+        const auto point = update(100 + jitter, 80 - jitter).anchor_px;
+        CHECK(std::abs(point.x - 100) < 1.2f && std::abs(point.y - 80) < 1.2f);
+    }
+    now += 33'333'333;
+    const auto step = update(240, 200).anchor_px;
+    CHECK(step.x > 200 && step.x < 240 && step.y > 170 && step.y < 200);
+    now += 500'000'001;
+    const auto reset = update(20, 30).anchor_px;
+    CHECK(reset.x == 20 && reset.y == 30);
+    const auto duplicate = update(25, 35).anchor_px;
+    CHECK(duplicate.x == 25 && duplicate.y == 35);
+    anchor.reset();
+    CHECK(update(22, 31).anchor_px.x == 22);
+
+    const AnchorResult eyes{AnchorSource::EyeMidpoint, {40, 60}, 1, true};
+    const auto preset = FramingPreset::LeftThird;
+    auto ref = headroom_adjusted_reference_px(preset, 1000, 800, {20, 40, 200, 500}, eyes);
+    CHECK(ref.x == 330 && ref.y == 298);
+    ref = headroom_adjusted_reference_px(preset, 1000, 800, {20, -100, 200, 500}, eyes);
+    CHECK(ref.y == 328);
+    CHECK(headroom_adjusted_reference_px(preset, 1000, 800, {20, 64, 200, 500}, eyes).y == 280);
+    CHECK(headroom_adjusted_reference_px(preset, 1000, 800, {20, 20, 200, 500}, {}).y == 280);
+}
+
 constexpr int size = 96;
 using Plane = std::vector<std::uint8_t>;
 
@@ -195,6 +272,8 @@ void afm_and_statistics() {
 
 int main() {
     framing();
+    face_head_framing();
+    one_euro_and_headroom();
     sharpness();
     sharpness_exact_cases();
     afm_and_statistics();

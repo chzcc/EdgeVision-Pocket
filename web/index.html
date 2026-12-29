@@ -125,6 +125,21 @@
               </div>
             </div>
             <p id="gimbal-note" class="gimbal-note muted" aria-live="polite">按住点动，松开归零。</p>
+            <div class="framing-controls">
+              <label for="framing-preset">构图预设</label>
+              <select id="framing-preset">
+                <option value="center">居中眼线</option>
+                <option value="left_third">左三分</option>
+                <option value="right_third">右三分</option>
+              </select>
+              <label for="follow-profile">跟拍手感</label>
+              <select id="follow-profile">
+                <option value="cinema">柔和 4°/s</option>
+                <option value="standard" selected>标准 6°/s</option>
+                <option value="sport">敏捷 6°/s · 高响应</option>
+              </select>
+              <label class="toggle framing-auto" title="跟拍前请手动选择主角"><input type="checkbox" id="auto-lock"> 自动人像居中</label>
+            </div>
             <dl class="attitude">
               <div><dt>cam_roll</dt><dd id="cam-roll">—</dd></div>
               <div><dt>cam_pitch</dt><dd id="cam-pitch">—</dd></div>

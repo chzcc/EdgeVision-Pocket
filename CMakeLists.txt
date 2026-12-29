@@ -47,7 +47,8 @@ add_library(pocket_record STATIC src/record/record_policy.cpp)
 target_include_directories(pocket_record PUBLIC src)
 target_link_libraries(pocket_record PUBLIC Threads::Threads)
 
-add_library(pocket_yolo_postprocess STATIC src/inference/yolo_postprocess.cpp)
+add_library(pocket_yolo_postprocess STATIC src/inference/yolo_postprocess.cpp
+    src/inference/yolo_pose_postprocess.cpp)
 target_include_directories(pocket_yolo_postprocess PUBLIC src)
 
 add_library(pocket_modes STATIC src/modes/shoot_mode.cpp)
@@ -61,6 +62,7 @@ target_link_libraries(pocket_tracking PUBLIC Threads::Threads)
 add_library(pocket_imaging STATIC src/composition/framing_anchor.cpp src/quality/sharpness.cpp
     src/quality/focus_bench.cpp src/stabilization/horizon_estimator.cpp)
 target_include_directories(pocket_imaging PUBLIC src)
+target_link_libraries(pocket_yolo_postprocess PUBLIC pocket_imaging pocket_tracking)
 
 add_library(pocket_extensions STATIC src/focus/af_controller.cpp src/eis/eis_stabilizer.cpp
     src/interaction/gesture_record.cpp)
@@ -158,10 +160,10 @@ if(POCKET_ENABLE_X5_SDK)
 
     find_package(JPEG REQUIRED)
     add_executable(pocket_studio_bridge src/app/studio_bridge.cpp src/media/x5_camera.cpp
-        src/inference/bpu_yolo.cpp src/record/vpu_recorder.cpp)
+        src/inference/bpu_yolo.cpp src/inference/bpu_yolo_pose.cpp src/record/vpu_recorder.cpp)
     target_include_directories(pocket_studio_bridge SYSTEM PRIVATE "${x5_dnn_include}")
     target_link_libraries(pocket_studio_bridge PRIVATE pocket_record pocket_yolo_postprocess
-        pocket_tracking pocket_imaging pocket_servo pocket_x5_sensors "${x5_cam}" "${x5_vpf}" "${x5_hbmem}"
+        pocket_tracking pocket_imaging pocket_extensions pocket_servo pocket_x5_sensors "${x5_cam}" "${x5_vpf}" "${x5_hbmem}"
         "${x5_dnn}" "${x5_multimedia}" JPEG::JPEG)
 endif()
 
@@ -268,6 +270,10 @@ with tempfile.TemporaryDirectory(prefix='p7b-smoke-') as out:
     add_executable(test_yolo_postprocess tests/inference/test_yolo_postprocess.cpp)
     target_link_libraries(test_yolo_postprocess PRIVATE pocket_yolo_postprocess pocket_tracking)
     add_test(NAME yolo_postprocess COMMAND test_yolo_postprocess)
+
+    add_executable(test_yolo_pose_postprocess tests/inference/test_yolo_pose_postprocess.cpp)
+    target_link_libraries(test_yolo_pose_postprocess PRIVATE pocket_yolo_postprocess)
+    add_test(NAME yolo_pose_postprocess COMMAND test_yolo_pose_postprocess)
 
     add_executable(test_record_and_snapshot tests/record/test_record_and_snapshot.cpp)
     target_link_libraries(test_record_and_snapshot PRIVATE pocket_record)

@@ -453,6 +453,21 @@ input[type="checkbox"] { accent-color: var(--green); width: 14px; height: 14px; 
 .state[data-active="true"] { font-weight: 600; }
 
 .gimbal-body { padding: 14px 15px 15px; }
+.framing-controls {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 6px 10px;
+  margin: 12px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: rgba(9, 12, 16, 0.55);
+  color: var(--ink-dim);
+  font-size: 0.8rem;
+}
+.framing-controls select { min-width: 0; width: 100%; }
+.framing-auto { grid-column: 1 / -1; }
 .dial-shell {
   margin-bottom: 14px;
   padding: 6px 8px;

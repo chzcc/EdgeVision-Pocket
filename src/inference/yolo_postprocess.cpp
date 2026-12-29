@@ -13,8 +13,6 @@
 namespace pocket::inference {
 namespace {
 
-constexpr int dfl_bins = 16;
-constexpr float nms_threshold = 0.45f;
 constexpr std::size_t class_count = 80;
 constexpr std::size_t y_bytes = yolo_side * yolo_side;
 constexpr std::size_t pad_bytes = yolo_pad_rows * yolo_side;
@@ -103,6 +101,42 @@ void copy_rows(Nv12Plane plane, int rows, std::uint8_t* destination) {
     }
 }
 
+bool overlaps_destination(Nv12Plane plane, const std::uint8_t* destination, std::size_t size) {
+    const auto src = reinterpret_cast<std::uintptr_t>(plane.data);
+    const auto dst = reinterpret_cast<std::uintptr_t>(destination);
+    return src <= dst ? dst - src < plane.size : src - dst < size;
+}
+
+template <bool chroma>
+void copy_rotated_rows(Nv12Plane plane, int rows, std::uint8_t* destination) {
+    constexpr std::size_t columns = yolo_width;
+    constexpr std::size_t step = chroma ? 2 : 1;
+    for (int row = 0; row < rows; ++row) {
+        const auto* end = plane.data + (rows - 1 - row) * plane.stride + columns;
+        auto* out = destination + row * columns;
+        std::size_t x = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        for (; x + 16 <= columns; x += 16) {
+            if constexpr (chroma) {
+                std::uint16_t pairs[8];
+                std::memcpy(pairs, end - x - sizeof(pairs), sizeof(pairs));
+                const auto reversed = vrev64q_u16(vld1q_u16(pairs));
+                vst1q_u16(pairs, vextq_u16(reversed, reversed, 4));
+                std::memcpy(out + x, pairs, sizeof(pairs));
+            } else {
+                const auto reversed = vrev64q_u8(vld1q_u8(end - x - 16));
+                vst1q_u8(out + x, vextq_u8(reversed, reversed, 8));
+            }
+        }
+#endif
+        for (; x < columns; x += step) std::memcpy(out + x, end - x - step, step);
+    }
+}
+
+}  // namespace
+
+namespace detail {
+
 float dfl_distance(const float* logits) {
     const float maximum = *std::max_element(logits, logits + dfl_bins);
     float sum = 0;
@@ -125,7 +159,23 @@ float overlap(const tracking::Detection& a, const tracking::Detection& b) {
     return intersection / union_area;
 }
 
-}  // namespace
+void clip_letterboxed_box(tracking::Detection& box) {
+    box.x1 = std::clamp(box.x1, 0.0f, static_cast<float>(yolo_width));
+    box.x2 = std::clamp(box.x2, 0.0f, static_cast<float>(yolo_width));
+    box.y1 = std::clamp(box.y1 - yolo_pad_rows, 0.0f, static_cast<float>(yolo_height));
+    box.y2 = std::clamp(box.y2 - yolo_pad_rows, 0.0f, static_cast<float>(yolo_height));
+}
+
+void rotate_box_180(tracking::Detection& box) {
+    const float left = yolo_width - box.x2;
+    const float top = yolo_height - box.y2;
+    box.x2 = yolo_width - box.x1;
+    box.y2 = yolo_height - box.y1;
+    box.x1 = left;
+    box.y1 = top;
+}
+
+}  // namespace detail
 
 Nv12View packed_yolo_frame(const std::uint8_t* data, std::size_t size) {
     if (!data || size != yolo_frame_bytes) return {};
@@ -157,6 +207,17 @@ bool letterbox_nv12_640x360_to_640x640(Nv12View source, std::uint8_t* destinatio
                                       std::size_t destination_size) {
     if (!copy_nv12_640x360_into_letterbox_640x640(source, destination, destination_size)) return false;
     init_letterbox_nv12_padding_640x640(destination, destination_size);
+    return true;
+}
+
+bool copy_nv12_640x360_rotated180_into_letterbox_640x640(Nv12View source, std::uint8_t* destination,
+                                                       std::size_t destination_size) {
+    if (!destination || destination_size != yolo_input_bytes ||
+        !fits(source.y, yolo_height) || !fits(source.uv, yolo_height / 2) ||
+        overlaps_destination(source.y, destination, destination_size) ||
+        overlaps_destination(source.uv, destination, destination_size)) return false;
+    copy_rotated_rows<false>(source.y, yolo_height, destination + pad_bytes);
+    copy_rotated_rows<true>(source.uv, yolo_height / 2, destination + y_bytes + pad_bytes / 2);
     return true;
 }
 
@@ -203,6 +264,7 @@ bool rotate_nv12_180(const std::uint8_t* src, std::uint8_t* dst, int width, int 
 }
 
 YoloResult YoloPostProcess::decode(const std::array<YoloTensorView, 6>& tensors) const {
+    using namespace detail;
     for (std::size_t index = 0; index < tensors.size(); ++index) {
         const auto& tensor = tensors[index];
         const auto& shape = yolo_output_shapes[index];
@@ -259,24 +321,12 @@ YoloResult YoloPostProcess::decode(const std::array<YoloTensorView, 6>& tensors)
             result.detections.push_back(candidate);
         }
     }
-    for (auto& box : result.detections) {
-        box.x1 = std::clamp(box.x1, 0.0f, static_cast<float>(yolo_width));
-        box.x2 = std::clamp(box.x2, 0.0f, static_cast<float>(yolo_width));
-        box.y1 = std::clamp(box.y1 - yolo_pad_rows, 0.0f, static_cast<float>(yolo_height));
-        box.y2 = std::clamp(box.y2 - yolo_pad_rows, 0.0f, static_cast<float>(yolo_height));
-    }
+    for (auto& box : result.detections) clip_letterboxed_box(box);
     return result;
 }
 
 void rotate_detections_180(std::vector<tracking::Detection>& detections) {
-    for (auto& box : detections) {
-        const float left = yolo_width - box.x2;
-        const float top = yolo_height - box.y2;
-        box.x2 = yolo_width - box.x1;
-        box.y2 = yolo_height - box.y1;
-        box.x1 = left;
-        box.y1 = top;
-    }
+    for (auto& box : detections) detail::rotate_box_180(box);
 }
 
 }  // namespace pocket::inference

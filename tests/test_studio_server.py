@@ -8,12 +8,12 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree
 
-from web.gimbal_controller import (ControlError, DEAD_MAN_NS, Feedback, GimbalController,
+from web.gimbal_controller import (ControlError, DEAD_MAN_NS, FOLLOW_PROFILES, Feedback, GimbalController,
                                    PERIOD_NS, RECENTER_NS, decode_feedback, request_frame)
 from web.server import FRAME_FRESH_NS, Studio, StudioServer, main, servo_telemetry
 
@@ -39,6 +39,9 @@ class StudioServerTest(unittest.TestCase):
         self.studio.gimbal.disarm()
         self.studio.cancel()
         self.studio.record(False)
+        self.studio.framing_preset = "center"
+        self.studio.auto_lock = False
+        self.studio.gimbal.set_follow_profile("standard")
 
     def request(self, path, body=None, headers=None):
         request = Request(self.url + path, headers=headers or {})
@@ -259,14 +262,45 @@ class StudioServerTest(unittest.TestCase):
 
     def test_follow_cancel_estop_and_disarm_zero_both_axes(self):
         for path in ("/api/subject/cancel", "/api/gimbal/estop", "/api/gimbal/disarm"):
-            with self.subTest(path=path):
+            with self.subTest(path=path), patch.object(self.studio.gimbal, "follow_slew", True), \
+                    patch.object(self.studio.gimbal, "follow_plan", return_value=(3, -3)):
                 self.request("/api/subject/select", {"track_id": 7})
                 epoch = self.arm()["epoch"]
                 self.assertEqual(self.request_follow(epoch)[0], 200)
+                self.assertGreater(self.wait_for_gimbal(lambda g: g["nonzero_cmds"] > 0)["nonzero_cmds"], 0)
                 self.assertEqual(self.request(path, {})[2]["gimbal_state"], "OBSERVE")
                 gimbal = self.studio.gimbal.snapshot()
                 self.assertEqual((gimbal["yaw_dps"], gimbal["pitch_dps"], gimbal["nonzero_cmds"]), (0, 0, 0))
                 self.assertEqual(self.request_follow(epoch, 2)[0], 403)
+
+    def test_f2_settings_endpoints(self):
+        path = "/api/framing/preset"
+        for preset, x in (("left_third", 0.33), ("right_third", 0.67), ("center", 0.5)):
+            self.assertEqual(self.request(path, {"preset": preset})[2], {"preset": preset})
+            framing = self.request("/api/telemetry")[2]["framing"]
+            self.assertEqual((framing["preset"], framing["reference_x"], framing["reference_y"]), (preset, x, .35))
+        self.assertEqual(self.request(path, {"preset": []})[0], 400)
+        self.assertEqual(self.request(path, {"preset": "top"})[0], 400)
+        self.assertEqual(self.request(path, {"preset": "center"}, {"Origin": "https://example.org"})[0], 403)
+        self.request("/api/subject/select", {"track_id": 7})
+        framing = self.request("/api/telemetry")[2]["framing"]
+        self.assertEqual(framing["source"], "eye_midpoint")
+        self.assertEqual(set(framing["face_points"]), {"left_eye", "right_eye", "nose"})
+
+        path = "/api/subject/auto_lock"
+        for invalid in (0, 1, None, "true"):
+            self.assertEqual(self.request(path, {"enable": invalid})[0], 400)
+        for enable in (True, False):
+            self.assertEqual(self.request(path, {"enable": enable})[2], {"auto_lock": enable})
+            data = self.request("/api/telemetry")[2]
+            self.assertIs(data["auto_lock"], enable)
+            self.assertFalse(data["gimbal"]["armed"])
+            self.assertEqual(data["gimbal"]["nonzero_cmds"], 0)
+
+        for profile in FOLLOW_PROFILES:
+            self.assertEqual(self.request("/api/gimbal/profile", {"profile": profile})[2], {"follow_profile": profile})
+            self.assertEqual(self.request("/api/telemetry")[2]["gimbal"]["follow_profile"], profile)
+        self.assertEqual(self.request("/api/gimbal/profile", {"profile": "fast"})[0], 400)
 
     def test_recordings_only_list_h264_files_and_basenames(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -345,9 +379,56 @@ class StudioLifecycleTest(unittest.TestCase):
             operations = [call[0] for call in calls.mock_calls]
             self.assertLess(operations.index("open_port"), operations.index("start_bridge"))
             commands = [call.args[0] for call in media.send.call_args_list]
-            self.assertEqual(commands, ["record_start", "cancel", "record_stop"])
+            self.assertEqual(commands, ["set_framing", "set_auto_lock", "record_start", "cancel", "record_stop"])
             self.assertLess(operations.index("start_bridge().close"), operations.index("open_port().close"))
             port.return_value.close.assert_called_once()
+
+    def test_framing_settings_restore_and_forward_on_x5(self):
+        with tempfile.TemporaryDirectory() as directory, patch("web.server.SerialPort"), \
+                patch("web.server.Bridge") as bridge, patch("web.server.time.sleep"):
+            studio = Studio(mode="x5", standby=True, start_worker=False, record_dir=Path(directory))
+            self.addCleanup(studio.close)
+            media = bridge.return_value
+            media.wait.return_value = {"recording": False}
+            stamp = time.perf_counter_ns()
+            studio.post("/api/framing/preset", {"preset": "right_third"}, stamp)
+            studio.post("/api/subject/auto_lock", {"enable": True}, stamp)
+            studio.post("/api/gimbal/profile", {"profile": "cinema"}, stamp)
+            media.send.assert_not_called()
+            studio.start_live()
+            self.assertTrue(studio.gimbal.follow_slew)
+            self.assertEqual(studio.gimbal.snapshot()["follow_profile"], "cinema")
+            media.send.assert_has_calls([call("set_framing", {"preset": "right_third"}, reply=False),
+                                         call("set_auto_lock", {"enable": 1}, reply=False)])
+            with self.assertRaises(ControlError) as stale:
+                studio.post("/api/framing/preset", {"preset": "left_third"}, stamp)
+            self.assertEqual(stale.exception.status, 409)
+            live_stamp = time.perf_counter_ns()
+            studio.post("/api/framing/preset", {"preset": "left_third"}, live_stamp)
+            studio.post("/api/subject/auto_lock", {"enable": False}, live_stamp)
+            studio.stop_live()
+            media.send.reset_mock()
+            studio.start_live()
+            self.assertEqual(media.send.call_args_list, [call("set_framing", {"preset": "left_third"}, reply=False),
+                                                         call("set_auto_lock", {"enable": 0}, reply=False)])
+
+    def test_x5_auto_lock_telemetry_cannot_plan_motion(self):
+        bridge = Mock()
+        now = time.perf_counter_ns()
+        bridge.latest = dict(camera=dict(fresh=True, frame_pts_ns=now - 1), tracks=[{"track_id": 7}],
+                             subject_id=7, subject_epoch=2,
+                             framing=dict(preset="center", reference_x=.5, reference_y=.65,
+                                          anchor=[.4, .7], source="face_partial", face_points=None),
+                             servo=servo_telemetry("active", yaw_rate=3, pitch_rate=-2))
+        studio = Studio(bridge=bridge, start_worker=False)
+        studio.auto_lock = True
+        data = studio.telemetry()
+        self.assertEqual(data["subject_id"], 7)
+        self.assertEqual(data["framing"]["source"], "face_partial")
+        self.assertEqual(data["servo"]["status"], "idle")
+        self.assertFalse(data["gimbal"]["armed"])
+        self.assertEqual(data["gimbal"]["nonzero_cmds"], 0)
+        self.assertIsNone(studio._follow_plan(bridge, now, Feedback()))
 
     def test_concurrent_x5_start_opens_only_one_port_and_bridge(self):
         with tempfile.TemporaryDirectory() as directory, patch("web.server.SerialPort") as port, \
@@ -587,6 +668,61 @@ class GimbalControllerTest(unittest.TestCase):
         self.assertEqual((self.gimbal.snapshot()["state"], self.gimbal.snapshot()["ctrl_hex"]),
                          ("OBSERVE", "90 90 00"))
 
+    def test_follow_profile_validation_and_clamp(self):
+        self.gimbal.follow_plan = lambda now, feedback: (99, -99)
+        for name, max_rate in (("cinema", 4.0), ("standard", 6.0), ("sport", 8.0)):
+            self.gimbal.set_follow_profile(name)
+            self.assertEqual(self.gimbal.snapshot()["follow_profile"], name)
+            self.assertEqual(self.gimbal._follow_rates(self.now), ((max_rate, -max_rate), None))
+        for invalid in ("fast", [], None):
+            with self.assertRaises(ControlError) as error:
+                self.gimbal.set_follow_profile(invalid)
+            self.assertEqual((error.exception.status, str(error.exception)), (400, "invalid follow profile"))
+        self.assertEqual(self.gimbal.snapshot()["follow_profile"], "sport")
+
+    def test_follow_slew_ramps_at_100_hz_and_bypasses_on_loss(self):
+        self.gimbal = GimbalController(clock=lambda: self.now, follow_slew=True,
+                                       follow_plan=lambda now, feedback: (4, -2))
+        self.arm()
+        self.gimbal.follow(True, epoch=self.gimbal.epoch, sequence=1)
+        for i in range(1, 6):
+            self.advance()
+            self.assertEqual(self.gimbal.output, (i / 5, -i / 5))
+        self.gimbal.follow_plan = lambda now, feedback: (-4, 2)
+        self.advance()
+        self.assertEqual(self.gimbal.output, (0.8, -0.8))
+        self.advance(3 * PERIOD_NS)
+        self.assertEqual(self.gimbal.output, (0.3, -0.3))
+        self.gimbal.follow_plan = lambda now, feedback: None
+        self.advance()
+        self.assertEqual((self.gimbal.state, self.gimbal.output), ("OBSERVE", (0, 0)))
+
+    def test_follow_tapers_outward_both_axes_and_revokes_at_limit(self):
+        self.gimbal.follow_plan = lambda now, feedback: (8, -8)
+        for yaw, pitch, expected in ((21.0, 11.0, (6, -6)), (22.0, 12.0, (4.5, -4.5)),
+                                     (23.0, 14.0, (3, -1.5)), (-24.0, -14.0, (6, -6))):
+            with self.subTest(yaw=yaw, pitch=pitch):
+                self.gimbal.feedback = Feedback(mtr_yaw=yaw, mtr_pitch=pitch)
+                self.assertEqual(self.gimbal._follow_rates(self.now), (expected, None))
+        self.gimbal.follow_plan = lambda now, feedback: (-8, 8)
+        self.assertEqual(self.gimbal._follow_rates(self.now), ((-1.5, 1.5), None))
+
+        self.gimbal.follow_plan = lambda now, feedback: (6, -6)
+        self.gimbal.follow_slew = True
+        self.gimbal.feedback = Feedback()
+        self.arm()
+        self.gimbal.follow(True, epoch=self.gimbal.epoch, sequence=1)
+        for _ in range(15):
+            self.advance()
+        self.assertEqual(self.gimbal.output, (3, -3))
+        self.gimbal.feedback = Feedback(mtr_yaw=24.0, mtr_pitch=14.0)
+        self.advance()
+        self.assertEqual(self.gimbal.output, (1.5, -1.5))
+        self.gimbal.feedback = Feedback(mtr_pitch=15.0)
+        self.advance()
+        self.assertEqual((self.gimbal.state, self.gimbal.output, self.gimbal.reason),
+                         ("OBSERVE", (0, 0), "encoder soft limit"))
+
     def test_follow_tick_revokes_on_loss_or_encoder_limit(self):
         for failure in ("loss", "yaw", "pitch"):
             with self.subTest(failure=failure):
@@ -643,6 +779,25 @@ class GimbalControllerTest(unittest.TestCase):
         self.now += PERIOD_NS
         gimbal.tick()
         self.assertEqual((gimbal.state, gimbal.reason), ("OBSERVE", "UART feedback stale"))
+
+    def test_f2_follow_settings_require_current_epoch(self):
+        studio = Studio()
+        self.addCleanup(studio.close)
+        studio.select_subject({"track_id": 7}, time.perf_counter_ns())
+        studio.gimbal.arm(True)
+        epoch = studio.gimbal.snapshot()["epoch"]
+        studio.post("/api/gimbal/follow", {"enable": True, "epoch": epoch, "sequence": 1}, time.perf_counter_ns())
+        for path, body in (("/api/framing/preset", {"preset": "left_third"}),
+                           ("/api/framing/preset", {"preset": "left_third", "epoch": epoch - 1}),
+                           ("/api/gimbal/profile", {"profile": "cinema"}),
+                           ("/api/gimbal/profile", {"profile": "cinema", "epoch": epoch - 1})):
+            with self.subTest(path=path, body=body), self.assertRaises(ControlError) as exc:
+                studio.post(path, body, time.perf_counter_ns())
+            self.assertEqual(exc.exception.status, 409)
+        self.assertEqual(studio.post("/api/framing/preset", {"preset": "left_third", "epoch": epoch}, time.perf_counter_ns()),
+                         {"preset": "left_third"})
+        self.assertEqual(studio.post("/api/gimbal/profile", {"profile": "cinema", "epoch": epoch}, time.perf_counter_ns()),
+                         {"follow_profile": "cinema"})
 
 
 if __name__ == "__main__":

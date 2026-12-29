@@ -11,6 +11,11 @@ const stream = $("stream");
 const rotate = $("rotate");
 const guides = $("guides");
 const gimbalPanel = $("gimbal-panel");
+const framingPreset = $("framing-preset");
+const autoLock = $("auto-lock");
+const followProfile = $("follow-profile");
+const anchorLabels = {eye_midpoint: "EYE", face_partial: "FACE", shoulder_fallback: "SHOULDER",
+  head_safe_bbox: "HEAD", bbox_baseline: "BBOX"};
 const view = {mode: null, telemetry: null, epoch: -1, state: "OBSERVE", ready: false, live: null, online: false};
 const tracks = new Map();
 const directions = [...document.querySelectorAll(".dpad button")];
@@ -101,7 +106,8 @@ function syncGimbal(state, epoch, ready = view.ready) {
   directions.forEach(button => { button.disabled = !manual; });
   $("follow").setAttribute("aria-pressed", Boolean(follow) || state === "FOLLOW");
   $("follow").disabled = !enabled || !(follow || state === "FOLLOW" ||
-    (manual && !motion && ready && view.telemetry?.camera.fresh && view.telemetry.subject_id != null));
+    (manual && !motion && ready && view.telemetry?.camera.fresh && view.telemetry.subject_id != null &&
+      ["active", "in_deadzone"].includes(view.telemetry.servo?.status)));
 }
 
 function closeStream() {
@@ -164,6 +170,12 @@ const telemetryValues = telemetryFields.map(([label]) => {
   return value;
 });
 
+function syncFramingControls(data) {
+  if (!framingPreset.disabled) framingPreset.value = data.framing?.preset ?? "center";
+  if (!autoLock.disabled) autoLock.checked = data.auto_lock === true;
+  if (!followProfile.disabled) followProfile.value = data.gimbal.follow_profile ?? "standard";
+}
+
 function showTelemetry(data) {
   if (data.gimbal.epoch < view.epoch) return;
   if (view.mode !== data.mode) {
@@ -184,8 +196,13 @@ function showTelemetry(data) {
   $("view-mode").textContent = data.mode === "mock" ? "MOCK / CINEMA" :
     stream.hidden ? "X5 / 等待画面" : "X5 / MJPEG";
   const subject = data.subject_id;
-  $("view-subject").textContent = subject == null ? "未锁定" : `主角 #${subject}`;
-  $("view-subject").dataset.locked = subject != null;
+  const autoPreview = Boolean(data.auto_lock && data.servo?.status === "idle" && subject != null);
+  const anchorLabel = anchorLabels[data.framing?.source];
+  $("view-subject").textContent = subject == null ? "未锁定" :
+    autoPreview ? `自动构图 #${subject} · 请点选主角后跟拍` :
+    `主角 #${subject}${anchorLabel ? ` · ${anchorLabel}` : ""}`;
+  $("view-subject").dataset.locked = subject != null && !autoPreview;
+  syncFramingControls(data);
   $("sharpness").textContent = `Y 清晰度 ${number(data.sharpness.laplacian_var)}`;
   if (data.sharpness.label) $("sharpness").title = data.sharpness.label;
   const trackSelect = $("subject-track");
@@ -193,7 +210,7 @@ function showTelemetry(data) {
   if ([...trackSelect.options].slice(1).map(o => Number(o.value)).join() !== ids.join()) {
     trackSelect.replaceChildren(new Option("选择主角", ""), ...ids.map(id => new Option(`主角 #${id}`, id)));
   }
-  trackSelect.value = subject ?? "";
+  trackSelect.value = data.auto_lock && data.servo?.status === "idle" ? "" : subject ?? "";
   trackSelect.disabled = ids.length === 0;
   const active = data.record.active;
   $("record").dataset.recording = active;
@@ -232,8 +249,10 @@ function showTelemetry(data) {
     "missed UART tick": "UART 漏 tick，授权已撤销。",
     "follow observation unavailable": "跟拍观测失效，授权已撤销。", "subject changed": "主角已变更，授权已撤销。",
   };
+  const profileCaps = {cinema: 4, standard: 6, sport: 6};
+  const followCap = profileCaps[g.follow_profile] ?? 6;
   $("gimbal-note").textContent = g.state === "RECENTERING" ? "回中中 · 90 90 00" :
-    g.state === "FOLLOW" ? "视觉跟拍中 · ±6 °/s" :
+    g.state === "FOLLOW" ? `视觉跟拍中 · ±${followCap} °/s` :
     reasons[g.reason] || (g.recenter_result === "centered" && !g.reason ? "已回中 · |mtr_yaw| ≤ 1.5°" : "按住点动，松开归零。");
   telemetryFields.forEach(([, value], index) => { telemetryValues[index].textContent = value(data); });
   if (view.live === "LIVE") {
@@ -826,6 +845,22 @@ function drawErrorVector(anchor, refX, refY) {
   hud.restore();
 }
 
+function drawFacePoints(points) {
+  hud.save();
+  hud.globalAlpha = 0.85;
+  for (const [name, color] of [["left_eye", palette.cyan], ["right_eye", palette.cyan], ["nose", palette.amber]]) {
+    const point = points[name];
+    if (!point) continue;
+    const x = (rotate.checked ? 1 - point[0] : point[0]) * width;
+    const y = (rotate.checked ? 1 - point[1] : point[1]) * height;
+    hud.fillStyle = color;
+    hud.beginPath();
+    hud.arc(x, y, 2.5, 0, Math.PI * 2);
+    hud.fill();
+  }
+  hud.restore();
+}
+
 function drawFrame() {
   if (!$("live").hidden) {
     const data = view.telemetry;
@@ -860,10 +895,10 @@ function drawFrame() {
     }
 
     if (fresh) {
-      const upright = rotate.checked === (view.mode === "x5");
-      const ref = data.framing.reference_y ?? 0.35;
-      const line = (upright ? ref : 1 - ref) * height;
-      const center = width / 2;
+      const refX = data.framing.reference_x ?? 0.5;
+      const refY = data.framing.reference_y ?? (view.mode === "x5" ? 0.65 : 0.35);
+      const center = (rotate.checked ? 1 - refX : refX) * width;
+      const line = (rotate.checked ? 1 - refY : refY) * height;
 
       if (guides.checked) {
         // Rule-of-thirds & 5% safe-area corner marks
@@ -908,7 +943,7 @@ function drawFrame() {
         hud.font = "500 9.5px monospace";
         hud.fillStyle = "rgba(237, 241, 245, 0.72)";
         hud.textAlign = "left";
-        hud.fillText("EYE LINE 0.35", 22, line - 7);
+        hud.fillText(`EYE LINE ${(line / height).toFixed(2)}`, 22, line - 7);
         hud.restore();
       }
 
@@ -941,6 +976,7 @@ function drawFrame() {
       }
 
       if (data.framing.anchor) drawErrorVector(data.framing.anchor, center, line);
+      if (data.framing.face_points) drawFacePoints(data.framing.face_points);
     }
 
     if (dialDirty) {
@@ -1103,6 +1139,25 @@ async function toggleLive() {
 $("live-toggle").addEventListener("click", () => void toggleLive());
 $("standby-start").addEventListener("click", () => void toggleLive());
 $("follow").addEventListener("click", () => void toggleFollow());
+
+for (const [input, path, key] of [[framingPreset, "framing/preset", "preset"],
+  [autoLock, "subject/auto_lock", "enable"], [followProfile, "gimbal/profile", "profile"]]) {
+  input.addEventListener("change", async () => {
+    const value = input === autoLock ? input.checked : input.value;
+    input.disabled = true;
+    let failed = false;
+    try {
+      const payload = input === autoLock ? {[key]: value} : {[key]: value, epoch: view.epoch};
+      await post(path, payload);
+    } catch (error) {
+      failed = true;
+      notice(error.message, true);
+    } finally {
+      input.disabled = false;
+      if (failed && view.telemetry) syncFramingControls(view.telemetry);
+    }
+  });
+}
 
 for (const button of directions) {
   button.addEventListener("pointerdown", event => {

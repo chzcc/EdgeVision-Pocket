@@ -1,4 +1,5 @@
 #include "composition/framing_anchor.hpp"
+#include <algorithm>
 #include <cmath>
 
 namespace pocket::composition {
@@ -14,6 +15,12 @@ tracking::Point2f midpoint(float x1, float y1, float x2, float y2) {
             static_cast<float>((double(y1) + y2) / 2)};
 }
 
+bool valid_box(const tracking::Detection& box) {
+    return box.x1 < box.x2 && box.y1 < box.y2 &&
+           std::isfinite(box.x1) && std::isfinite(box.y1) &&
+           std::isfinite(box.x2) && std::isfinite(box.y2);
+}
+
 }  // namespace
 
 tracking::Point2f preset_reference_px(FramingPreset preset, int width, int height) {
@@ -25,24 +32,33 @@ tracking::Point2f preset_reference_px(FramingPreset preset, int width, int heigh
 }
 
 void FramingAnchor::reset() {
-    eye_minus_shoulder_offset_.reset();
+    has_eye_offset_ = false;
     last_eye_ns_ = 0;
     last_update_ns_ = 0;
+    has_euro_ = false;
 }
 
 AnchorResult FramingAnchor::update(const PoseKeypoints& pose, const tracking::Detection& bbox,
                                   std::uint64_t now_ns) {
+    if (has_euro_ && now_ns <= euro_ns_) has_euro_ = false;
+    auto result = resolve(pose, bbox, now_ns);
+    if (config_.enable_one_euro && result.valid) result.anchor_px = filter(result.anchor_px, now_ns);
+    return result;
+}
+
+AnchorResult FramingAnchor::resolve(const PoseKeypoints& pose, const tracking::Detection& bbox,
+                                   std::uint64_t now_ns) {
     if (config_.mode == AnchorMode::BboxBaseline) {
-        if (!(bbox.x1 < bbox.x2 && bbox.y1 < bbox.y2) ||
-            !std::isfinite(bbox.x1) || !std::isfinite(bbox.y1) ||
-            !std::isfinite(bbox.x2) || !std::isfinite(bbox.y2)) return {};
+        if (!valid_box(bbox)) return {};
         return {AnchorSource::BboxBaseline, midpoint(bbox.x1, bbox.y1, bbox.x2, bbox.y2), 1, true};
     }
     if (now_ns < last_update_ns_ || now_ns < last_eye_ns_) {
-        eye_minus_shoulder_offset_.reset();
+        has_eye_offset_ = false;
         return {};
     }
     last_update_ns_ = now_ns;
+    const bool face_head = config_.mode == AnchorMode::FaceHeadPriority;
+    if (face_head && now_ns - last_eye_ns_ > config_.max_fallback_ns) has_eye_offset_ = false;
     const bool shoulders = reliable(pose.left_shoulder, config_.min_shoulder_score) &&
                            reliable(pose.right_shoulder, config_.min_shoulder_score);
     const auto shoulder = midpoint(pose.left_shoulder.x, pose.left_shoulder.y,
@@ -51,26 +67,91 @@ AnchorResult FramingAnchor::update(const PoseKeypoints& pose, const tracking::De
         reliable(pose.right_eye, config_.min_eye_score)) {
         const auto eye = midpoint(pose.left_eye.x, pose.left_eye.y,
                                   pose.right_eye.x, pose.right_eye.y);
-        last_eye_ns_ = now_ns;
-        eye_minus_shoulder_offset_.reset();
-        if (shoulders) {
-            const tracking::Point2f offset{eye.x - shoulder.x, eye.y - shoulder.y};
-            if (std::isfinite(offset.x) && std::isfinite(offset.y)) {
-                eye_minus_shoulder_offset_ = offset;
-            }
+        if (!face_head) {
+            last_eye_ns_ = now_ns;
+            has_eye_offset_ = false;
         }
+        if (shoulders) learn_offset(eye, shoulder, now_ns);
         return {AnchorSource::EyeMidpoint, eye, 1, true};
     }
-    if (!eye_minus_shoulder_offset_) return {};
-    if (now_ns - last_eye_ns_ > config_.max_fallback_ns) {
-        eye_minus_shoulder_offset_.reset();
+    if (face_head) {
+        double x = 0, y = 0, weight = 0;
+        for (const auto point : {pose.left_eye, pose.right_eye, pose.nose, pose.left_ear, pose.right_ear}) {
+            if (!reliable(point, config_.min_face_score)) continue;
+            x += double(point.score) * point.x;
+            y += double(point.score) * point.y;
+            weight += point.score;
+        }
+        if (weight > 0 && std::isfinite(config_.face_partial_gain_scale)) {
+            const tracking::Point2f face{static_cast<float>(x / weight), static_cast<float>(y / weight)};
+            const bool partial_eye = reliable(pose.left_eye, config_.min_face_score) ||
+                                     reliable(pose.right_eye, config_.min_face_score);
+            if (shoulders && reliable(pose.nose, config_.min_face_score) && (!has_eye_offset_ || partial_eye)) {
+                learn_offset(face, shoulder, now_ns);
+            }
+            return {AnchorSource::FacePartial, face, config_.face_partial_gain_scale, true};
+        }
+    }
+    if (has_eye_offset_ && now_ns - last_eye_ns_ > config_.max_fallback_ns) {
+        has_eye_offset_ = false;
         return {AnchorSource::Expired, {}, 0, false};
     }
-    if (!shoulders || !std::isfinite(config_.fallback_gain_scale)) return {};
-    const tracking::Point2f anchor{shoulder.x + eye_minus_shoulder_offset_->x,
-                                   shoulder.y + eye_minus_shoulder_offset_->y};
-    if (!std::isfinite(anchor.x) || !std::isfinite(anchor.y)) return {};
-    return {AnchorSource::ShoulderFallback, anchor, config_.fallback_gain_scale, true};
+    if (has_eye_offset_ && shoulders && std::isfinite(config_.fallback_gain_scale)) {
+        const tracking::Point2f anchor{shoulder.x + eye_minus_shoulder_offset_.x,
+                                      shoulder.y + eye_minus_shoulder_offset_.y};
+        if (std::isfinite(anchor.x) && std::isfinite(anchor.y)) {
+            return {AnchorSource::ShoulderFallback, anchor, config_.fallback_gain_scale, true};
+        }
+    }
+    if (face_head && valid_box(bbox) && std::isfinite(config_.head_safe_gain_scale)) {
+        const auto x = midpoint(bbox.x1, bbox.y1, bbox.x2, bbox.y2).x;
+        const auto y = static_cast<float>(bbox.y1 + 0.22f * (double(bbox.y2) - bbox.y1));
+        return {AnchorSource::HeadSafeBbox, {x, y}, config_.head_safe_gain_scale, true};
+    }
+    return {};
+}
+
+void FramingAnchor::learn_offset(tracking::Point2f face, tracking::Point2f shoulder, std::uint64_t now_ns) {
+    const tracking::Point2f offset{face.x - shoulder.x, face.y - shoulder.y};
+    if (!std::isfinite(offset.x) || !std::isfinite(offset.y)) return;
+    has_eye_offset_ = true;
+    eye_minus_shoulder_offset_ = offset;
+    last_eye_ns_ = now_ns;
+}
+
+tracking::Point2f FramingAnchor::filter(tracking::Point2f point, std::uint64_t now_ns) {
+    if (!(config_.one_euro_min_cutoff_hz > 0 && config_.one_euro_beta >= 0 && config_.one_euro_d_cutoff_hz > 0) ||
+        !std::isfinite(config_.one_euro_min_cutoff_hz) || !std::isfinite(config_.one_euro_beta) ||
+        !std::isfinite(config_.one_euro_d_cutoff_hz)) return point;
+    if (!has_euro_ || now_ns - euro_ns_ > config_.one_euro_reset_gap_ns) {
+        has_euro_ = true;
+        euro_ns_ = now_ns;
+        euro_x_ = {point.x, point.x, 0};
+        euro_y_ = {point.y, point.y, 0};
+        return point;
+    }
+    const double dt = (now_ns - euro_ns_) * 1e-9;
+    euro_ns_ = now_ns;
+    const auto alpha = [dt](double cutoff) { return 1.0 / (1.0 + 1.0 / (6.283185307179586 * cutoff * dt)); };
+    const auto smooth = [&](FilterAxis& axis, double raw) {
+        const double derivative = (raw - axis.raw) / dt;
+        axis.raw = raw;
+        axis.derivative += alpha(config_.one_euro_d_cutoff_hz) * (derivative - axis.derivative);
+        const double cutoff = config_.one_euro_min_cutoff_hz + config_.one_euro_beta * std::abs(axis.derivative);
+        axis.value += alpha(cutoff) * (raw - axis.value);
+        return static_cast<float>(axis.value);
+    };
+    return {smooth(euro_x_, point.x), smooth(euro_y_, point.y)};
+}
+
+tracking::Point2f headroom_adjusted_reference_px(FramingPreset preset, int width, int height,
+                                                const tracking::Detection& bbox, const AnchorResult& anchor) {
+    auto ref = preset_reference_px(preset, width, height);
+    if (anchor.valid && width > 0 && height > 0 && bbox.y1 < bbox.y2 && std::isfinite(bbox.y1) &&
+        bbox.y1 < 0.08f * height && anchor.anchor_px.y < 0.50f * height) {
+        ref.y = std::min(0.50f * height, ref.y + std::min(0.06f * height, (0.08f * height - bbox.y1) * 0.75f));
+    }
+    return ref;
 }
 
 }  // namespace pocket::composition

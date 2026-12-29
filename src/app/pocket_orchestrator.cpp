@@ -37,7 +37,9 @@ const char* name(composition::AnchorSource value) {
     using composition::AnchorSource;
     switch (value) {
         case AnchorSource::EyeMidpoint: return "eye_midpoint";
+        case AnchorSource::FacePartial: return "face_partial";
         case AnchorSource::ShoulderFallback: return "shoulder_fallback";
+        case AnchorSource::HeadSafeBbox: return "head_safe_bbox";
         case AnchorSource::BboxBaseline: return "bbox_baseline";
         case AnchorSource::Expired: return "expired";
         case AnchorSource::Invalid: return "invalid";

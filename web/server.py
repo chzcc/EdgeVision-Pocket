@@ -32,11 +32,18 @@ FRAME_FRESH_NS = 150_000_000
 MOCK_FRAME_NS = 1_000_000_000 // 30
 NOMINAL_FOCAL_PX = 322.0
 CALIBRATION_ID = "nominal_imx415_fl28_640x360"
+FRAMING_REFERENCES = {"center": 0.50, "left_third": 0.33, "right_third": 0.67}
 
 
 def servo_telemetry(status="idle", yaw=0.0, pitch=0.0, yaw_rate=0.0, pitch_rate=0.0):
     return dict(status=status, calibration_id=CALIBRATION_ID, nominal=True,
                 yaw_err_deg=yaw, pitch_err_deg=pitch, planned_yaw_dps=yaw_rate, planned_pitch_dps=pitch_rate)
+
+
+def framing_telemetry(preset, *, rotated=False):
+    x = FRAMING_REFERENCES[preset]
+    return dict(preset=preset, reference_x=1 - x if rotated else x,
+                reference_y=0.65 if rotated else 0.35, anchor=None, source="invalid", face_points=None)
 
 
 def fresh_frame(camera, now):
@@ -193,6 +200,8 @@ class Studio:
         self.subject_epoch = None
         self.subject_generation = 0
         self.subject_barrier = -1
+        self.framing_preset = "center"
+        self.auto_lock = False
         self.record_lock = threading.Lock()
         self.record_started = None
         self.mock_lock = threading.Lock()
@@ -210,7 +219,7 @@ class Studio:
         return GimbalController(port, live_ready=lambda: self.live_state == "LIVE" and not self.stop_requested
                                 and (bridge.ready() if bridge else self.mode == "mock"),
                                 follow_plan=lambda now, feedback: self._follow_plan(bridge, now, feedback),
-                                initial_epoch=epoch)
+                                initial_epoch=epoch, follow_slew=(self.mode == "x5"))
 
     def start_live(self):
         with self.lifecycle:
@@ -238,7 +247,11 @@ class Studio:
                         command[idx + 1] = str(session_runtime)
                     bridge = Bridge(command, session_runtime)
                     bridge.wait_ready()
-                controller = self._controller(port, bridge, self.gimbal.snapshot()["epoch"] + 1)
+                    bridge.send("set_framing", {"preset": self.framing_preset}, reply=False)
+                    bridge.send("set_auto_lock", {"enable": int(self.auto_lock)}, reply=False)
+                previous = self.gimbal.snapshot()
+                controller = self._controller(port, bridge, previous["epoch"] + 1)
+                controller.set_follow_profile(previous["follow_profile"])
                 if self.start_worker:
                     controller.start()
             except BaseException as exc:
@@ -311,20 +324,29 @@ class Studio:
         frame = now // MOCK_FRAME_NS
         with self.mock_lock:
             subject, generation = self.subject_id, self.subject_generation
-            key = (frame, generation, subject)
+            preset = self.framing_preset
+            key = (frame, generation, subject, preset)
             if key == self.mock_key:
                 return self.mock_sample
             if self.mock_key is None or self.mock_key[1:] != key[1:]:
                 self.mock_active = False
             tracks = self._mock_tracks(feedback, frame * MOCK_FRAME_NS / 1e9 - self.start)
             selected = next((track for track in tracks if track["track_id"] == subject), None)
-            framing = dict(reference_y=0.35, anchor=None, source="mock")
+            framing = framing_telemetry(preset)
+            framing["source"] = "eye_midpoint"
             servo = servo_telemetry()
             if selected:
                 x, y = (selected["x1"] + selected["x2"]) / 2, selected["y1"] + 0.10
                 framing["anchor"] = [x, y]
-                yaw = math.degrees(math.atan2(x * 640 - 320, NOMINAL_FOCAL_PX))
-                pitch = math.degrees(math.atan2(126 - 180, NOMINAL_FOCAL_PX)
+                face = {"left_eye": (x - 0.012, y), "right_eye": (x + 0.012, y), "nose": (x, y + 0.025)}
+                framing["face_points"] = {name: [max(0.0, min(1.0, value)) for value in point]
+                                          for name, point in face.items()}
+                if selected["y1"] < 0.08 and y < 0.50:
+                    framing["reference_y"] += min(0.06, (0.08 - selected["y1"]) * 0.75)
+                ref_x, ref_y = framing["reference_x"], framing["reference_y"]
+                yaw = math.degrees(math.atan2(x * 640 - 320, NOMINAL_FOCAL_PX)
+                                   - math.atan2(ref_x * 640 - 320, NOMINAL_FOCAL_PX))
+                pitch = math.degrees(math.atan2(ref_y * 360 - 180, NOMINAL_FOCAL_PX)
                                      - math.atan2(y * 360 - 180, NOMINAL_FOCAL_PX))
                 magnitude = math.hypot(yaw, pitch)
                 self.mock_active = magnitude > 0.8 if self.mock_active else magnitude >= 1.8
@@ -392,9 +414,11 @@ class Studio:
         now = time.perf_counter_ns()
         live_state, bridge, controller = self.live_state, self.bridge, self.gimbal
         connected = live_state == "LIVE" and bool(bridge and bridge.connected())
+        preset, auto_lock = self.framing_preset, self.auto_lock
+        framing = framing_telemetry(preset, rotated=self.mode == "x5")
         servo = servo_telemetry()
         if live_state == "STANDBY":
-            camera, bpu, tracks, subject, framing, sharpness = {"fresh": False}, {}, [], None, {}, {}
+            camera, bpu, tracks, subject, sharpness = {"fresh": False}, {}, [], None, {}
             record = {"active": False}
         elif self.mode == "x5":
             latest = bridge.latest if connected else {}
@@ -406,13 +430,19 @@ class Studio:
             tracks = latest.get("tracks", []) if camera.get("fresh") else []
             bpu = latest.get("bpu", {})
             record = latest.get("record", {"active": False})
+            reported_subject = latest.get("subject_id")
             with self.subject_lock:
-                subject = self.subject_id if (tracks and latest.get("subject_id") == self.subject_id
-                                              and latest.get("subject_epoch") == self.subject_epoch) else None
-            framing = latest.get("framing", {})
-            if subject is None:
-                framing = {"reference_y": framing.get("reference_y", 0.35)}
-            else:
+                manual = (reported_subject is not None and reported_subject == self.subject_id
+                          and latest.get("subject_epoch") == self.subject_epoch)
+                # Expose the automatic composition lock without installing a manual follow epoch.
+                automatic = auto_lock and bool(tracks) and camera["frame_pts_ns"] > self.subject_barrier
+                subject = reported_subject if tracks and (manual or automatic) else None
+            if subject is not None:
+                reported = latest.get("framing", {})
+                framing.update({name: reported[name] for name in ("anchor", "source", "face_points") if name in reported})
+                if reported.get("preset") == preset:
+                    framing.update(reported)
+            if manual and subject is not None:
                 servo = latest.get("servo", servo)
             sharpness = latest.get("sharpness", {}) if camera.get("fresh") else {}
         else:
@@ -425,7 +455,7 @@ class Studio:
         if live_state == "LIVE" and started is not None and (self.mode == "mock" or connected):
             record = {**record, "active": True, "elapsed_s": time.monotonic() - started}
         return dict(mode=self.mode, camera=camera, bpu=bpu, tracks=tracks, subject_id=subject,
-                    framing=framing, servo=servo, sharpness=sharpness, system=self._system(bridge),
+                    framing=framing, auto_lock=auto_lock, servo=servo, sharpness=sharpness, system=self._system(bridge),
                     gimbal=controller.snapshot(), record=record, live_state=live_state,
                     standby_supported=True, bridge_connected=connected)
 
@@ -635,6 +665,41 @@ class Studio:
                     raise ControlError(409, "stale follow request")
                 self.gimbal.follow(body.get("enable"), epoch=body.get("epoch"),
                                    sequence=body.get("sequence"), received_ns=stamp)
+        elif path == "/api/framing/preset":
+            if self.live_state == "LIVE":
+                if stamp <= self.live_barrier_ns:
+                    raise ControlError(409, "stale live session request")
+                if "epoch" in body and body.get("epoch") != self.gimbal.snapshot()["epoch"]:
+                    raise ControlError(409, "stale framing epoch")
+                if self.gimbal.snapshot()["state"] == "FOLLOW" and body.get("epoch") is None:
+                    raise ControlError(409, "framing change during follow requires current epoch")
+            preset = body.get("preset")
+            if not isinstance(preset, str) or preset not in FRAMING_REFERENCES:
+                raise ControlError(400, "invalid framing preset")
+            if self.live_state == "LIVE" and self.mode == "x5" and self.bridge:
+                self.bridge.send("set_framing", {"preset": preset}, reply=False)
+            self.framing_preset = preset
+            return {"preset": preset}
+        elif path == "/api/subject/auto_lock":
+            if self.live_state == "LIVE" and stamp <= self.live_barrier_ns:
+                raise ControlError(409, "stale live session request")
+            enable = body.get("enable")
+            if type(enable) is not bool:
+                raise ControlError(400, "enable must be a boolean")
+            if self.live_state == "LIVE" and self.mode == "x5" and self.bridge:
+                self.bridge.send("set_auto_lock", {"enable": int(enable)}, reply=False)
+            self.auto_lock = enable
+            return {"auto_lock": enable}
+        elif path == "/api/gimbal/profile":
+            if self.live_state == "LIVE":
+                if stamp <= self.live_barrier_ns:
+                    raise ControlError(409, "stale live session request")
+                if "epoch" in body and body.get("epoch") != self.gimbal.snapshot()["epoch"]:
+                    raise ControlError(409, "stale profile epoch")
+                if self.gimbal.snapshot()["state"] == "FOLLOW" and body.get("epoch") is None:
+                    raise ControlError(409, "profile change during follow requires current epoch")
+            self.gimbal.set_follow_profile(body.get("profile"))
+            return {"follow_profile": self.gimbal.snapshot()["follow_profile"]}
         else:
             raise ControlError(404, "unknown endpoint")
         return self.status()
@@ -789,6 +854,7 @@ def main(argv=None):
     parser.add_argument("--bridge", type=Path)
     parser.add_argument("--record-dir", type=Path)
     parser.add_argument("--model", type=Path)
+    parser.add_argument("--detector-mode", choices=("pose", "detect"))
     parser.add_argument("--no-bpu", action="store_true")
     parser.add_argument("--standby", action="store_true", help="serve the website without opening live hardware")
     args = parser.parse_args(argv)
@@ -808,6 +874,8 @@ def main(argv=None):
                 command = [str(args.bridge.resolve()), "--runtime-dir", directory, "--record-dir", str(record_dir)]
                 if args.no_bpu:
                     command.append("--no-bpu")
+                if args.detector_mode:
+                    command.extend(("--detector-mode", args.detector_mode))
                 if args.model:
                     command.extend(("--model", str(args.model.resolve())))
             server.studio = Studio(mode=args.mode, record_dir=record_dir, standby=args.standby,
