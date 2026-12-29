@@ -128,6 +128,10 @@ if(POCKET_ENABLE_X5_SDK)
     target_link_libraries(pocket_vision_bench PRIVATE pocket_yolo_postprocess pocket_tracking
         pocket_x5_sensors "${x5_cam}" "${x5_vpf}" "${x5_hbmem}" "${x5_dnn}")
 
+    add_executable(pocket_p7a_capture src/app/p7a_capture.cpp src/media/x5_camera.cpp)
+    target_link_libraries(pocket_p7a_capture PRIVATE pocket_imaging pocket_x5_sensors
+        "${x5_cam}" "${x5_vpf}" "${x5_hbmem}")
+
     add_executable(pocket_video_eval src/app/video_eval.cpp src/inference/bpu_yolo.cpp)
     target_include_directories(pocket_video_eval SYSTEM PRIVATE "${x5_dnn_include}")
     target_link_libraries(pocket_video_eval PRIVATE pocket_yolo_postprocess pocket_tracking
