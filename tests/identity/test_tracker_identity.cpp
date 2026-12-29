@@ -130,8 +130,10 @@ void coasting() {
     const auto recovery = selector.select({2, 2}, plain, {a}, edge + 2).epoch;
     CHECK(selector.update(1, recovery, edge + 3, edge + 3, {}).status == UpdateStatus::Coasting);
     const auto recovered = selector.update(1, recovery, edge + 4, edge + 4, {a});
-    CHECK(recovered.status == UpdateStatus::Ok && recovered.observation);
-    CHECK(recovered.observation->track_id == a.track_id && recovered.observation->epoch == recovery);
+    CHECK(recovered.status == UpdateStatus::Coasting && !recovered.observation);
+    CHECK(selector.rebind_track(1, recovery, a.track_id, edge + 5, edge + 5, {a}));
+    CHECK(selector.current_observation() && selector.current_observation()->track_id == a.track_id);
+    CHECK(selector.current_observation()->epoch == recovery);
 }
 
 void rebind() {
@@ -146,7 +148,8 @@ void rebind() {
     const auto epoch = selector.select({2, 2}, plain, {a}, 1).epoch;
     CHECK(!selector.rebind_track(1, epoch, 8, 2, 2, {replacement}));
     CHECK(selector.update(1, epoch, 2, 2, {replacement}).status == UpdateStatus::Coasting);
-    CHECK(!selector.rebind_track(1, epoch, 8, 2, 2, {replacement}));
+    // Reject strictly older timestamps; same-frame rebind is allowed for immediate Re-ID.
+    CHECK(!selector.rebind_track(1, epoch, 8, 1, 2, {replacement}));
     CHECK(!selector.rebind_track(2, epoch, 8, 3, 3, {replacement}));
     CHECK(!selector.rebind_track(1, epoch + 1, 8, 3, 3, {replacement}));
     CHECK(!selector.rebind_track(1, epoch, 8, 4, 3, {replacement}));

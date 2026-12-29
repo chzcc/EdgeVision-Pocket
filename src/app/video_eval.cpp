@@ -206,7 +206,7 @@ public:
                 const std::vector<inference::PoseDetection>& poses, std::optional<std::uint64_t> select_frame) {
         const auto stamp = frame.pts_ns;
         const auto tracks = tracker_.update(frame.detections, stamp);
-        tracking::EvalTracks recorded{frame.frame_idx, stamp, tracks, 0, selector_.state()};
+        tracking::EvalTracks recorded{frame.frame_idx, stamp, tracks, 0, false, selector_.state()};
         if (selector_.state() == tracking::SubjectState::Observing) {
             if (!select_frame || *select_frame == frame.frame_idx) select(tracks, bytes, stamp);
             recorded.locked_id = selector_.locked_track_id();
@@ -231,6 +231,7 @@ public:
             }
         }
         recorded.locked_id = selector_.locked_track_id();
+        recorded.has_authorized_observation = result.observation.has_value();
         recorded.selector_state = selector_.state();
         frames_.push_back(std::move(recorded));
         if (!result.observation) {
