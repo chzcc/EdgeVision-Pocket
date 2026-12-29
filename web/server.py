@@ -2,6 +2,7 @@
 
 import argparse
 from collections import deque
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -42,6 +43,9 @@ MEDIA_OPTIONS = {
 }
 LIVE_GIMBAL_PATHS = ("/api/gimbal/arm", "/api/gimbal/jog", "/api/gimbal/follow",
                      "/api/gimbal/recenter", "/api/gimbal/preset")
+JPEG_MAX_AGE_NS = 750_000_000
+PRESET_JPEG_WINDOW_NS = 250_000_000
+JPEG_PTS_TAG = b"EP-PTS\x00"
 
 
 def servo_telemetry(status="idle", yaw=0.0, pitch=0.0, yaw_rate=0.0, pitch_rate=0.0):
@@ -77,6 +81,7 @@ class Bridge:
         self.eof = False
         self.serial = 0
         self.pending = {}
+        self.recent_jpegs = deque(maxlen=6)
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
         try:
             os.set_blocking(self.process.stdin.fileno(), False)
@@ -155,16 +160,51 @@ class Bridge:
         if not self.ready():
             return None
         try:
-            path = self.runtime / "live.jpg"
-            with path.open("rb") as image:
-                if time.time() - os.fstat(image.fileno()).st_mtime > 0.75:
-                    return None
+            with (self.runtime / "live.jpg").open("rb") as image:
                 data = image.read(1024 * 1024 + 1)
         except OSError:
             return None
         if 4 < len(data) <= 1024 * 1024 and data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9"):
-            return data
+            # The timestamp travels in the atomically replaced JPEG. Telemetry may
+            # already describe a different file when the open/read races a publish.
+            stamp = self._jpeg_pts(data)
+            now = time.perf_counter_ns()
+            with self.condition:
+                previous = self.recent_jpegs[-1] if self.recent_jpegs else None
+                if stamp is None:
+                    if "jpeg_pts_ns" in self.latest.get("camera", {}):
+                        return None
+                    stamp = previous[0] if previous and previous[1] == data else now
+                if 0 <= now - stamp <= JPEG_MAX_AGE_NS:
+                    if previous is None or stamp > previous[0]:
+                        self.recent_jpegs.append((stamp, data))
+                    return data
         return None
+
+    @staticmethod
+    def _jpeg_pts(data):
+        offset = 2
+        while (offset + 4 <= len(data) and data[offset] == 0xff
+               and 0xe0 <= data[offset + 1] <= 0xef):
+            size = int.from_bytes(data[offset + 2:offset + 4], "big")
+            end = offset + 2 + size
+            if size < 2 or end > len(data):
+                break
+            tag_start = offset + 4
+            stamp_start = tag_start + len(JPEG_PTS_TAG)
+            if (data[offset + 1] == 0xef and end == stamp_start + 8
+                    and data[tag_start:stamp_start] == JPEG_PTS_TAG):
+                return int.from_bytes(data[stamp_start:end], "big")
+            offset = end
+        return None
+
+    def preset_jpeg(self, settled_ns, after_ns):
+        self.jpeg()
+        now = time.perf_counter_ns()
+        with self.condition:
+            return next(((stamp, data) for stamp, data in self.recent_jpegs
+                         if after_ns < stamp <= now and now - stamp <= JPEG_MAX_AGE_NS
+                         and 0 <= stamp - settled_ns <= PRESET_JPEG_WINDOW_NS), None)
 
     def close(self):
         try:
@@ -190,9 +230,10 @@ class Bridge:
 
 class Studio:
     def __init__(self, bridge=None, port=None, record_dir=None, *, start_worker=True,
-                 mode=None, standby=False, bridge_command=None, runtime=None):
+                 mode=None, standby=False, bridge_command=None, runtime=None, no_gimbal=False):
         self.bridge, self.record_dir = bridge, record_dir
         self.mode = mode or ("x5" if bridge else "mock")
+        self.no_gimbal = self.mode == "x5" and no_gimbal
         self.instance_id = uuid4().hex[:12]
         self.bridge_command, self.runtime = bridge_command, runtime
         self.session_seq = 0
@@ -227,18 +268,20 @@ class Studio:
         self.preset_shots = deque(maxlen=128) if record_dir is not None else None
         self.preset_saver_stop = threading.Event()
         self.preset_saver = None
-        self.gimbal = self._controller(port, bridge)
+        self.gimbal = self._controller(None if self.no_gimbal else port, bridge)
         if self.live_state == "STANDBY":
             self.gimbal.feedback = None
             if not standby:
                 self.start_live()
-        elif start_worker:
+        elif start_worker and not self.no_gimbal:
             self.gimbal.start()
 
     def _controller(self, port, bridge, epoch=0):
-        return GimbalController(port, live_ready=lambda: self.live_state == "LIVE" and not self.stop_requested
+        return GimbalController(port, live_ready=lambda: not self.no_gimbal and self.live_state == "LIVE"
+                                and not self.stop_requested
                                 and (bridge.ready() if bridge else self.mode == "mock"),
-                                follow_plan=lambda now, feedback: self._follow_plan(bridge, now, feedback),
+                                follow_plan=lambda now, feedback: self._follow_plan(bridge, now, feedback,
+                                                                                    guarded=port is not None),
                                 initial_epoch=epoch, follow_slew=(self.mode == "x5"), preset_shots=self.preset_shots)
 
     def start_live(self):
@@ -254,7 +297,8 @@ class Studio:
                         cooldown = 1.0 - (time.monotonic() - self.last_stop_mono)
                         if cooldown > 0:
                             time.sleep(cooldown)
-                    port = SerialPort()
+                    if not self.no_gimbal:
+                        port = SerialPort()
                     self.record_dir.mkdir(parents=True, exist_ok=True)
                     self.session_seq += 1
                     session_runtime = None
@@ -278,7 +322,7 @@ class Studio:
                 previous = self.gimbal.snapshot()
                 controller = self._controller(port, bridge, previous["epoch"] + 1)
                 controller.set_follow_profile(previous["follow_profile"])
-                if self.start_worker:
+                if self.start_worker and not self.no_gimbal:
                     controller.start()
             except BaseException as exc:
                 try:
@@ -398,9 +442,12 @@ class Studio:
             self.mock_sample = (camera, tracks, subject if selected else None, framing, servo)
             return self.mock_sample
 
-    def _set_subject_binding(self, subject, epoch=None):
+    def _set_subject_binding(self, subject, epoch=None, *, advance=False):
         with self.subject_binding_lock:
             self.subject_id, self.subject_epoch = subject, epoch
+            if advance:
+                self.subject_generation += 1
+            return self.subject_generation
 
     def _matches_subject(self, bridge, latest, visible):
         # FOLLOW calls this under the gimbal lock. Binding updates have their own lock.
@@ -417,7 +464,7 @@ class Studio:
                 return True
             return False
 
-    def _follow_plan(self, bridge, now, feedback):
+    def _follow_plan(self, bridge, now, feedback, *, guarded=False):
         if bridge:
             for _ in range(2):
                 latest = bridge.latest
@@ -426,7 +473,7 @@ class Studio:
                 subject = latest.get("subject_id")
                 if not fresh_frame(camera, now):
                     return None
-                if servo.get("status") == "searching":
+                if latest.get("tracking_state") == "searching" or servo.get("status") == "searching":
                     if self._matches_subject(bridge, latest, False):
                         return (0.0, 0.0)
                     if latest is not bridge.latest:
@@ -451,7 +498,26 @@ class Studio:
         if servo.get("status") != "active":
             return None
         rates = servo.get("planned_yaw_dps"), servo.get("planned_pitch_dps")
-        return rates if all(type(rate) is int or type(rate) is float and math.isfinite(rate) for rate in rates) else None
+        if not all(type(rate) is int or type(rate) is float and math.isfinite(rate) for rate in rates):
+            return None
+        if not bridge or not guarded or not any(rates):
+            return rates
+        with self.subject_binding_lock:
+            binding = subject, latest.get("subject_epoch"), self.subject_generation
+
+        def valid(write_now):
+            return (bridge is self.bridge and bridge.latest is latest
+                    and binding == (self.subject_id, self.subject_epoch, self.subject_generation)
+                    and latest.get("tracking_state") == "locked" and fresh_frame(camera, write_now))
+
+        @contextmanager
+        def guard():
+            # Selection takes subject_lock before the controller lock. Only take
+            # the binding lock here, with telemetry publication serialized by condition.
+            with bridge.condition, self.subject_binding_lock:
+                yield valid
+
+        return (*rates, guard)
 
     def _system(self, bridge):
         path = self.record_dir or WEB
@@ -541,7 +607,7 @@ class Studio:
         return dict(instance_id=self.instance_id, mode=self.mode, camera=camera, bpu=bpu, tracks=tracks, subject_id=subject,
                     tracking_state=tracking_state, eis=eis, gesture=gesture,
                     framing=framing, auto_lock=auto_lock, servo=servo, sharpness=sharpness, system=self._system(bridge),
-                    gimbal=controller.snapshot(), record=record, live_state=live_state,
+                    gimbal=dict(controller.snapshot(), no_gimbal=self.no_gimbal), record=record, live_state=live_state,
                     standby_supported=True, bridge_connected=connected)
 
     def status(self):
@@ -574,9 +640,7 @@ class Studio:
                 raise ControlError(409, "stale subject selection")
             self.gimbal.cancel_follow(stamp)
             self.subject_barrier = stamp
-            self.subject_generation += 1
-            generation = self.subject_generation
-            self._set_subject_binding(None)
+            generation = self._set_subject_binding(None, advance=True)
             bridge = self.bridge
             if bridge:
                 if not bridge.ready():
@@ -602,8 +666,7 @@ class Studio:
             now = time.perf_counter_ns()
             self.gimbal.cancel_follow(now)
             self.subject_barrier = now
-            self.subject_generation += 1
-            self._set_subject_binding(None)
+            self._set_subject_binding(None, advance=True)
             bridge = self.bridge
             if bridge:
                 try:
@@ -716,18 +779,32 @@ class Studio:
 
     def _save_preset_shots(self):
         instance = uuid4().hex
+        previous_run, previous_jpeg_ns = None, -1
         while not self.preset_saver_stop.is_set():
             try:
-                controller, run_id, mode, index, yaw, pitch = self.preset_shots.popleft()
+                controller, run_id, mode, index, yaw, pitch, settled_ns = self.preset_shots.popleft()
             except IndexError:
                 self.preset_saver_stop.wait(0.02)
                 continue
             if controller is not self.gimbal or self.live_state != "LIVE":
                 continue
             try:
-                jpeg = self.bridge.jpeg() if (self.mode == "x5" and self.bridge) else (None if self.mode == "x5" else self.jpeg())
-                if jpeg:
-                    mime, data = "image/jpeg", jpeg
+                if self.mode == "x5":
+                    run = (controller, run_id)
+                    if run != previous_run:
+                        previous_run, previous_jpeg_ns = run, -1
+                    bridge = self.bridge
+                    sample = bridge.preset_jpeg(settled_ns, previous_jpeg_ns) if bridge else None
+                    while (sample is None and bridge is not None and bridge is self.bridge
+                           and not self.stop_requested
+                           and time.perf_counter_ns() - settled_ns < PRESET_JPEG_WINDOW_NS):
+                        if self.preset_saver_stop.wait(0.02):
+                            break
+                        sample = bridge.preset_jpeg(settled_ns, previous_jpeg_ns)
+                    if sample is None:
+                        raise ControlError(503, "no verified JPEG near preset waypoint")
+                    jpeg_ns, data = sample
+                    mime = "image/jpeg"
                 elif not self.stop_requested:
                     mime, data = self.snapshot()
                 else:
@@ -751,6 +828,8 @@ class Studio:
                 except OSError:
                     shot.unlink(missing_ok=True)
                     raise
+                if self.mode == "x5":
+                    previous_jpeg_ns = jpeg_ns
             except (OSError, ControlError, ValueError, KeyError, TypeError, AttributeError) as exc:
                 print(f"Studio preset {run_id}, shot {index}: {exc}", file=sys.stderr)
 
@@ -768,6 +847,8 @@ class Studio:
 
     def control(self, path, body, stamp):
         if path in LIVE_GIMBAL_PATHS:
+            if self.no_gimbal:
+                raise ControlError(403, "gimbal disabled (--no-gimbal)")
             if self.live_state != "LIVE":
                 raise ControlError(403, "live media is in standby")
             if stamp <= self.live_barrier_ns:
@@ -979,8 +1060,11 @@ class StudioHandler(BaseHTTPRequestHandler):
                 raw_body = self.rfile.read(peek_len)
             else:
                 raw_body = b""
-            if studio.live_state == "STANDBY" and path in LIVE_GIMBAL_PATHS:
-                raise ControlError(403, "live media is in standby")
+            if path in LIVE_GIMBAL_PATHS:
+                if studio.no_gimbal:
+                    raise ControlError(403, "gimbal disabled (--no-gimbal)")
+                if studio.live_state == "STANDBY":
+                    raise ControlError(403, "live media is in standby")
             if path == "/api/record/start" and studio.live_state == "STANDBY":
                 raise ControlError(409, "live media is in standby")
             if path == "/api/gimbal/jog" and not studio.gimbal.snapshot()["armed"]:
@@ -1020,6 +1104,7 @@ def main(argv=None):
     parser.add_argument("--model", type=Path)
     parser.add_argument("--detector-mode", choices=("pose", "detect"))
     parser.add_argument("--no-bpu", action="store_true")
+    parser.add_argument("--no-gimbal", action="store_true", help="run X5 live media without opening the gimbal UART")
     parser.add_argument("--standby", action="store_true", help="serve the website without opening live hardware")
     args = parser.parse_args(argv)
     if args.mode == "x5" and (not sys.platform.startswith("linux") or not args.bridge or not args.record_dir):
@@ -1043,7 +1128,7 @@ def main(argv=None):
                 if args.model:
                     command.extend(("--model", str(args.model.resolve())))
             server.studio = Studio(mode=args.mode, record_dir=record_dir, standby=args.standby,
-                                   bridge_command=command, runtime=runtime)
+                                   bridge_command=command, runtime=runtime, no_gimbal=args.no_gimbal)
             try:
                 print(f"Pocket Studio ({args.mode}) http://localhost:{server.server_port}", flush=True)
                 server.serve_forever()

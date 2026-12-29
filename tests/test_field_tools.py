@@ -1,12 +1,16 @@
 import csv
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from queue import Queue
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
-from scripts.field import batch_p3_eval
+from scripts.field import batch_p3_eval, bench_eco_and_pose, stitch_panorama
 
 
 FIELD_SCRIPTS = Path(__file__).resolve().parents[1] / "scripts" / "field"
@@ -90,6 +94,163 @@ class FieldToolsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("install Pillow or OpenCV", result.stderr)
         self.assertFalse(output.exists())
+
+    def test_stitch_panorama_rejects_symlink_input(self):
+        manifest, link = self.root / "manifest.json", self.root / "link.ppm"
+        target = self.root / "source.ppm"
+        target.write_bytes(b"P6\n1 1\n255\n\xff\x00\x00")
+        manifest.write_text(json.dumps(dict(mode="panorama", shots=[link.name])), encoding="utf-8")
+        try:
+            link.symlink_to(target)
+        except OSError:
+            # Windows can deny symlink creation to an unprivileged test runner.
+            with patch.object(Path, "is_symlink", autospec=True, side_effect=lambda path: path == link):
+                with self.assertRaisesRegex(ValueError, "regular file inside"):
+                    stitch_panorama.load_manifest(manifest)
+        else:
+            with self.assertRaisesRegex(ValueError, "regular file inside"):
+                stitch_panorama.load_manifest(manifest)
+
+    def test_stitch_panorama_rejects_absolute_path_outside_manifest(self):
+        folder = self.root / "shots"
+        folder.mkdir()
+        manifest = folder / "manifest.json"
+        outside = self.root / "outside.ppm"
+        outside.write_bytes(b"P6\n1 1\n255\n\xff\x00\x00")
+        manifest.write_text(json.dumps(dict(mode="panorama", shots=[outside.as_posix()])), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "invalid relative shot filename"):
+            stitch_panorama.load_manifest(manifest)
+
+    def test_stitch_panorama_joins_multiple_ppm_images_horizontally(self):
+        class PpmImage:
+            """Pixel I/O fixture for the Pillow adapter using binary RGB PPM."""
+
+            def __init__(self, size, pixels=None):
+                self.size = size
+                self.width, self.height = size
+                self.pixels = bytearray(pixels) if pixels is not None else bytearray(size[0] * size[1] * 3)
+
+            @classmethod
+            def open(cls, path):
+                magic, size, maximum, pixels = path.read_bytes().split(b"\n", 3)
+                if (magic, maximum) != (b"P6", b"255"):
+                    raise ValueError("invalid test PPM")
+                return cls(tuple(map(int, size.split())), pixels)
+
+            @classmethod
+            def new(cls, mode, size):
+                return cls(size).convert(mode)
+
+            def convert(self, mode):
+                if mode != "RGB":
+                    raise ValueError("expected RGB image")
+                return self
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def paste(self, image, position):
+                x, y = position
+                width, height = image.size
+                for row in range(height):
+                    start = 3 * ((row + y) * self.size[0] + x)
+                    self.pixels[start:start + 3 * width] = image.pixels[row * 3 * width:(row + 1) * 3 * width]
+
+            def save(self, path):
+                path.write_bytes(f"P6\n{self.size[0]} {self.size[1]}\n255\n".encode() + self.pixels)
+
+        red, blue = b"\xff\x00\x00", b"\x00\x00\xff"
+        left, right, out = (self.root / name for name in ("left.ppm", "right.ppm", "strip.ppm"))
+        left.write_bytes(b"P6\n2 2\n255\n" + red * 4)
+        right.write_bytes(b"P6\n1 2\n255\n" + blue * 2)
+        self.assertEqual(stitch_panorama.pillow_strip(PpmImage, [left, right], out, 0), (3, 2))
+        self.assertEqual(out.read_bytes(), b"P6\n3 2\n255\n" + (red * 2 + blue) * 2)
+
+    def test_eco_and_pose_summary_uses_counter_deltas_and_percentiles(self):
+        samples = [
+            dict(mono_ns=1_000_000_000, power_mode="eco_10hz", infer_frames=40, jpeg_frames=20,
+                 preview_drops=2, frame_age_ms=5, infer_ms=8, cpu_percent=None, rss_kib=4096, temp_c=52),
+            dict(mono_ns=2_000_000_000, power_mode="eco_10hz", infer_frames=50, jpeg_frames=24,
+                 preview_drops=2, frame_age_ms=10, infer_ms=10, cpu_percent=35),
+            dict(mono_ns=3_000_000_000, power_mode="active_30hz", infer_frames=60, jpeg_frames=28,
+                 preview_drops=3, frame_age_ms=50, cpu_percent=40),
+        ]
+        summary = bench_eco_and_pose.summarize(samples)
+        self.assertEqual(summary["power_mode"], {"eco_10hz": 2, "active_30hz": 1})
+        self.assertEqual((summary["samples"], summary["bpu_fps"], summary["jpeg_fps"], summary["preview_drops"]),
+                         (3, 10, 4, 1))
+        self.assertEqual(summary["frame_age_ms"], dict(p50=10, p95=50, max=50))
+        self.assertEqual(summary["cpu_percent"], dict(p50=35, p95=40, max=40))
+        self.assertEqual(summary["rss_kib"]["max"], 4096)
+        self.assertEqual(summary["temp_c"]["max"], 52)
+        self.assertFalse(summary["counter_reset"])
+        samples[1].update(infer_frames=1, jpeg_frames=0, preview_drops=0)
+        reset = bench_eco_and_pose.summarize(samples)
+        self.assertTrue(reset["counter_reset"])
+        self.assertEqual((reset["bpu_fps"], reset["jpeg_fps"], reset["preview_drops"]), (None, None, None))
+        self.assertIsNone(bench_eco_and_pose.summarize([])["bpu_fps"])
+        with patch.object(bench_eco_and_pose.sys, "platform", "win32"):
+            self.assertEqual(bench_eco_and_pose.ProcessMetrics(1).sample(1),
+                             dict(cpu_percent=None, rss_kib=None, temp_c=None))
+
+    def test_eco_phase_waits_for_verified_power_mode(self):
+        def frame(second, mode, infer):
+            stamp = second * 1_000_000_000
+            return stamp, dict(type="telemetry", camera=dict(fresh=True, frame_pts_ns=stamp),
+                               bpu=dict(power_mode=mode, infer_frames=infer))
+
+        for verified in (True, False):
+            with self.subTest(verified=verified):
+                messages = Queue()
+                messages.put((1_000_000_000, dict(type="ack", id=2, ok=True)))
+                messages.put(frame(2, "active_30hz", 20))
+                messages.put(frame(3, "eco_10hz" if verified else "active_30hz", 50))
+                if verified:
+                    messages.put(frame(4, "eco_10hz", 60))
+                with patch.object(bench_eco_and_pose, "next_message", side_effect=lambda queue, _: (
+                        queue.get_nowait() if not queue.empty() else None)), \
+                        patch.object(bench_eco_and_pose.time, "monotonic", return_value=1), \
+                        patch.object(bench_eco_and_pose, "ProcessMetrics") as metrics:
+                    metrics.return_value.sample.return_value = {}
+                    summary = bench_eco_and_pose.phase(Mock(), messages, 2, True, 1, 3)
+                self.assertEqual(summary["eco_verified"], verified)
+                if verified:
+                    self.assertEqual((summary["status"], summary["samples"], summary["bpu_fps"]), ("ok", 2, 10))
+                    self.assertEqual(summary["power_mode"], {"eco_10hz": 2})
+                else:
+                    self.assertEqual((summary["status"], summary["samples"]), ("unverified_eco_mode", 0))
+                    report = dict(bridge_exit_code=0, status=summary["status"], eco_verified=False,
+                                  phases={"eco_10hz": summary})
+                    self.output.mkdir()
+                    bench_eco_and_pose.write_report(self.output, report)
+                    self.assertFalse(self.read_json("summary.json")["eco_verified"])
+                    self.assertIn("unverified_eco_mode", (self.output / "REPORT.md").read_text(encoding="utf-8"))
+
+        mixed = Queue()
+        mixed.put((1_000_000_000, dict(type="ack", id=2, ok=True)))
+        mixed.put(frame(2, "eco_10hz", 20))
+        mixed.put(frame(3, "active_30hz", 50))
+        with patch.object(bench_eco_and_pose, "next_message", side_effect=lambda queue, _: (
+                queue.get_nowait() if not queue.empty() else None)), \
+                patch.object(bench_eco_and_pose.time, "monotonic", return_value=1), \
+                patch.object(bench_eco_and_pose, "ProcessMetrics") as metrics:
+            metrics.return_value.sample.return_value = {}
+            summary = bench_eco_and_pose.phase(Mock(), mixed, 2, True, 2, 3)
+        self.assertFalse(summary["eco_verified"])
+        self.assertEqual(summary["status"], "unverified_eco_mode")
+
+    def test_eco_benchmark_reports_exit_code_on_premature_eof(self):
+        process = Mock(stdin=io.BytesIO(), stdout=io.BytesIO())
+        process.poll.return_value = process.wait.return_value = 17
+        args = SimpleNamespace(bridge=self.root / "bridge", out=self.root, detector_mode=None,
+                               model=None, no_bpu=False, phase_s=1, eco_wait_s=5)
+        with patch.object(bench_eco_and_pose.subprocess, "Popen") as popen:
+            popen.return_value.__enter__.return_value = process
+            with self.assertRaisesRegex(RuntimeError, r"closed its telemetry stream \(exit code 17\)"):
+                bench_eco_and_pose.run(args)
 
     def test_focus_perfect_separation_across_four_distances(self):
         for distance in ("0.5", "1", "2", "3"):

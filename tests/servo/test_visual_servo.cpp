@@ -157,6 +157,50 @@ void hysteresis_and_prediction() {
     CHECK(ff.compute(camera, second, center, 20*ms, 120*ms).rates.yaw == 88);
 }
 
+void smooth_deadzone_convergence() {
+    auto cfg = config();
+    cfg.inner_deadzone_deg = 2.2;
+    cfg.outer_deadzone_deg = 4.2;
+    cfg.kp_yaw = 1.6;
+    cfg.kp_pitch = 1.5;
+    const auto sample = [](VisualServo& servo, double angle, std::uint64_t t = 0) {
+        return servo.compute(camera, project(camera, std::tan(angle * rad), 0), center, t, t);
+    };
+
+    VisualServo baseline(cfg);
+    check_hold(sample(baseline, 4.19), ServoStatus::InDeadzone);
+    CHECK(sample(baseline, 4.21).rates.yaw == 67);
+
+    cfg.smooth_deadzone = true;
+    VisualServo servo(cfg);
+    check_hold(sample(servo, 4.19), ServoStatus::InDeadzone);
+    int previous = 0;
+    for (const double angle : {4.19, 4.21, 4.25, 4.19, 2.19}) {
+        const auto output = sample(servo, angle);
+        CHECK(std::abs(output.yaw_err_deg - angle) < 1e-6);
+        CHECK(std::abs(output.rates.yaw - previous) < 2);
+        CHECK(output.rates.yaw == (angle == 4.25 ? 1 : 0));
+        previous = output.rates.yaw;
+    }
+
+    servo.reset();
+    double angle = 8.0;
+    double speed = 0.0;
+    bool settled = false;
+    for (std::uint64_t step = 0; step < 200; ++step) {
+        const auto out = sample(servo, angle, step * 50 * ms);
+        CHECK(out.rates.yaw >= 0 && out.rates.pitch == 0);
+        if (out.status == ServoStatus::InDeadzone) settled = true;
+        if (settled) check_hold(out, ServoStatus::InDeadzone);
+        // A first-order actuator with a 450 ms time constant retains some speed as the command tapers.
+        speed += (out.rates.yaw / 10.0 - speed) * (0.05 / 0.45);
+        const double next = angle - speed * 0.05;
+        CHECK(next > 0 && next <= angle);
+        angle = next;
+    }
+    CHECK(settled && angle < cfg.outer_deadzone_deg && speed < 1e-6);
+}
+
 GateConfig gate_config() {
     GateConfig cfg;
     cfg.allowed = {true, true};
@@ -381,6 +425,7 @@ int main() {
     directions();
     safety();
     hysteresis_and_prediction();
+    smooth_deadzone_convergence();
     closed_loop();
     safety_chain();
 }

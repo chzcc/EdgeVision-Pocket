@@ -21,6 +21,7 @@ struct ReIdConfig {
     float max_center_shift_ratio = 0.65f;
     float gallery_ema_alpha = 0.15f;
     bool rotate_180 = false;  // Packed image and box are both in upside-down sensor coordinates.
+    float single_person_min_similarity = -1.0f;
 };
 
 class ReIdMatcher {

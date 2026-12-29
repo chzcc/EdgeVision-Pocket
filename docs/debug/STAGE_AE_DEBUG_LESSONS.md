@@ -113,4 +113,17 @@
   4. `tests/test_studio_server.py`：新增精确撤权原因与 30 Hz `frame_age_ms`/150 ms 边界回归测试（全量 **`100 tests OK, skipped=11`**）。
 - **复测**：X5 严格 Release 零警告编译 `pocket_studio_bridge` 与 `pocket_p7a_capture` 后，连续 30 次 100 ms 间隔只读采样（`OBSERVE`，未解锁）：**`fresh = 30/30`、`ready = 30/30`**，`frame_age_ms` **`min = 14.1 / p50 = 36.9 / max = 82.0 ms`**（稳态 `capture_fps = 29.79 FPS`、`bpu_ms = 9.57 ms`、`valid_ratio = 0.99925`、`p95_ms = 10.24 ms`、`FrameLease 248/248`、`FD = 73`、`RSS = 17,344 KiB`、`temp = 66.3°C`）。
 
+---
+
+## F5-UART-001　死区零速帧发送 `90 90 00` 触发先飞 C-20T 回零原点，造成“到位 → 回原点 → 抖动”死循环
+
+- **状态**：代码已修复并通过离线回归与 `L4-high` 双轮审计（等待 RDK X5 与云台重新上电实机验收）
+- **`[BUG]` 现象**：Live Studio `FOLLOW` 模式下，云台跟踪到位后会突然回摆向 `0°` 原点，随后再次追向人像并重复抖动；同时 Wi-Fi 心跳与瞬时交叉易触发中断断触。
+- **根因**：`web/gimbal_controller.py` 中 `request_frame(0.0, 0.0)` 在速度归零时把第 10 字节 `yaw_ctrl` 置为 `0x00`（`90 90 00`）。对先飞 C-20T（XF(A5) V1.0.4），`90 90 00` 是航向随动/回零模式，会把 `mtr_yaw` 拉回 `0°`；而 **`90 90 90`（`yaw_ctrl=0x90, yaw=0`）** 才是零速锁定当前航向角。叠加窄死区（`0.8°/1.8°`）与边界阶跃、`150 ms` 前端心跳单次超时撤权、以及瞬时交叉无 Re-ID 缓冲，导致持续抖动与断触。
+- **修复**：
+  1. `web/gimbal_controller.py`：引入 `lock_yaw` 参数，`ARMED` / `FOLLOW` / `PRESET` 零速保持统一发 **`90 90 90`**；`OBSERVE` / `RECENTERING` / `disarm` / `estop` / `quiesce` / 异常兜底严格发 **`90 90 00`**。`SerialPort.write()` 在遇到异常字节时拒绝写出 `90 90 90`，并在 `select.select()` 后、`os.write()` 前复核授权、观测绑定、反馈新鲜度（`< 30 ms`）与时钟单调性。
+  2. `src/control/visual_servo.{hpp,cpp}` / `src/app/studio_bridge.cpp`：启用外死区零阶跃平滑过渡 `smooth_deadzone`，放宽 Studio 死区至 `2.2° / 4.2°`、`kp = 1.6 / 1.5`。
+  3. `src/tracking/{subject_selector,appearance_reid}.{hpp,cpp}` / `web/app.js`：`loss_grace_ns = 4 s`、`crossing_grace_ns = 0.5 s`（`ambiguity_iou_thresh = 0.35f` 低于 NMS `0.45`，恢复强制 Re-ID）、单人 Re-ID `0.60`、`FOLLOW_DEAD_MAN_NS = 800 ms`、`FOLLOW_BRIDGE_HOLD_NS = 300 ms`、前端 `100 ms` 心跳 + 乱序遥测屏障 + 取消主角同步停 `PRESET`。
+- **离线验证**：`python -B -m unittest discover -s tests -p "test_*.py" -v` → **`Ran 141 tests in 6.181s — OK (skipped=11)`**（含 6,000-tick `FOLLOW` 持续保位仿真与 `select.select()` 延迟/回退测试）；`node --check web/app.js` → `exit=0`。
+
 [返回排障索引](INDEX.md) · [记录规则](../DEBUG.md)

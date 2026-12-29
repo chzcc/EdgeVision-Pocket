@@ -28,6 +28,7 @@ struct ServoConfig {
     std::int16_t max_rate_ddeg_s{300};
     std::uint64_t max_age_ns{150'000'000};
     std::string expected_calibration_id;
+    bool smooth_deadzone{false};
 };
 
 struct ServoOutput {

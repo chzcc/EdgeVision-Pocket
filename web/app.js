@@ -45,6 +45,7 @@ let motion = null;
 let follow = null;
 let preset = null;
 let sequence = 0;
+let gimbalSeq = 0;
 let telemetryAt = 0;
 let checkingStream = false;
 let retryStreamAt = 0;
@@ -81,7 +82,9 @@ async function request(path, body, options = {}) {
   });
   if (!response.ok) {
     const failure = await response.json().catch(() => ({}));
-    throw new Error(failure.error || `HTTP ${response.status}`);
+    const error = new Error(failure?.error || `HTTP ${response.status}`);
+    error.status = response.status;
+    throw error;
   }
   return response;
 }
@@ -125,6 +128,11 @@ function syncGimbal(state, epoch, ready = view.ready) {
   presetButtons.forEach(button => { button.disabled = !manual || Boolean(motion) || !ready; });
   presetStop.hidden = !preset && state !== "PRESET";
   presetStop.disabled = !enabled || presetStop.hidden;
+}
+
+function syncGimbalAction(result, ready = view.ready) {
+  ++gimbalSeq;
+  syncGimbal(result.gimbal_state, result.epoch, ready);
 }
 
 function closeStream() {
@@ -221,7 +229,13 @@ function syncAxisMeter(g, axis) {
   meter.value = g[`mtr_${axis}`] ?? 0;
 }
 
-function showTelemetry(data) {
+function showTelemetry(data, startedSeq) {
+  const currentGimbal = startedSeq === gimbalSeq;
+  if (!currentGimbal) {
+    if (data.instance_id !== view.instanceId) return;
+    data = {...data, live_state: view.live, gimbal: {...view.telemetry?.gimbal,
+      state: view.state, epoch: view.epoch, ready: view.ready}};
+  }
   if (data.instance_id && data.instance_id !== view.instanceId) {
     if (view.instanceId !== undefined) {
       discardMotion();
@@ -248,6 +262,7 @@ function showTelemetry(data) {
   modeEl.dataset.mode = data.live_state === "STANDBY" ? "standby" : data.mode === "x5" ? "x5" : "mock";
   $("connection").textContent = data.live_state === "STANDBY" ? "实时画面待机 · 按需唤醒" :
     data.mode === "mock" ? "本地影视棚模拟 · 100 Hz 云台安全状态机" :
+    data.gimbal?.no_gimbal ? "纯相机模式 (NO GIMBAL)" :
     data.camera.fresh ? "X5 媒体桥接在线 · 100 Hz UART" : "等待 X5 媒体桥接";
   $("view-mode").textContent = data.mode === "mock" ? "MOCK / CINEMA" :
     stream.hidden ? "X5 / 等待画面" : "X5 / MJPEG";
@@ -282,7 +297,7 @@ function showTelemetry(data) {
     void refreshRecordings();
   }
   const g = data.gimbal;
-  syncGimbal(g.state, g.epoch, g.ready);
+  if (currentGimbal) syncGimbal(g.state, g.epoch, g.ready);
   const shooting = g.preset;
   const results = {completed: "已完成", timeout: "已超时", cancelled: "已取消"};
   $("preset-status").textContent = shooting?.result === "running" ?
@@ -641,13 +656,15 @@ stream.addEventListener("error", closeStream);
 rotate.addEventListener("change", () => stream.classList.toggle("flipped", rotate.checked));
 
 async function pollTelemetry() {
+  const startedSeq = gimbalSeq;
   try {
     const response = await request("/api/telemetry", undefined, {signal: AbortSignal.timeout(900)});
-    showTelemetry(await response.json());
+    showTelemetry(await response.json(), startedSeq);
     telemetryAt = performance.now();
-    if (!view.telemetry.camera.fresh && view.mode === "x5") closeStream();
+    if (!view.telemetry?.camera.fresh && view.mode === "x5") closeStream();
     void probeStream();
   } catch {
+    if (startedSeq !== gimbalSeq) return;
     $("connection").textContent = "遥测已断开";
     const modeEl = $("mode");
     modeEl.textContent = "OFFLINE";
@@ -1111,12 +1128,13 @@ async function presetHeartbeat(command) {
   try {
     const fields = command.accepted ? {} : command.fields;
     const result = await post("gimbal/preset", {...fields, enable: true, epoch: command.epoch, sequence: ++sequence},
-      {signal: AbortSignal.timeout(350)});
+      {signal: AbortSignal.timeout(300)});
     if (preset !== command) return;
+    command.failures = 0;
     command.accepted = result.gimbal_state === "PRESET";
-    syncGimbal(result.gimbal_state, result.epoch);
+    syncGimbalAction(result);
   } catch (error) {
-    if (preset === command) {
+    if (preset === command && ((error && typeof error.status === "number") || ++command.failures >= 3)) {
       notice(error.message, true);
       void revoke("disarm", true);
     }
@@ -1129,10 +1147,10 @@ function startPreset(button) {
   if (button.disabled || view.state !== "ARMED") return;
   const action = button.dataset.shootingPreset;
   const fields = action === "panorama" ? {action, shots: Number(button.dataset.shots)} : {action};
-  const command = {fields, epoch: view.epoch, busy: false, accepted: false, timer: null};
+  const command = {fields, epoch: view.epoch, busy: false, accepted: false, failures: 0, timer: null};
   preset = command;
   syncGimbal(view.state, view.epoch);
-  command.timer = setInterval(() => void presetHeartbeat(command), 150);
+  command.timer = setInterval(() => void presetHeartbeat(command), 100);
   void presetHeartbeat(command);
 }
 
@@ -1145,7 +1163,7 @@ async function stopPreset() {
   try {
     const result = await post("gimbal/preset", {enable: false, epoch, sequence: ++sequence},
       {keepalive: true, signal: AbortSignal.timeout(450)});
-    syncGimbal(result.gimbal_state, result.epoch, false);
+    syncGimbalAction(result, false);
   } catch (error) {
     revoking = false;
     void revoke("disarm", true);
@@ -1160,12 +1178,13 @@ async function followHeartbeat(command) {
   command.busy = true;
   try {
     const result = await post("gimbal/follow", {enable: true, epoch: command.epoch, sequence: ++sequence},
-      {signal: AbortSignal.timeout(350)});
+      {signal: AbortSignal.timeout(300)});
     if (follow !== command) return;
+    command.failures = 0;
     command.accepted = result.gimbal_state === "FOLLOW";
-    syncGimbal(result.gimbal_state, result.epoch);
+    syncGimbalAction(result);
   } catch (error) {
-    if (follow === command) {
+    if (follow === command && ((error && typeof error.status === "number") || ++command.failures >= 3)) {
       notice(error.message, true);
       void revoke("disarm", true);
     }
@@ -1183,7 +1202,7 @@ async function toggleFollow() {
     try {
       const result = await post("gimbal/follow", {enable: false, epoch, sequence: ++sequence},
         {keepalive: true, signal: AbortSignal.timeout(450)});
-      syncGimbal(result.gimbal_state, result.epoch, false);
+      syncGimbalAction(result, false);
     } catch (error) {
       revoking = false;
       void revoke("disarm", true);
@@ -1193,10 +1212,10 @@ async function toggleFollow() {
     }
   } else if (!$("follow").disabled) {
     discardMotion();
-    const command = {epoch: view.epoch, busy: false, accepted: false, timer: null};
+    const command = {epoch: view.epoch, busy: false, accepted: false, failures: 0, timer: null};
     follow = command;
     syncGimbal(view.state, view.epoch);
-    command.timer = setInterval(() => void followHeartbeat(command), 150);
+    command.timer = setInterval(() => void followHeartbeat(command), 100);
     void followHeartbeat(command);
   }
 }
@@ -1211,7 +1230,7 @@ async function heartbeat(command) {
   command.busy = true;
   try {
     const result = await jog(command, command.yaw, command.pitch);
-    if (motion === command) syncGimbal(result.gimbal_state, result.epoch);
+    if (motion === command) syncGimbalAction(result);
   } catch (error) {
     if (motion === command) {
       notice(error.message, true);
@@ -1254,7 +1273,7 @@ async function revoke(action, quiet = false) {
   syncGimbal("OBSERVE", stamp, false);
   try {
     const result = await post(`gimbal/${action}`, {}, {keepalive: true, signal: AbortSignal.timeout(900)});
-    syncGimbal(result.gimbal_state, result.epoch, false);
+    syncGimbalAction(result, false);
     if (action === "estop" && !quiet) notice("急停已撤权，主角选择已清除。");
   } catch (error) {
     if (!quiet) notice(error.message, true);
@@ -1277,9 +1296,11 @@ async function toggleLive() {
   syncGimbal(view.state, view.epoch, false);
   try {
     const result = await post(stopping ? "live/stop" : "live/start");
+    syncGimbalAction(result, false);
+    syncLive(result.live_state);
+    const startedSeq = gimbalSeq;
     const data = await (await request("/api/telemetry")).json();
-    syncGimbal(result.gimbal_state, result.epoch, false);
-    showTelemetry(data);
+    showTelemetry(data, startedSeq);
   } catch (error) {
     notice(error.message, true);
   } finally {
@@ -1369,7 +1390,7 @@ $("arm-dialog").addEventListener("close", async () => {
       void revoke("disarm", true);
       return;
     }
-    syncGimbal(result.gimbal_state, result.epoch);
+    syncGimbalAction(result);
     notice("已解锁台架点动。");
   } catch (error) {
     if (seq === armSeq) notice(error.message, true);
@@ -1381,7 +1402,7 @@ $("recenter").addEventListener("click", async () => {
   discardMotion();
   try {
     const result = await post("gimbal/recenter", {epoch: view.epoch});
-    syncGimbal(result.gimbal_state, result.epoch);
+    syncGimbalAction(result);
   } catch (error) { notice(error.message, true); }
 });
 $("estop").addEventListener("click", () => void revoke("estop"));
@@ -1448,11 +1469,15 @@ $("subject-track").addEventListener("change", event => {
 $("cancel").addEventListener("click", async () => {
   discardMotion();
   discardFollow();
+  discardPreset();
   try {
     const data = await post("subject/cancel");
-    syncGimbal(data.gimbal_state, data.epoch);
+    syncGimbalAction(data);
     notice("已取消主角跟踪。");
-  } catch (error) { notice(error.message, true); }
+  } catch (error) {
+    void revoke("disarm", true);
+    notice(error.message, true);
+  }
 });
 $("record").addEventListener("click", async () => {
   recordPending = true;

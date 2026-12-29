@@ -81,14 +81,15 @@ ServoOutput VisualServo::compute(const calibration::CameraModel& model,
     const double magnitude = std::hypot(error->yaw_deg, error->pitch_deg);
     active_ = active_ ? magnitude > c.inner_deadzone_deg : magnitude >= c.outer_deadzone_deg;
     ServoOutput output{{}, ServoStatus::InDeadzone, error->yaw_deg, error->pitch_deg};
-    if (!active_) {
+    if (!active_ || (c.smooth_deadzone && magnitude <= c.outer_deadzone_deg)) {
         previous_rates_ = {};
         return output;
     }
 
+    const double scale = c.smooth_deadzone ? (magnitude - c.outer_deadzone_deg) / magnitude : 1.0;
     const auto rate = [&](double kp, double angle, double relative, double commanded) {
         const double target = relative + commanded;
-        return gain_scale * (kp * (angle + lead_s * relative) + c.k_ff * target);
+        return scale * gain_scale * (kp * (angle + lead_s * relative) + c.k_ff * target);
     };
     const double yaw = rate(c.kp_yaw, error->yaw_deg, velocity_deg_s_.yaw_deg, commanded_deg_s_.yaw_deg);
     const double pitch = rate(c.kp_pitch, error->pitch_deg, velocity_deg_s_.pitch_deg, commanded_deg_s_.pitch_deg);

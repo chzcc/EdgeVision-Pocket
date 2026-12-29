@@ -38,6 +38,7 @@
 #include <thread>
 
 #include <jpeglib.h>
+#include <jerror.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -57,6 +58,7 @@ using record::FramePtr;
 constexpr int width = inference::yolo_width;
 constexpr int height = inference::yolo_height;
 constexpr std::uint64_t fresh_ns = 150'000'000;
+constexpr std::uint64_t bridge_hold_ns = 300'000'000;
 constexpr std::uint64_t jpeg_publish_ns = 100'000'000;
 constexpr std::uint64_t eco_jpeg_publish_ns = 250'000'000;
 constexpr std::uint64_t telemetry_heartbeat_ns = 50'000'000;
@@ -79,6 +81,11 @@ std::uint64_t now_ns() {
 control::ServoConfig servo_config() {
     control::ServoConfig config;
     config.mode = control::ServoMode::ProportionalDeadzone;
+    config.inner_deadzone_deg = 2.2;
+    config.outer_deadzone_deg = 4.2;
+    config.kp_yaw = 1.6;
+    config.kp_pitch = 1.5;
+    config.smooth_deadzone = true;
     config.max_rate_ddeg_s = 140;
     config.expected_calibration_id = calibration_id;
     return config;
@@ -87,24 +94,28 @@ control::ServoConfig servo_config() {
 constexpr tracking::ByteTrackConfig tracker_config() {
     tracking::ByteTrackConfig config;
     config.track_high_thresh = 0.45f;
-    config.track_low_thresh = 0.15f;
+    config.track_low_thresh = 0.12f;
     config.new_track_thresh = 0.55f;
     config.match_thresh = 0.88f;
     config.low_match_thresh = 0.40f;
-    config.track_buffer = 60;
-    config.max_time_lost_ns = 2'000'000'000;
+    config.track_buffer = 120;
+    config.max_time_lost_ns = 4'000'000'000;
     return config;
 }
 
 constexpr tracking::SelectorConfig selector_config() {
     tracking::SelectorConfig config;
-    config.loss_grace_ns = 2'000'000'000;
+    config.loss_grace_ns = 4'000'000'000;
+    config.crossing_grace_ns = 500'000'000;
+    config.ambiguity_iou_thresh = 0.35f;
     return config;
 }
 
 constexpr tracking::ReIdConfig reid_config() {
     tracking::ReIdConfig config;
     config.rotate_180 = true;
+    config.single_person_min_similarity = 0.60f;
+    config.max_center_shift_ratio = 0.85f;
     return config;
 }
 
@@ -134,6 +145,8 @@ constexpr composition::AnchorConfig anchor_config() {
     composition::AnchorConfig config;
     config.mode = composition::AnchorMode::FaceHeadPriority;
     config.enable_one_euro = true;
+    config.one_euro_min_cutoff_hz = 0.8f;
+    config.one_euro_beta = 0.025f;
     return config;
 }
 
@@ -345,31 +358,80 @@ void jpeg_error(j_common_ptr info) {
 class JpegPublisher {
 public:
     explicit JpegPublisher(const fs::path& directory)
-        : tmp_(directory / "live.jpg.tmp"), destination_(directory / "live.jpg") {
-        initialize();
-    }
+        : tmp_(directory / "live.jpg.tmp"), destination_(directory / "live.jpg") {}
     ~JpegPublisher() { jpeg_destroy_compress(&encoder_); }
     JpegPublisher(const JpegPublisher&) = delete;
     JpegPublisher& operator=(const JpegPublisher&) = delete;
 
-    void publish(const std::vector<std::uint8_t>& pixels) {
+    void publish(const std::vector<std::uint8_t>& pixels, std::uint64_t pts_ns) {
         if (!encoder_.mem) initialize();
+        if (!encode(pixels, pts_ns)) {
+            initialize();
+            if (!encode(pixels, pts_ns)) throw std::runtime_error("cannot encode Studio JPEG preview");
+        }
         std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(tmp_.c_str(), "wb"), &std::fclose);
         if (!file) throw std::runtime_error("cannot open Studio JPEG preview");
-        encode(file.get(), pixels);
+        if (std::fwrite(output_.bytes.data(), 1, output_.bytes.size(), file.get()) != output_.bytes.size())
+            throw std::runtime_error("cannot write Studio JPEG preview");
         if (std::fclose(file.release()) != 0) throw std::runtime_error("cannot close Studio JPEG preview");
         fs::rename(tmp_, destination_);
     }
 
 private:
-    void encode(std::FILE* file, const std::vector<std::uint8_t>& pixels) {
-        // The caller owns the file. A libjpeg jump skips only trivial scanline locals.
+    struct Destination : jpeg_destination_mgr {
+        std::array<JOCTET, 16 * 1024> block{};
+        std::vector<JOCTET> bytes;
+    };
+
+    static Destination& destination(j_compress_ptr encoder) {
+        return *static_cast<Destination*>(encoder->dest);
+    }
+
+    static void start_output(j_compress_ptr encoder) {
+        auto& output = destination(encoder);
+        output.bytes.clear();
+        output.next_output_byte = output.block.data();
+        output.free_in_buffer = output.block.size();
+    }
+
+    static void append_output(j_compress_ptr encoder, std::size_t count) {
+        auto& output = destination(encoder);
+        bool appended = false;
+        try {
+            output.bytes.insert(output.bytes.end(), output.block.data(), output.block.data() + count);
+            appended = true;
+        } catch (const std::exception&) {
+            // Exit the C++ exception handler before libjpeg jumps back to encode().
+        }
+        if (!appended) ERREXIT1(encoder, JERR_OUT_OF_MEMORY, 0);
+    }
+
+    static boolean flush_output(j_compress_ptr encoder) {
+        auto& output = destination(encoder);
+        append_output(encoder, output.block.size());
+        output.next_output_byte = output.block.data();
+        output.free_in_buffer = output.block.size();
+        return TRUE;
+    }
+
+    static void finish_output(j_compress_ptr encoder) {
+        const auto& output = destination(encoder);
+        append_output(encoder, output.block.size() - output.free_in_buffer);
+    }
+
+    bool encode(const std::vector<std::uint8_t>& pixels, std::uint64_t pts_ns) {
+        // A libjpeg jump skips only trivial scanline and destination callback locals.
         if (setjmp(error_.recovery) != 0) {
             reset();
-            throw std::runtime_error("cannot encode Studio JPEG preview");
+            return false;
         }
-        jpeg_stdio_dest(&encoder_, file);
+        encoder_.dest = &output_;
         jpeg_start_compress(&encoder_, TRUE);
+        // APP15 keeps the capture timestamp and encoded pixels in the same atomic file.
+        std::array<JOCTET, 15> marker{'E', 'P', '-', 'P', 'T', 'S', 0};
+        for (std::size_t i = 7; i < marker.size(); ++i)
+            marker[i] = static_cast<JOCTET>(pts_ns >> (8 * (marker.size() - i - 1)));
+        jpeg_write_marker(&encoder_, JPEG_APP0 + 15, marker.data(), marker.size());
         while (encoder_.next_scanline < encoder_.image_height) {
             const auto y = encoder_.next_scanline;
             const auto* luma = pixels.data() + y * width;
@@ -399,6 +461,7 @@ private:
             jpeg_write_scanlines(&encoder_, &scanline, 1);
         }
         jpeg_finish_compress(&encoder_);
+        return true;
     }
 
     void initialize() {
@@ -415,6 +478,9 @@ private:
         encoder_.in_color_space = JCS_YCbCr;
         jpeg_set_defaults(&encoder_);
         jpeg_set_quality(&encoder_, 78, TRUE);
+        output_.init_destination = start_output;
+        output_.empty_output_buffer = flush_output;
+        output_.term_destination = finish_output;
     }
 
     void reset() noexcept {
@@ -426,6 +492,7 @@ private:
     jpeg_compress_struct encoder_{};
     JpegError error_{};
     std::array<JSAMPLE, width * 3> row_{};
+    Destination output_{};
 };
 
 class PreviewWorker {
@@ -448,13 +515,13 @@ public:
         ready_.notify_one();
     }
 
-    // Startup publishes before the first ready telemetry. No async jobs exist yet.
+    // Startup waits for the worker to publish before emitting ready telemetry.
     void publish_sync(const std::vector<std::uint8_t>& nv12, bool eis_enabled,
                       const eis::EisCropWindow& eis_win, bool write_nv12, std::uint64_t pts_ns) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto& slot = slots_[pending_slot_];
-        fill(slot, nv12, eis_enabled, eis_win, write_nv12, pts_ns);
-        publish(slot);
+        submit(nv12, eis_enabled, eis_win, write_nv12, pts_ns);
+        std::unique_lock<std::mutex> lock(mutex_);
+        ready_.wait(lock, [this] { return published.load() || failed.load() || stopping_; });
+        if (!published.load()) throw std::runtime_error("cannot publish initial Studio preview");
     }
 
     void stop() {
@@ -468,6 +535,8 @@ public:
 
     std::atomic<bool> failed{false};
     std::atomic<std::uint64_t> drops{0};
+    std::atomic<std::uint64_t> published{0};
+    std::atomic<std::uint64_t> published_jpeg_pts_ns{0};
 
 private:
     struct PreviewSlot {
@@ -506,7 +575,7 @@ private:
         }
         const bool stabilized = slot.eis_enabled && slot.eis_win.w > 0 &&
             eis_.crop_and_resize_nv12(slot.nv12.data(), width, height, slot.eis_win, slot.stabilized.data());
-        jpeg_.publish(stabilized ? slot.stabilized : slot.nv12);
+        jpeg_.publish(stabilized ? slot.stabilized : slot.nv12, slot.frame_pts_ns);
     }
 
     void run() {
@@ -522,9 +591,19 @@ private:
                 lock.unlock();
                 pts_ns = slot.frame_pts_ns;
                 publish(slot);
+                published_jpeg_pts_ns.store(pts_ns);
+                {
+                    std::lock_guard<std::mutex> done(mutex_);
+                    ++published;
+                }
+                ready_.notify_all();
             }
         } catch (const std::exception& error) {
-            failed.store(true);
+            {
+                std::lock_guard<std::mutex> done(mutex_);
+                failed.store(true);
+            }
+            ready_.notify_all();
             std::cerr << "Studio preview frame " << pts_ns << ": " << error.what() << '\n';
         }
     }
@@ -639,6 +718,7 @@ public:
             inference::rotate_detections_180(detections);
             tracks_ = tracker_.update(detections, frame_->pts_ns);
         }
+        if (pose_detector_ || detector_) ++infer_frames_;
         const auto now = now_ns();
         if (!pose_detections_.empty() || !tracks_.empty()) mark_activity(now);
         if (auto_lock_ && !had_subject && now >= frame_->pts_ns && now - frame_->pts_ns <= fresh_ns) {
@@ -692,9 +772,16 @@ public:
 
     void telemetry(std::uint64_t now, const CaptureStatus& status, bool final = false,
                    bool force_publish = false) {
-        const bool fresh = !final && frame_ && now - frame_->pts_ns <= fresh_ns;
+        const bool valid_clock = frame_ && now >= frame_->pts_ns;
+        const bool fresh = !final && valid_clock && now - frame_->pts_ns <= fresh_ns;
         if (!fresh) {
-            cancel();
+            if (final || !valid_clock || now - frame_->pts_ns >= fresh_ns + bridge_hold_ns) {
+                cancel();
+            } else {
+                // Keep the selected identity during the FOLLOW bridge hold without publishing an old plan.
+                clear_framing();
+                reset_servo();
+            }
             if (has_prev_y_) reset_eis();
         }
         const auto publish_interval = eco_active_ ? eco_jpeg_publish_ns : jpeg_publish_ns;
@@ -729,8 +816,10 @@ public:
             << (frame_ ? frame_->pts_ns : 0) << ",\"borrowed\":" << lease.borrowed
             << ",\"returned\":" << lease.returned << ",\"outstanding\":" << lease.outstanding
             << ",\"duplicate_returns\":" << lease.duplicate_returns
-            << ",\"preview_drops\":" << preview_worker_.drops.load() << "},\"bpu\":{\"enabled\":"
-            << (detector_ || pose_detector_) << ",\"bpu_ms\":" << infer_ms_
+            << ",\"preview_drops\":" << preview_worker_.drops.load()
+            << ",\"jpeg_pts_ns\":" << preview_worker_.published_jpeg_pts_ns.load()
+            << ",\"jpeg_frames\":" << preview_worker_.published.load() << "},\"bpu\":{\"enabled\":"
+            << (detector_ || pose_detector_) << ",\"bpu_ms\":" << infer_ms_ << ",\"infer_frames\":" << infer_frames_
             << ",\"power_mode\":\"" << (eco_active_ ? "eco_10hz" : "active_30hz")
             << "\",\"eco_mode\":" << eco_mode_ << "},\"tracks\":[";
         if (fresh) {
@@ -914,24 +1003,14 @@ private:
     }
 
     void update_subject(std::uint64_t now) {
-        bool rebound = false;
-        tracking::UpdateResult update{tracking::UpdateStatus::NotLocked, std::nullopt};
-        if (searching_) {
+        const auto epoch = selector_.epoch();
+        auto update = selector_.update(session_, epoch, frame_->pts_ns, now, tracks_);
+        if (update.status == tracking::UpdateStatus::Coasting) {
             // Always verify appearance before recovering from coasting, even if the tracker
             // reused the original track ID on a passerby.
             const auto matched = reid_.match(frame_->nv12.data(), width, height, tracks_);
-            if (matched && *matched == selector_.locked_track_id()) {
-                update = selector_.update(session_, selector_.epoch(), frame_->pts_ns, now, tracks_);
-            } else if (matched) {
-                rebound = selector_.rebind_track(session_, selector_.epoch(), *matched, frame_->pts_ns, now, tracks_);
-                update = rebound
-                    ? tracking::UpdateResult{tracking::UpdateStatus::Ok, selector_.current_observation()}
-                    : selector_.update(session_, selector_.epoch(), frame_->pts_ns, now, {});
-            } else {
-                update = selector_.update(session_, selector_.epoch(), frame_->pts_ns, now, {});
-            }
-        } else {
-            update = selector_.update(session_, selector_.epoch(), frame_->pts_ns, now, tracks_);
+            if (matched && selector_.rebind_track(session_, epoch, *matched, frame_->pts_ns, now, tracks_))
+                update = {tracking::UpdateStatus::Ok, selector_.current_observation()};
         }
         searching_ = update.status == tracking::UpdateStatus::Coasting;
         if (update.observation) {
@@ -1153,6 +1232,7 @@ private:
     std::uint64_t last_activity_ns_ = now_ns();
     std::uint64_t eco_skip_ = 0;
     double infer_ms_ = 0;
+    std::uint64_t infer_frames_ = 0;
     double fps_ = 0;
     std::uint64_t previous_ns_ = now_ns();
     std::uint64_t previous_frames_ = 0;

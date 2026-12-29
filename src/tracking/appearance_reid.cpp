@@ -105,7 +105,11 @@ std::optional<std::uint64_t> ReIdMatcher::match(const std::uint8_t* nv12, int wi
             second = std::max(second, similarity);
         }
     }
-    if (best_id && best >= config_.min_similarity && (second < 0 || best - second >= config_.min_margin))
+    const auto valid_tracks = std::count_if(tracks.begin(), tracks.end(),
+                                            [](const auto& track) { return track.track_id != 0; });
+    const float required_sim = valid_tracks == 1 && config_.single_person_min_similarity > 0.0f
+        ? config_.single_person_min_similarity : config_.min_similarity;
+    if (best_id && best >= required_sim && (second < 0 || best - second >= config_.min_margin))
         return best_id;
     return std::nullopt;
 }

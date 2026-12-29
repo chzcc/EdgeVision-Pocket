@@ -135,7 +135,7 @@ if(POCKET_ENABLE_X5_SDK)
     target_link_libraries(pocket_p7a_capture PRIVATE pocket_imaging pocket_x5_sensors
         "${x5_cam}" "${x5_vpf}" "${x5_hbmem}")
 
-    add_executable(pocket_video_eval src/app/video_eval.cpp src/inference/bpu_yolo.cpp)
+    add_executable(pocket_video_eval src/app/video_eval.cpp src/inference/bpu_yolo.cpp src/inference/bpu_yolo_pose.cpp)
     target_include_directories(pocket_video_eval SYSTEM PRIVATE "${x5_dnn_include}")
     target_link_libraries(pocket_video_eval PRIVATE pocket_yolo_postprocess pocket_tracking
         pocket_imaging pocket_servo "${x5_dnn}" "${x5_hbmem}")
@@ -181,6 +181,14 @@ if(BUILD_TESTING)
     add_executable(test_tracker_identity tests/identity/test_tracker_identity.cpp)
     target_link_libraries(test_tracker_identity PRIVATE pocket_tracking)
     add_test(NAME tracker_identity COMMAND test_tracker_identity)
+
+    add_executable(test_subject_selector tests/tracking/test_subject_selector.cpp)
+    target_link_libraries(test_subject_selector PRIVATE pocket_tracking)
+    add_test(NAME subject_selector COMMAND test_subject_selector)
+
+    add_executable(test_appearance_reid tests/tracking/test_appearance_reid.cpp)
+    target_link_libraries(test_appearance_reid PRIVATE pocket_tracking)
+    add_test(NAME appearance_reid COMMAND test_appearance_reid)
 
     add_executable(test_track_eval tests/identity/test_track_eval.cpp)
     target_link_libraries(test_track_eval PRIVATE pocket_tracking)

@@ -1,7 +1,9 @@
 import binascii
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import struct
 import tempfile
@@ -13,11 +15,11 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree
 
-from web.gimbal_controller import (ControlError, DEAD_MAN_NS, FEEDBACK_NS, FOLLOW_PROFILES, Feedback,
+from web.gimbal_controller import (ControlError, DEAD_MAN_NS, FEEDBACK_NS, FOLLOW_DEAD_MAN_NS, FOLLOW_PROFILES, Feedback,
                                    GimbalController, HARD_LIMIT_MARGIN_DEG, MAX_RATE, PERIOD_NS, PITCH_LIMIT,
                                    PRESET_ACCEL, PRESET_MAX_RATE, PRESET_SETTLE_NS, PRESET_TOL_DEG,
                                    RECENTER_NS, YAW_LIMIT, decode_feedback, request_frame)
-from web.server import FRAME_FRESH_NS, Studio, StudioServer, main, servo_telemetry
+from web.server import Bridge, FRAME_FRESH_NS, LIVE_GIMBAL_PATHS, Studio, StudioServer, main, servo_telemetry
 
 
 class StudioServerTest(unittest.TestCase):
@@ -373,6 +375,93 @@ class StudioServerTest(unittest.TestCase):
 
 
 class StudioLifecycleTest(unittest.TestCase):
+    def test_x5_no_gimbal_disables_motion_in_standby_and_live(self):
+        with tempfile.TemporaryDirectory() as directory, patch("web.server.SerialPort") as serial, \
+                patch("web.server.Bridge") as bridge_type:
+            bridge = bridge_type.return_value
+            bridge.connected.return_value = True
+            bridge.close.return_value = 0
+            bridge.wait.return_value = {"recording": False}
+            bridge.latest = {}
+            jpeg = b"\xff\xd8camera-only\xff\xd9"
+            bridge.jpeg.return_value = jpeg
+            studio = Studio(mode="x5", no_gimbal=True, standby=True, record_dir=Path(directory))
+            with StudioServer(0, studio) as server:
+                self.url = f"http://127.0.0.1:{server.server_port}"
+                worker = threading.Thread(target=server.serve_forever)
+                worker.start()
+                try:
+                    for state in ("STANDBY", "LIVE"):
+                        if state == "LIVE":
+                            self.assertEqual(StudioServerTest.request(self, "/api/live/start", {})[0], 200)
+                        code, _, data = StudioServerTest.request(self, "/api/telemetry")
+                        self.assertEqual((code, data["live_state"]), (200, state))
+                        self.assertEqual((data["gimbal"]["no_gimbal"], data["gimbal"]["armed"]), (True, False))
+                        with patch.object(studio.gimbal, "snapshot", side_effect=AssertionError("gimbal accessed")):
+                            for path in LIVE_GIMBAL_PATHS:
+                                with self.subTest(state=state, path=path):
+                                    code, _, data = StudioServerTest.request(self, path, {})
+                                    self.assertEqual((code, data), (403, {"error": "gimbal disabled (--no-gimbal)"}))
+                    self.assertIsNone(studio.gimbal.port)
+                    self.assertEqual(StudioServerTest.request(self, "/api/snapshot"), (200, "image/jpeg", jpeg))
+                    self.assertEqual(StudioServerTest.request(self, "/api/live/stop", {})[0], 200)
+                finally:
+                    server.shutdown()
+                    worker.join()
+                    studio.close()
+            serial.assert_not_called()
+            bridge_type.assert_called_once()
+        mock = Studio(mode="mock", no_gimbal=True, start_worker=False)
+        self.addCleanup(mock.close)
+        self.assertFalse(mock.telemetry()["gimbal"]["no_gimbal"])
+
+    def test_preset_jpeg_cache_is_bounded_fresh_and_timestamp_ordered(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bridge = Bridge.__new__(Bridge)
+            bridge.runtime = Path(directory)
+            bridge.condition = threading.Condition()
+            bridge.recent_jpegs = deque(maxlen=6)
+            bridge.ready = lambda: True
+            mono_ns = time.perf_counter_ns()
+            bridge.latest = {"camera": {"jpeg_pts_ns": mono_ns}}
+            image = bridge.runtime / "live.jpg"
+            cached_ns = [mono_ns - (7 - i) * 40_000_000 for i in range(7)]
+            frames = [b"\xff\xd8\xff\xe0\x00\x07JFIF\x00\xff\xef\x00\x11EP-PTS\x00"
+                      + stamp.to_bytes(8, "big") + bytes([i]) + b"\xff\xd9"
+                      for i, stamp in enumerate(cached_ns)]
+            for jpeg in frames:
+                image.write_bytes(jpeg)
+                self.assertEqual(bridge.jpeg(), jpeg)
+            self.assertEqual(len(bridge.recent_jpegs), 6)
+            stamp, data = bridge.preset_jpeg(cached_ns[2], -1)
+            self.assertEqual(stamp, cached_ns[2])
+            self.assertEqual(data, frames[2])
+            self.assertEqual(bridge.preset_jpeg(cached_ns[2], stamp)[1], frames[3])
+            self.assertEqual(bridge.preset_jpeg(cached_ns[2] + 1, -1)[1], frames[3])
+            self.assertIsNone(bridge.preset_jpeg(cached_ns[-1] + 1, -1))
+            self.assertIsNone(bridge.preset_jpeg(cached_ns[0] - 1_000_000_000, -1))
+            image.write_bytes(b"corrupt")
+            self.assertIsNone(bridge.jpeg())
+            self.assertEqual(bridge.preset_jpeg(cached_ns[-1], -1)[1], frames[-1])
+            with patch("web.server.time.perf_counter_ns", return_value=mono_ns + 1_000_000_000):
+                self.assertIsNone(bridge.preset_jpeg(cached_ns[-1], -1))
+
+    def test_legacy_jpeg_cache_uses_monotonic_first_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bridge = Bridge.__new__(Bridge)
+            bridge.runtime = Path(directory)
+            bridge.condition = threading.Condition()
+            bridge.recent_jpegs = deque(maxlen=6)
+            bridge.ready = lambda: True
+            bridge.latest = {}
+            jpeg = b"\xff\xd8legacy\xff\xd9"
+            (bridge.runtime / "live.jpg").write_bytes(jpeg)
+            with patch("web.server.time.perf_counter_ns", return_value=1_000_000_000):
+                self.assertEqual(bridge.jpeg(), jpeg)
+            with patch("web.server.time.perf_counter_ns", return_value=1_010_000_000):
+                self.assertIsNone(bridge.preset_jpeg(1_000_000_001, -1))
+            self.assertEqual(list(bridge.recent_jpegs), [(1_000_000_000, jpeg)])
+
     def test_preset_saver_keeps_final_shot_without_waiting_in_control(self):
         with tempfile.TemporaryDirectory() as directory:
             studio = Studio(record_dir=Path(directory), start_worker=False)
@@ -579,6 +668,51 @@ class StudioLifecycleTest(unittest.TestCase):
         bridge.latest["tracks"].append({"track_id": 7})
         self.assertIsNone(studio._follow_plan(bridge, now, Feedback()))
 
+    def test_follow_rejects_nonzero_plan_if_observation_changes_before_uart_write(self):
+        for replacement in ("searching", "epoch", "frame", "generation"):
+            with self.subTest(replacement=replacement):
+                now = 2_000_000_000
+                bridge = Mock(condition=threading.Condition())
+                port = Mock(read=Mock(return_value=Feedback()))
+                studio = Studio(mode="x5", bridge=bridge, port=port, start_worker=False)
+                studio._set_subject_binding(7, 2)
+                controller = studio.gimbal
+                controller.clock = lambda: now
+                frame_a = dict(camera=dict(fresh=True, frame_pts_ns=now - 1), subject_id=7, subject_epoch=2,
+                               tracks=[{"track_id": 7}], tracking_state="locked", framing={"anchor": [.4, .3]},
+                               servo=servo_telemetry("active", yaw_rate=3, pitch_rate=-2))
+                bridge.latest = frame_a
+                controller.tick()
+                controller.arm(True)
+                now += 1
+                controller.follow(True, epoch=controller.epoch, sequence=1)
+                now += PERIOD_NS
+                controller.tick()
+                self.assertTrue(any(controller.output))
+                port.write.reset_mock()
+                now += PERIOD_NS
+                command = controller._command
+
+                def change_observation(stamp, elapsed):
+                    result = command(stamp, elapsed)
+                    self.assertTrue(any(result))
+                    if replacement == "generation":
+                        studio._set_subject_binding(7, 2, advance=True)
+                    else:
+                        frame_b = {**frame_a, "camera": dict(fresh=True, frame_pts_ns=now - 1)}
+                        if replacement == "searching":
+                            frame_b.update(tracking_state="searching", tracks=[], servo=servo_telemetry("searching"))
+                        elif replacement == "epoch":
+                            frame_b.update(subject_epoch=3)
+                        with bridge.condition:
+                            bridge.latest = frame_b
+                    return result
+
+                with patch.object(controller, "_command", side_effect=change_observation):
+                    controller.tick()
+                port.write.assert_called_once_with(request_frame(lock_yaw=True))
+                self.assertEqual((controller.state, controller.output), ("FOLLOW", (0, 0)))
+
     def test_x5_telemetry_reports_frame_age_and_freshness_at_30hz(self):
         studio = Studio(mode="x5", standby=True, start_worker=False)
         bridge = Mock()
@@ -715,6 +849,7 @@ class GimbalControllerTest(unittest.TestCase):
             self.assertEqual(pitch_rate, 0)
             if after["settled"] or after["shot_index"] > before["shot_index"]:
                 self.assertEqual(self.gimbal.output, (0, 0))
+                self.assertEqual(self.gimbal.ctrl_hex, "90 90 90" if after["result"] == "running" else "90 90 00")
             else:
                 self.assertLessEqual(abs(yaw_rate - previous), PRESET_ACCEL * PERIOD_NS / 1e9)
             if after["settled"] and not before["settled"]:
@@ -754,6 +889,44 @@ class GimbalControllerTest(unittest.TestCase):
         preset = self.gimbal.snapshot()["preset"]
         self.assertEqual((preset["result"], preset["shot_index"], preset["total"]), ("completed", 6, 6))
 
+    def test_preset_revokes_at_both_signs_of_each_encoder_hard_limit(self):
+        for axis, limit in (("mtr_yaw", YAW_LIMIT), ("mtr_pitch", PITCH_LIMIT)):
+            for sign in (-1, 1):
+                with self.subTest(axis=axis, sign=sign):
+                    port = Mock()
+                    port.read.return_value = Feedback()
+                    self.gimbal = GimbalController(port, clock=lambda: self.now)
+                    self.gimbal.tick()
+                    self.arm()
+                    self.gimbal.preset(True, action="panorama", pitch=8, epoch=self.gimbal.epoch, sequence=1)
+                    self.advance()
+                    self.assertTrue(all(self.gimbal.output))
+                    limit_feedback = Feedback(**{axis: sign * (limit + HARD_LIMIT_MARGIN_DEG)})
+                    self.gimbal.feedback = port.read.return_value = limit_feedback
+                    self.advance()
+                    self.assertEqual((self.gimbal.state, self.gimbal.reason, self.gimbal.preset_result),
+                                     ("OBSERVE", "encoder soft limit", "cancelled"))
+                    self.assertEqual((self.gimbal.output, self.gimbal.ctrl_hex), ((0, 0), "90 90 00"))
+                    self.assertEqual(port.write.call_args.args[0], request_frame())
+
+    def test_preset_cancels_on_uart_error_during_settle(self):
+        port = Mock()
+        port.read.return_value = Feedback(mtr_yaw=-30)
+        self.gimbal = GimbalController(port, clock=lambda: self.now)
+        self.gimbal.tick()
+        self.arm()
+        self.gimbal.preset(True, action="panorama", epoch=self.gimbal.epoch, sequence=1)
+        self.advance()
+        self.assertTrue(self.gimbal.preset_settled)
+        self.assertEqual(port.write.call_args.args[0], request_frame(lock_yaw=True))
+        port.read.side_effect = OSError("UART feedback timeout")
+        self.advance()
+        self.assertEqual((self.gimbal.state, self.gimbal.reason, self.gimbal.preset_result),
+                         ("OBSERVE", "UART feedback timeout", "cancelled"))
+        self.assertEqual((self.gimbal.output, self.gimbal.ctrl_hex), ((0, 0), "90 90 00"))
+        self.advance()
+        self.assertEqual(port.write.call_args.args[0], request_frame())
+
     def test_preset_rejects_out_of_range_and_enforces_deadman_and_estop(self):
         self.arm()
         epoch = self.gimbal.epoch
@@ -764,7 +937,7 @@ class GimbalControllerTest(unittest.TestCase):
                 self.gimbal.preset(True, epoch=epoch, sequence=1, **dict({"action": "panorama"}, **fields))
             self.assertEqual(failure.exception.status, 400)
         self.gimbal.preset(True, action="panorama", epoch=epoch, sequence=1)
-        for _ in range(DEAD_MAN_NS // PERIOD_NS - 1):
+        for _ in range(FOLLOW_DEAD_MAN_NS // PERIOD_NS - 1):
             self.advance()
         self.assertNotEqual(self.gimbal.output, (0, 0))
         self.now += PERIOD_NS
@@ -823,7 +996,7 @@ class GimbalControllerTest(unittest.TestCase):
         self.advance()
         self.assertEqual(self.gimbal.snapshot()["roll_dps"], 0)
         self.assertEqual(self.jog(0, 0), (0, 0))
-        self.assertEqual(self.gimbal.snapshot()["ctrl_hex"], "90 90 00")
+        self.assertEqual(self.gimbal.snapshot()["ctrl_hex"], "90 90 90")
 
     def test_soft_limits_use_encoder_signs_and_ignore_cam_yaw(self):
         for axis, angle, rates in (("mtr_yaw", YAW_LIMIT, (4, 1)), ("mtr_yaw", -YAW_LIMIT, (-4, 1)),
@@ -938,7 +1111,7 @@ class GimbalControllerTest(unittest.TestCase):
         self.arm()
         epoch = self.gimbal.snapshot()["epoch"]
         self.gimbal.follow(True, epoch=epoch, sequence=1)
-        self.advance(DEAD_MAN_NS - 1)
+        self.advance(FOLLOW_DEAD_MAN_NS - 1)
         self.assertEqual(self.gimbal.snapshot()["yaw_dps"], 1)
         self.now += 1
         with self.assertRaises(ControlError) as failure:
@@ -1000,6 +1173,7 @@ class GimbalControllerTest(unittest.TestCase):
         self.advance()
         self.assertEqual((self.gimbal.state, self.gimbal.output), ("FOLLOW", (0, 0)))
         self.assertTrue(self.gimbal.snapshot()["boundary_hold"])
+        self.assertEqual(self.gimbal.ctrl_hex, "90 90 90")
         self.gimbal.feedback = Feedback(mtr_yaw=69.9)
         self.advance()
         self.assertEqual((self.gimbal.state, self.gimbal.output), ("FOLLOW", (0, -0.3)))
@@ -1058,7 +1232,7 @@ class GimbalControllerTest(unittest.TestCase):
         self.advance()
         self.assertNotEqual(port.write.call_args.args[0], request_frame())
         self.advance(25_000_000)
-        self.assertEqual(port.write.call_args.args[0], request_frame())
+        self.assertEqual(port.write.call_args.args[0], request_frame(lock_yaw=True))
         self.assertEqual((self.gimbal.state, self.gimbal.epoch), ("FOLLOW", epoch))
         self.advance()
         self.assertNotEqual(port.write.call_args.args[0], request_frame())

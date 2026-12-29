@@ -51,12 +51,18 @@ void SubjectSelector::revoke(SubjectState state) {
     last_obs_ns_ = 0;
     has_lost_since_ = false;
     lost_since_ns_ = 0;
+    has_crossing_since_ = false;
+    crossing_since_ns_ = 0;
+    coasting_since_ns_.reset();
     observation_.reset();
 }
 
 void SubjectSelector::observe(const TrackedObject& track, std::uint64_t obs_ns) {
     has_lost_since_ = false;
     lost_since_ns_ = 0;
+    has_crossing_since_ = false;
+    crossing_since_ns_ = 0;
+    coasting_since_ns_.reset();
     last_obs_ns_ = obs_ns;
     observation_ = Observation{session_id_, epoch_, obs_ns, track_id_,
         {track.x1, track.y1, track.x2, track.y2, track.score, track.class_id}};
@@ -69,6 +75,19 @@ void SubjectSelector::reset_session(std::uint64_t session_id) {
 
 void SubjectSelector::cancel() {
     revoke(SubjectState::Observing);
+}
+
+std::optional<UpdateStatus> SubjectSelector::coasting_expired(std::uint64_t now_ns) const {
+    const auto expired = [now_ns](std::uint64_t since, std::uint64_t grace) {
+        return now_ns < since || now_ns - since > grace;
+    };
+    if (has_crossing_since_ && expired(crossing_since_ns_, config_.crossing_grace_ns))
+        return UpdateStatus::AmbiguousCrossing;
+    if (has_lost_since_ && expired(lost_since_ns_, config_.loss_grace_ns))
+        return UpdateStatus::TargetLost;
+    if (coasting_since_ns_ && expired(*coasting_since_ns_, std::max(config_.loss_grace_ns, config_.crossing_grace_ns)))
+        return has_crossing_since_ ? UpdateStatus::AmbiguousCrossing : UpdateStatus::TargetLost;
+    return std::nullopt;
 }
 
 SelectResult SubjectSelector::select(Point2f p, const FrameTransform& tf,
@@ -105,8 +124,7 @@ UpdateResult SubjectSelector::update(std::uint64_t session_id, std::uint64_t epo
         return UpdateResult{status, {}};
     };
     if (now_ns - obs_ns > config_.max_observation_age_ns) return hold(UpdateStatus::Expired);
-    if (has_lost_since_ && (now_ns < lost_since_ns_ || now_ns - lost_since_ns_ > config_.loss_grace_ns))
-        return hold(UpdateStatus::TargetLost);
+    if (const auto expired = coasting_expired(now_ns)) return hold(*expired);
     const auto target = std::find_if(tracks.begin(), tracks.end(), [this](const auto& track) {
         return track.track_id == track_id_;
     });
@@ -116,13 +134,19 @@ UpdateResult SubjectSelector::update(std::uint64_t session_id, std::uint64_t epo
             has_lost_since_ = true;
             lost_since_ns_ = now_ns;
         }
-        if (now_ns < lost_since_ns_ || now_ns - lost_since_ns_ > config_.loss_grace_ns)
-            return hold(UpdateStatus::TargetLost);
+    } else if (ambiguous(*target, tracks, config_)) {
+        if (config_.crossing_grace_ns == 0) return hold(UpdateStatus::AmbiguousCrossing);
+        if (!has_crossing_since_) {
+            has_crossing_since_ = true;
+            crossing_since_ns_ = now_ns;
+        }
+    }
+    if (awaiting_reidentification()) {
+        if (!coasting_since_ns_) coasting_since_ns_ = now_ns;
         observation_.reset();
         last_obs_ns_ = obs_ns;
         return {UpdateStatus::Coasting, std::nullopt};
     }
-    if (ambiguous(*target, tracks, config_)) return hold(UpdateStatus::AmbiguousCrossing);
     observe(*target, obs_ns);
     return {UpdateStatus::Ok, observation_};
 }
@@ -130,9 +154,10 @@ UpdateResult SubjectSelector::update(std::uint64_t session_id, std::uint64_t epo
 bool SubjectSelector::rebind_track(std::uint64_t session_id, std::uint64_t epoch, std::uint64_t new_track_id,
                                    std::uint64_t obs_ns, std::uint64_t now_ns,
                                    const std::vector<TrackedObject>& tracks) {
-    if (session_id != session_id_ || epoch != epoch_ || state_ != SubjectState::Locked || !has_lost_since_ ||
-        obs_ns <= last_obs_ns_ || now_ns < obs_ns || now_ns - obs_ns > config_.max_observation_age_ns ||
-        now_ns < lost_since_ns_ || now_ns - lost_since_ns_ > config_.loss_grace_ns) return false;
+    // The caller may verify appearance on the same frame that update marked coasting.
+    if (session_id != session_id_ || epoch != epoch_ || state_ != SubjectState::Locked ||
+        !awaiting_reidentification() || obs_ns < last_obs_ns_ || now_ns < obs_ns ||
+        now_ns - obs_ns > config_.max_observation_age_ns || coasting_expired(now_ns)) return false;
 
     const TrackedObject* target = nullptr;
     for (const auto& track : tracks) {
