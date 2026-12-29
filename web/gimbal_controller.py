@@ -27,6 +27,14 @@ PERIOD_NS = 10_000_000
 DEAD_MAN_NS = 400_000_000
 RECENTER_NS = 6_000_000_000
 FEEDBACK_NS = 30_000_000
+PRESET_YAW_LIMIT, PRESET_PITCH_LIMIT = 50.0, 25.0
+PRESET_MAX_RATE = 6.0
+PRESET_ACCEL = 22.0
+PRESET_SETTLE_NS = 600_000_000
+PRESET_TOL_DEG = 1.2
+PRESET_PANO_TIMEOUT_NS = 45_000_000_000
+PRESET_LAPSE_MAX_DURATION_S = 60.0
+_DEFAULT_YAW = object()
 PORT = "/dev/ttyS1"
 
 
@@ -141,7 +149,8 @@ class SerialPort:
 
 class GimbalController:
     def __init__(self, port=None, clock=time.perf_counter_ns, live_ready=lambda: True,
-                 follow_plan=lambda now, feedback: None, *, initial_epoch=0, follow_slew=False):
+                 follow_plan=lambda now, feedback: None, *, initial_epoch=0, follow_slew=False,
+                 preset_shots=None):
         self.port, self.clock, self.live_ready = port, clock, live_ready
         self.follow_plan = follow_plan
         self.follow_slew = follow_slew
@@ -166,6 +175,10 @@ class GimbalController:
         self.ctrl_hex = "90 90 00"
         self.reason = ""
         self.recenter_result = None
+        self.preset_mode = self.preset_result = None
+        self.preset_step = self.preset_total = self.preset_shot_index = 0
+        self.preset_settled = False
+        self.preset_shots = preset_shots
         self.nonzero_cmds = self.sent = self.valid = 0
         self.last_tick = None
         self.intervals = deque(maxlen=600)
@@ -184,9 +197,12 @@ class GimbalController:
     def _ready(self, now):
         return self._unready_reason(now) is None
 
-    def _revoke(self, reason, now, result=None):
+    def _revoke(self, reason, now, result=None, *, preset_result="cancelled"):
         if self.state == "RECENTERING":
             self.recenter_result = result or "cancelled"
+        if self.state == "PRESET":
+            self.preset_result = preset_result
+            self.preset_settled = False
         self.state = "OBSERVE"
         self.epoch += 1
         self.barrier_ns = max(now, self.barrier_ns)
@@ -319,6 +335,86 @@ class GimbalController:
             if entering:
                 self.wake.set()
 
+    def preset(self, enable, *, action=None, shots=3, start_yaw=_DEFAULT_YAW, end_yaw=_DEFAULT_YAW,
+               pitch=0.0, duration_s=15.0, interval_s=2.0, epoch, sequence, received_ns=None):
+        if type(enable) is not bool:
+            raise ControlError(400, "enable must be a boolean")
+        with self.lock:
+            now = self.clock()
+            if not enable:
+                self._revoke("preset stopped", now)
+                self.wake.set()
+                return
+            if self.state not in ("ARMED", "PRESET"):
+                raise ControlError(403, "bench control is not armed")
+            if any(type(value) is not int or value < 0 for value in (epoch, sequence)):
+                raise ControlError(400, "epoch and sequence must be nonnegative integers")
+            entering = self.state == "ARMED"
+            if self.intent_epoch == self.epoch and now >= self.deadline_ns:
+                self._revoke("dead-man timeout", now)
+                self.wake.set()
+                raise ControlError(403, "dead-man timeout")
+            if not entering and now >= self.preset_run_deadline_ns:
+                self._revoke("preset timed out", now, preset_result="timeout")
+                self.wake.set()
+                raise ControlError(403, "preset timed out")
+            stamp = now if received_ns is None else received_ns
+            if (epoch != self.epoch or sequence <= self.last_sequence or stamp > now
+                    or stamp <= max(self.barrier_ns, self.last_request_ns) or now - stamp >= DEAD_MAN_NS):
+                raise ControlError(409, "stale preset request")
+            action = self.preset_mode if action is None and not entering else action
+            if action not in ("panorama", "motionlapse"):
+                raise ControlError(400, "invalid preset action")
+            if not entering and action != self.preset_mode:
+                raise ControlError(409, "preset already running")
+            if action == "panorama" and (type(shots) is not int or shots not in (3, 5)):
+                raise ControlError(400, "panorama requires 3 or 5 shots")
+            default_yaw = (30.0 if shots == 3 else 45.0) if action == "panorama" else 35.0
+            start_yaw = -default_yaw if start_yaw is _DEFAULT_YAW else start_yaw
+            end_yaw = default_yaw if end_yaw is _DEFAULT_YAW else end_yaw
+            for angle, limit in ((start_yaw, PRESET_YAW_LIMIT), (end_yaw, PRESET_YAW_LIMIT),
+                                 (pitch, PRESET_PITCH_LIMIT)):
+                if type(angle) not in (int, float) or not -limit <= angle <= limit:
+                    raise ControlError(400, "preset waypoint outside angle bounds")
+            if action == "motionlapse" and (
+                    type(duration_s) not in (int, float) or not 5.0 <= duration_s <= PRESET_LAPSE_MAX_DURATION_S
+                    or type(interval_s) not in (int, float) or not 0.5 <= interval_s <= duration_s
+                    or start_yaw == end_yaw or abs(end_yaw - start_yaw) > PRESET_MAX_RATE * duration_s):
+                raise ControlError(400, "motionlapse duration, interval or slew rate outside bounds")
+            reason = self._unready_reason(now)
+            if not reason and (self._follow_hard_limit() or entering and any(
+                    abs(angle) > limit for angle, limit in self._follow_limit_axes())):
+                reason = "encoder soft limit"
+            if reason:
+                self._revoke(reason, now)
+                self.wake.set()
+                raise ControlError(403, reason)
+            if entering:
+                self.state = "PRESET"
+                self.rates = self.output = (0.0, 0.0)
+                self.ctrl_hex = "90 90 00"
+                self.preset_mode, self.preset_result = action, "running"
+                self.preset_step = self.preset_shot_index = 0
+                self.preset_settled = False
+                self.preset_pitch = pitch
+                self.preset_run_deadline_ns = now + PRESET_PANO_TIMEOUT_NS
+                if action == "panorama":
+                    self.preset_total = shots
+                    self.preset_waypoints = tuple(start_yaw + (end_yaw - start_yaw) * i / (shots - 1)
+                                                  for i in range(shots))
+                else:
+                    self.preset_start_yaw, self.preset_end_yaw = start_yaw, end_yaw
+                    self.preset_yaw_rate = (end_yaw - start_yaw) / duration_s
+                    self.preset_duration_ns = round(duration_s * 1e9)
+                    self.preset_interval_ns = round(interval_s * 1e9)
+                    self.preset_total = 1 + (self.preset_duration_ns + self.preset_interval_ns - 1) // self.preset_interval_ns
+                    self.preset_sweep_ns = None
+            self.last_request_ns, self.last_sequence = stamp, sequence
+            self.intent_epoch = self.epoch
+            self.deadline_ns = stamp + DEAD_MAN_NS
+            if entering:
+                self.wake.set()
+
     def set_follow_profile(self, name):
         if not isinstance(name, str) or name not in FOLLOW_PROFILES:
             raise ControlError(400, "invalid follow profile")
@@ -364,11 +460,81 @@ class GimbalController:
         return any(rate * angle > 0 and abs(angle) + abs(rate) * (FEEDBACK_NS / 1e9) >= limit
                    for rate, (angle, limit) in zip(rates, self._follow_limit_axes()))
 
+    def _preset_shot(self):
+        self.preset_shot_index += 1
+        self.preset_step += 1
+        if self.preset_shots is not None:
+            self.preset_shots.append((self, self.epoch, self.preset_mode, self.preset_shot_index,
+                                      self.feedback.mtr_yaw, self.feedback.mtr_pitch))
+
+    def _preset_command(self, now, elapsed):
+        zero = (0.0, 0.0)
+        if now >= self.deadline_ns:
+            self._revoke("dead-man timeout", now)
+            return zero
+        if now >= self.preset_run_deadline_ns:
+            self._revoke("preset timed out", now, preset_result="timeout")
+            return zero
+        if self._follow_hard_limit() or self._outward(self.output):
+            self._revoke("encoder soft limit", now)
+            return zero
+        yaw = self.feedback.mtr_yaw
+        pitch_error = self.feedback.mtr_pitch - self.preset_pitch
+        if self.preset_mode == "panorama":
+            yaw_error = self.preset_waypoints[self.preset_step] - yaw
+            if abs(yaw_error) <= PRESET_TOL_DEG and abs(pitch_error) <= PRESET_TOL_DEG:
+                if not self.preset_settled:
+                    self.preset_settled = True
+                    self.preset_settle_start_ns = now
+                elif now - self.preset_settle_start_ns >= PRESET_SETTLE_NS:
+                    self._preset_shot()
+                    self.preset_settled = False
+                    if self.preset_step == self.preset_total:
+                        self._revoke("", now, preset_result="completed")
+                return zero
+            self.preset_settled = False
+            yaw_rate = 2.0 * yaw_error
+        else:
+            if self.preset_sweep_ns is None:
+                # Reach the start waypoint before starting the timed constant-rate sweep.
+                yaw_error = self.preset_start_yaw - yaw
+                tolerance = min(PRESET_TOL_DEG, abs(self.preset_end_yaw - self.preset_start_yaw) / 4)
+                if abs(yaw_error) <= tolerance and abs(pitch_error) <= PRESET_TOL_DEG:
+                    self.preset_sweep_ns = now
+                    self.preset_sweep_start_yaw = yaw
+                    self.preset_run_deadline_ns = now + self.preset_duration_ns + FEEDBACK_NS
+                    self._preset_shot()
+                    return zero
+                yaw_rate = 2.0 * yaw_error
+            else:
+                elapsed_run = now - self.preset_sweep_ns
+                direction = math.copysign(1, self.preset_yaw_rate)
+                progress = direction * (yaw - self.preset_sweep_start_yaw)
+                remaining = direction * (self.preset_end_yaw - yaw)
+                minimum_progress = min(PRESET_TOL_DEG, abs(self.preset_end_yaw - self.preset_sweep_start_yaw) / 2)
+                if elapsed_run >= self.preset_duration_ns or (remaining <= PRESET_TOL_DEG and progress >= minimum_progress):
+                    self._preset_shot()
+                    self.preset_total = self.preset_shot_index
+                    self._revoke("", now, preset_result="completed")
+                    return zero
+                if elapsed_run >= self.preset_shot_index * self.preset_interval_ns:
+                    self._preset_shot()
+                yaw_rate = self.preset_yaw_rate
+        dt = max(0, min(elapsed, PERIOD_NS)) / 1e9
+        rates = self._slewed_rates((yaw_rate, 2.0 * pitch_error), PRESET_MAX_RATE,
+                                   math.floor(PRESET_ACCEL * dt * 10))
+        if self._outward(rates):
+            self._revoke("encoder soft limit", now)
+            return zero
+        return rates
+
     def _command(self, now, elapsed=PERIOD_NS):
         if self.state != "OBSERVE":
             reason = self._unready_reason(now)
             if reason:
                 self._revoke(reason, now)
+        if self.state == "PRESET":
+            return self._preset_command(now, elapsed)
         if self.state == "RECENTERING":
             if now >= self.deadline_ns:
                 self._revoke("recenter timed out", now, "timeout")
@@ -389,7 +555,7 @@ class GimbalController:
                     dt = max(0, min(elapsed, 2 * PERIOD_NS)) / 1e9
                     # The wire uses tenths of a degree/s. Round the step down to stay inside the budget.
                     max_step = math.floor(max_accel * dt * 10)
-                    rates = self._slewed_follow_rates(rates, max_rate, max_step)
+                    rates = self._slewed_rates(rates, max_rate, max_step)
                     if self._outward(rates):
                         self._revoke("encoder soft limit", now)
                         return self.output
@@ -400,7 +566,7 @@ class GimbalController:
                 return self.rates
         return 0.0, 0.0
 
-    def _slewed_follow_rates(self, rates, max_rate, max_step):
+    def _slewed_rates(self, rates, max_rate, max_step):
         result = []
         for previous, target, (angle, limit) in zip(self.output, rates, self._follow_limit_axes()):
             previous, target = round(previous * 10), round(target * 10)
@@ -411,6 +577,31 @@ class GimbalController:
             result.append(max(lower, min(upper, rate)))
         return tuple(result)
 
+    def _pre_write_valid(self):
+        if self.port is None or not any(self.output):
+            return True
+        write_now = self.clock()
+        if (self.stopping.is_set() or self.state not in ("ARMED", "FOLLOW", "PRESET")
+                or self.intent_epoch != self.epoch):
+            return False
+        if (self.feedback is None or not self.feedback.safe or self.feedback_ns is None
+                or not (0 <= write_now - self.feedback_ns < FEEDBACK_NS)):
+            self._revoke("UART feedback stale", write_now)
+            return False
+        if self.deadline_ns and write_now >= self.deadline_ns:
+            self._revoke("dead-man timeout", write_now)
+            return False
+        if self.state == "PRESET" and self.preset_run_deadline_ns and write_now >= self.preset_run_deadline_ns:
+            self._revoke("preset timed out", write_now, preset_result="timeout")
+            return False
+        if self.last_tick is not None and write_now - self.last_tick >= FEEDBACK_NS:
+            self._revoke("missed UART tick", write_now)
+            return False
+        if not self.live_ready():
+            self._revoke("bridge frame stale", write_now)
+            return False
+        return True
+
     def tick(self, now=None):
         with self.lock:
             now = self.clock() if now is None else now
@@ -418,14 +609,18 @@ class GimbalController:
             jitter_hold = False
             if self.last_tick is not None:
                 self.intervals.append(elapsed / 1e6)
-                if self.port is not None and elapsed >= 2 * PERIOD_NS and self.state != "OBSERVE":
-                    if self.state == "FOLLOW" and elapsed < FEEDBACK_NS:
+                if self.state == "PRESET" and elapsed >= FEEDBACK_NS:
+                    self._revoke("missed UART tick", now)
+                elif self.port is not None and elapsed >= 2 * PERIOD_NS and self.state != "OBSERVE":
+                    if self.state in ("FOLLOW", "PRESET") and elapsed < FEEDBACK_NS:
                         jitter_hold = True
                     else:
                         self._revoke("missed UART tick", now)
             self.last_tick = now
             self.output = self._command(now, elapsed)
             if jitter_hold:
+                self.output = (0.0, 0.0)
+            if not self._pre_write_valid():
                 self.output = (0.0, 0.0)
             packet = request_frame(*self.output)
             self.ctrl_hex = " ".join(f"{packet[index]:02x}" for index in (4, 7, 10))
@@ -460,6 +655,8 @@ class GimbalController:
                     budget_s = min(budget_s, max(0.0, (self.deadline_ns - self.clock()) / 1e9))
                 elif self.state == "RECENTERING" and self.deadline_ns:
                     budget_s = min(budget_s, max(0.0, (self.deadline_ns - self.clock()) / 1e9))
+                if self.state == "PRESET":
+                    budget_s = min(budget_s, max(0.0, (self.preset_run_deadline_ns - self.clock()) / 1e9))
                 self.port.read_budget_s = budget_s
         try:
             feedback = self.port.read()
@@ -474,12 +671,12 @@ class GimbalController:
             with self.lock:
                 self.valid += 1
                 self.feedback, self.feedback_ns = feedback, self.clock()
-                limit_hit = (
-                    self._follow_hard_limit() if self.state == "FOLLOW" else
-                    self.state in ("ARMED", "RECENTERING") and (
+                if self.state in ("FOLLOW", "PRESET"):
+                    limit_hit = self._follow_hard_limit() or (self.state == "PRESET" and self._outward(self.output))
+                else:
+                    limit_hit = self.state in ("ARMED", "RECENTERING") and (
                         abs(feedback.mtr_yaw) > YAW_LIMIT or abs(feedback.mtr_pitch) > PITCH_LIMIT
                         or self.state == "ARMED" and self._outward(self.output))
-                )
                 if not feedback.safe or limit_hit:
                     was_moving = any(self.output)
                     reason = "encoder soft limit" if feedback.safe else "unsafe UART feedback"
@@ -499,7 +696,10 @@ class GimbalController:
                             recenter_result=self.recenter_result, ready=self._ready(self.clock()),
                             valid_ratio=self.valid / self.sent if self.sent else None,
                             yaw_limit=YAW_LIMIT, pitch_limit=PITCH_LIMIT, follow_profile=self.follow_profile,
-                            boundary_hold=self.boundary_hold)
+                            boundary_hold=self.boundary_hold,
+                            preset=dict(mode=self.preset_mode, step=self.preset_step, total=self.preset_total,
+                                        shot_index=self.preset_shot_index, settled=self.preset_settled,
+                                        result=self.preset_result))
         ordered = sorted(intervals)
         feedback["p95_ms"] = ordered[math.ceil(0.95 * len(ordered)) - 1] if ordered else None
         return feedback
@@ -519,6 +719,8 @@ class GimbalController:
                         target = min(target, self.deadline_ns)
                     elif self.state == "RECENTERING" and self.deadline_ns:
                         target = min(target, self.deadline_ns)
+                    if self.state == "PRESET":
+                        target = min(target, self.preset_run_deadline_ns)
                 if self.wake.wait(max(0, target - self.clock()) / 1e9):
                     self.wake.clear()
                 self.tick()

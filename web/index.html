@@ -130,6 +130,16 @@
               </div>
             </div>
             <p id="gimbal-note" class="gimbal-note muted" aria-live="polite">按住点动，松开归零。</p>
+            <div class="shooting-presets" role="group" aria-label="拍摄预设">
+              <span>拍摄预设</span>
+              <div class="preset-buttons">
+                <button type="button" data-shooting-preset="panorama" data-shots="3" disabled>3 张全景</button>
+                <button type="button" data-shooting-preset="panorama" data-shots="5" disabled>5 张全景</button>
+                <button type="button" data-shooting-preset="motionlapse" disabled>延时摇移</button>
+                <button type="button" id="preset-stop" disabled hidden>停止预设</button>
+              </div>
+              <output id="preset-status" class="muted" aria-live="polite"></output>
+            </div>
             <div class="framing-controls">
               <label for="framing-preset">构图预设</label>
               <select id="framing-preset">

@@ -456,10 +456,10 @@ input[type="checkbox"] { accent-color: var(--green); width: 14px; height: 14px; 
   border-color: var(--green-line);
   background: var(--green-soft);
 }
-.panel.gimbal[data-gimbal-state="RECENTERING"] {
+.panel.gimbal:is([data-gimbal-state="RECENTERING"], [data-gimbal-state="PRESET"]) {
   border-top-color: var(--cyan);
 }
-.panel.gimbal[data-gimbal-state="RECENTERING"] .state {
+.panel.gimbal:is([data-gimbal-state="RECENTERING"], [data-gimbal-state="PRESET"]) .state {
   color: var(--cyan);
   border-color: rgba(104, 220, 232, 0.45);
   background: var(--cyan-soft);
@@ -582,6 +582,19 @@ meter::-webkit-meter-even-less-good-value {
 .speed { justify-content: space-between; font-size: 0.79rem; }
 .speed select { padding: 3px 6px; font-size: 0.78rem; }
 .gimbal-note { font-size: 0.76rem; line-height: 1.45; min-height: 1.45em; }
+.shooting-presets {
+  display: grid;
+  gap: 7px;
+  padding: 8px 10px;
+  margin: 12px 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #0d1015;
+  font-size: 0.76rem;
+}
+.preset-buttons { display: flex; flex-wrap: wrap; gap: 5px; }
+.preset-buttons button { font-size: inherit; padding: 5px 7px; }
+.shooting-presets output:empty { display: none; }
 .attitude {
   display: grid;
   grid-template-columns: repeat(3, 1fr);

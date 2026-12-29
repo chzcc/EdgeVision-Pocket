@@ -15,6 +15,7 @@ from xml.etree import ElementTree
 
 from web.gimbal_controller import (ControlError, DEAD_MAN_NS, FEEDBACK_NS, FOLLOW_PROFILES, Feedback,
                                    GimbalController, HARD_LIMIT_MARGIN_DEG, MAX_RATE, PERIOD_NS, PITCH_LIMIT,
+                                   PRESET_ACCEL, PRESET_MAX_RATE, PRESET_SETTLE_NS, PRESET_TOL_DEG,
                                    RECENTER_NS, YAW_LIMIT, decode_feedback, request_frame)
 from web.server import FRAME_FRESH_NS, Studio, StudioServer, main, servo_telemetry
 
@@ -235,6 +236,32 @@ class StudioServerTest(unittest.TestCase):
         self.assertEqual(self.request_follow(epoch, 3, enable=False)[2]["gimbal_state"], "OBSERVE")
         self.assertEqual(self.studio.gimbal.snapshot()["ctrl_hex"], "90 90 00")
 
+    def test_preset_endpoint_guards_and_execution(self):
+        path = "/api/gimbal/preset"
+        body = dict(enable=True, action="panorama", shots=3, sequence=1)
+        self.assertEqual(self.request(path, dict(body, epoch=self.studio.gimbal.epoch))[0], 403)
+        self.assertEqual(self.request("/api/live/stop", {})[0], 200)
+        self.assertEqual(self.request(path, dict(body, epoch=self.studio.gimbal.epoch))[0], 403)
+        self.assertEqual(self.request("/api/live/start", {})[0], 200)
+        epoch = self.arm()["epoch"]
+        body["epoch"] = epoch
+        with patch.object(self.studio, "live_barrier_ns", time.perf_counter_ns() + 3_000_000_000):
+            self.assertEqual(self.request(path, body)[0], 409)
+        self.assertEqual(self.request(path, dict(body, end_yaw=51))[0], 400)
+        self.assertEqual(self.request(path, dict(body, epoch=epoch - 1))[0], 409)
+        code, _, data = self.request(path, body)
+        self.assertEqual((code, data["gimbal_state"], data["epoch"]), (200, "PRESET", epoch))
+        self.assertEqual(self.request(path, body)[0], 409)
+        for command, payload, status in (
+                ("arm", {"confirm": True, "epoch": epoch}, 409), ("recenter", {}, 403),
+                ("jog", self.jog_body(4, 0), 403), ("follow", dict(enable=True, epoch=epoch, sequence=2), 403)):
+            self.assertEqual(self.request(f"/api/gimbal/{command}", payload)[0], status)
+        self.assertEqual(self.request(path, dict(enable=True, epoch=epoch, sequence=2))[0], 200)
+        code, _, data = self.request(path, dict(enable=False))
+        self.assertEqual((code, data["gimbal_state"]), (200, "OBSERVE"))
+        gimbal = self.request("/api/telemetry")[2]["gimbal"]
+        self.assertEqual((gimbal["yaw_dps"], gimbal["pitch_dps"], gimbal["preset"]["result"]), (0, 0, "cancelled"))
+
     def test_follow_uses_server_plan_and_expires_without_http(self):
         self.request("/api/subject/select", {"track_id": 12})
         epoch = self.arm()["epoch"]
@@ -346,6 +373,59 @@ class StudioServerTest(unittest.TestCase):
 
 
 class StudioLifecycleTest(unittest.TestCase):
+    def test_preset_saver_keeps_final_shot_without_waiting_in_control(self):
+        with tempfile.TemporaryDirectory() as directory:
+            studio = Studio(record_dir=Path(directory), start_worker=False)
+            started = threading.Event()
+            release = threading.Event()
+            now = 1_000_000_000
+            gimbal = studio.gimbal
+            gimbal.clock = lambda: now
+            jpeg = b"\xff\xd8mock\xff\xd9"
+
+            def snapshot():
+                started.set()
+                if not release.wait(3):
+                    raise OSError("test did not release snapshot saver")
+                return "image/jpeg", jpeg
+
+            try:
+                with patch.object(studio, "snapshot", side_effect=snapshot):
+                    gimbal.arm(True)
+                    epoch = gimbal.epoch
+                    now += 1
+                    studio.post("/api/gimbal/preset", dict(enable=True, epoch=epoch, sequence=1,
+                                                        action="panorama", start_yaw=-0.5, end_yaw=0.5), now)
+                    sequence = 1
+                    for tick in range(1, 190):
+                        now += PERIOD_NS
+                        if tick % 15 == 0:
+                            sequence += 1
+                            gimbal.preset(True, epoch=epoch, sequence=sequence)
+                        gimbal.tick()
+                        if gimbal.preset_shot_index == 1:
+                            self.assertTrue(started.wait(2))
+                        if gimbal.state == "OBSERVE":
+                            break
+                    self.assertEqual((gimbal.state, gimbal.preset_shot_index), ("OBSERVE", 3))
+                    release.set()
+                    due = time.monotonic() + 2
+                    manifest = {}
+                    while time.monotonic() < due:
+                        for path in studio.record_dir.glob("panorama-*/manifest.json"):
+                            manifest = json.loads(path.read_text(encoding="utf-8"))
+                        if len(manifest.get("shots", [])) == 3:
+                            break
+                        time.sleep(0.01)
+                    self.assertEqual(manifest.get("mode"), "panorama")
+                    self.assertEqual(manifest["shots"], ["shot_001.jpg", "shot_002.jpg", "shot_003.jpg"])
+                    self.assertEqual(manifest["angles_deg"], [dict(yaw=0, pitch=0)] * 3)
+                    for name in manifest["shots"]:
+                        self.assertEqual((path.parent / name).read_bytes(), jpeg)
+            finally:
+                release.set()
+                studio.close()
+
     def test_standby_command_line_keeps_both_modes_closed(self):
         for mode in ("mock", "x5"):
             with self.subTest(mode=mode), patch("web.server.signal.signal"), patch("web.server.sys.platform", "linux"), \
@@ -613,6 +693,105 @@ class GimbalControllerTest(unittest.TestCase):
     def jog(self, yaw, pitch):
         self._seq = getattr(self, "_seq", 0) + 1
         return self.gimbal.jog(yaw, pitch, epoch=self.gimbal.snapshot()["epoch"], sequence=self._seq)
+
+    def test_preset_panorama_3shot_settle_and_complete(self):
+        with self.assertRaises(ControlError) as failure:
+            self.gimbal.preset(True, action="panorama", epoch=self.gimbal.epoch, sequence=1)
+        self.assertEqual(failure.exception.status, 403)
+        self.arm()
+        epoch = self.gimbal.epoch
+        self.gimbal.preset(True, action="panorama", epoch=epoch, sequence=1)
+        self.assertEqual(self.gimbal.preset_waypoints, (-30, 0, 30))
+        captures = []
+        for tick in range(1, 2500):
+            before = self.gimbal.snapshot()["preset"]
+            previous = self.gimbal.output[0]
+            if tick % 15 == 0:
+                self.gimbal.preset(True, epoch=epoch, sequence=tick)
+            self.advance()
+            after = self.gimbal.snapshot()["preset"]
+            yaw_rate, pitch_rate = self.gimbal.output
+            self.assertLessEqual(abs(yaw_rate), PRESET_MAX_RATE)
+            self.assertEqual(pitch_rate, 0)
+            if after["settled"] or after["shot_index"] > before["shot_index"]:
+                self.assertEqual(self.gimbal.output, (0, 0))
+            else:
+                self.assertLessEqual(abs(yaw_rate - previous), PRESET_ACCEL * PERIOD_NS / 1e9)
+            if after["settled"] and not before["settled"]:
+                settle_start = self.now
+            if after["shot_index"] > before["shot_index"]:
+                self.assertEqual(self.now - settle_start, PRESET_SETTLE_NS)
+                captures.append(self.gimbal.feedback.mtr_yaw)
+            if self.gimbal.state == "OBSERVE":
+                break
+        self.assertEqual((self.gimbal.state, after["result"], after["shot_index"]), ("OBSERVE", "completed", 3))
+        self.assertEqual(len(captures), 3)
+        for angle, waypoint in zip(captures, (-30, 0, 30)):
+            self.assertLessEqual(abs(angle - waypoint), PRESET_TOL_DEG)
+
+    def test_preset_motionlapse_velocity_and_completion(self):
+        self.gimbal.feedback = Feedback(mtr_yaw=-4, mtr_pitch=5)
+        self.arm()
+        epoch = self.gimbal.epoch
+        self.gimbal.preset(True, action="motionlapse", start_yaw=0, end_yaw=25, pitch=6,
+                           duration_s=5, interval_s=1, epoch=epoch, sequence=1)
+        rates = []
+        for tick in range(1, 1000):
+            if tick % 15 == 0:
+                self.gimbal.preset(True, epoch=epoch, sequence=tick)
+            self.advance()
+            yaw_rate, pitch_rate = self.gimbal.output
+            self.assertLessEqual(max(abs(yaw_rate), abs(pitch_rate)), PRESET_MAX_RATE)
+            if tick == 1:
+                self.assertLess(pitch_rate, 0)
+                self.assertEqual(self.gimbal.preset_shot_index, 0)
+            if self.gimbal.preset_sweep_ns is not None and 0.5e9 < self.now - self.gimbal.preset_sweep_ns < 4e9:
+                rates.append(yaw_rate)
+            if self.gimbal.state == "OBSERVE":
+                break
+        self.assertEqual(set(rates), {5.0})
+        self.assertEqual((self.gimbal.state, self.gimbal.output), ("OBSERVE", (0, 0)))
+        preset = self.gimbal.snapshot()["preset"]
+        self.assertEqual((preset["result"], preset["shot_index"], preset["total"]), ("completed", 6, 6))
+
+    def test_preset_rejects_out_of_range_and_enforces_deadman_and_estop(self):
+        self.arm()
+        epoch = self.gimbal.epoch
+        for fields in (dict(start_yaw=-51), dict(end_yaw=51), dict(pitch=-26), dict(pitch=26),
+                       dict(pitch=float("nan")), dict(shots=True),
+                       dict(action="motionlapse", start_yaw=-50, end_yaw=50, duration_s=5)):
+            with self.subTest(fields=fields), self.assertRaises(ControlError) as failure:
+                self.gimbal.preset(True, epoch=epoch, sequence=1, **dict({"action": "panorama"}, **fields))
+            self.assertEqual(failure.exception.status, 400)
+        self.gimbal.preset(True, action="panorama", epoch=epoch, sequence=1)
+        for _ in range(DEAD_MAN_NS // PERIOD_NS - 1):
+            self.advance()
+        self.assertNotEqual(self.gimbal.output, (0, 0))
+        self.now += PERIOD_NS
+        with self.assertRaises(ControlError) as failure:
+            self.gimbal.preset(True, epoch=epoch, sequence=2)
+        self.assertEqual(failure.exception.status, 403)
+        self.assertEqual((self.gimbal.state, self.gimbal.reason, self.gimbal.output),
+                         ("OBSERVE", "dead-man timeout", (0, 0)))
+        for reason in ("disarmed", "emergency stop", "missed UART tick", "encoder soft limit", "preset timed out"):
+            with self.subTest(reason=reason):
+                self.arm()
+                self.gimbal.preset(True, action="panorama", pitch=8, epoch=self.gimbal.epoch, sequence=1)
+                self.advance()
+                self.assertTrue(all(self.gimbal.output))
+                if reason == "missed UART tick":
+                    self.advance(FEEDBACK_NS)
+                elif reason == "encoder soft limit":
+                    self.gimbal.feedback = replace(self.gimbal.feedback, mtr_yaw=YAW_LIMIT + HARD_LIMIT_MARGIN_DEG)
+                    self.advance()
+                elif reason == "preset timed out":
+                    self.gimbal.preset_run_deadline_ns = self.now + PERIOD_NS
+                    self.advance()
+                    self.assertEqual(self.gimbal.preset_result, "timeout")
+                else:
+                    self.gimbal.disarm(reason)
+                self.assertEqual((self.gimbal.state, self.gimbal.reason, self.gimbal.output), ("OBSERVE", reason, (0, 0)))
+                self.gimbal.feedback = Feedback()
 
     def test_exact_400_ms_cutoff(self):
         self.arm()
@@ -908,6 +1087,52 @@ class GimbalControllerTest(unittest.TestCase):
         self.now += PERIOD_NS
         gimbal.tick()
         self.assertEqual((gimbal.state, gimbal.reason), ("OBSERVE", "UART feedback stale"))
+
+    def test_pre_write_recheck_blocks_expired_nonzero_uart_write(self):
+        sent = []
+        clock_val = [1_000_000_000]
+        calls = [0]
+
+        def clock():
+            calls[0] += 1
+            return clock_val[0]
+
+        class Port:
+            def write(self, frame):
+                sent.append(frame)
+
+            def read(self):
+                return Feedback()
+
+        gimbal = GimbalController(Port(), clock=clock, live_ready=lambda: True)
+        gimbal.feedback = Feedback()
+        gimbal.feedback_ns = clock_val[0]
+        gimbal.arm(True)
+        clock_val[0] += 1
+        epoch = gimbal.epoch
+        gimbal.jog(4.0, 0.0, epoch=epoch, sequence=1)
+        # Advance clock right when _pre_write_valid calls clock() (after _command succeeds).
+        gimbal.deadline_ns = clock_val[0] + PERIOD_NS + 1
+        orig_pre_write = gimbal._pre_write_valid
+
+        def jump_then_check():
+            clock_val[0] += PERIOD_NS + 5_000_000  # Past deadline_ns right before UART write!
+            gimbal.feedback_ns = clock_val[0]
+            return orig_pre_write()
+
+        gimbal._pre_write_valid = jump_then_check
+        gimbal.tick(now=clock_val[0] + PERIOD_NS)
+        self.assertEqual(sent[-1], request_frame())  # Zero-speed frame ONLY!
+        self.assertEqual((gimbal.state, gimbal.output, gimbal.reason), ("OBSERVE", (0.0, 0.0), "dead-man timeout"))
+
+    def test_studio_instance_id_changes_across_instances(self):
+        a = Studio(standby=True, start_worker=False)
+        b = Studio(standby=True, start_worker=False)
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        self.assertTrue(a.status()["instance_id"])
+        self.assertNotEqual(a.status()["instance_id"], b.status()["instance_id"])
+        self.assertEqual(a.telemetry()["instance_id"], a.status()["instance_id"])
 
     def test_f2_follow_settings_require_current_epoch(self):
         studio = Studio()

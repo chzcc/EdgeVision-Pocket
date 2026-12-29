@@ -24,19 +24,21 @@
 #include <cmath>
 #include <csetjmp>
 #include <csignal>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
 
 #include <jpeglib.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -56,6 +58,7 @@ constexpr int width = inference::yolo_width;
 constexpr int height = inference::yolo_height;
 constexpr std::uint64_t fresh_ns = 150'000'000;
 constexpr std::uint64_t jpeg_publish_ns = 100'000'000;
+constexpr std::uint64_t eco_jpeg_publish_ns = 250'000'000;
 constexpr std::uint64_t telemetry_heartbeat_ns = 50'000'000;
 constexpr std::uint64_t idle_ns = 2'000'000'000;
 constexpr char calibration_id[] = "nominal_imx415_fl28_640x360";
@@ -329,15 +332,6 @@ private:
     std::thread worker_;
 };
 
-void publish_nv12(const fs::path& directory, const std::vector<std::uint8_t>& pixels) {
-    const auto tmp = directory / "live.nv12.tmp";
-    std::ofstream file(tmp, std::ios::binary | std::ios::trunc);
-    file.write(reinterpret_cast<const char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
-    file.close();
-    if (!file) throw std::runtime_error("cannot write Studio NV12 preview");
-    fs::rename(tmp, directory / "live.nv12");
-}
-
 struct JpegError {
     jpeg_error_mgr base;
     std::jmp_buf recovery;
@@ -434,6 +428,120 @@ private:
     std::array<JSAMPLE, width * 3> row_{};
 };
 
+class PreviewWorker {
+public:
+    explicit PreviewWorker(const fs::path& directory)
+        : jpeg_(directory), nv12_tmp_(directory / "live.nv12.tmp"),
+          nv12_destination_(directory / "live.nv12"), worker_(&PreviewWorker::run, this) {}
+
+    ~PreviewWorker() { stop(); }
+
+    void submit(const std::vector<std::uint8_t>& nv12, bool eis_enabled, const eis::EisCropWindow& eis_win,
+                bool write_nv12, std::uint64_t pts_ns) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopping_ || failed.load()) return;
+            if (has_pending_) ++drops;
+            fill(slots_[pending_slot_], nv12, eis_enabled, eis_win, write_nv12, pts_ns);
+            has_pending_ = true;
+        }
+        ready_.notify_one();
+    }
+
+    // Startup publishes before the first ready telemetry. No async jobs exist yet.
+    void publish_sync(const std::vector<std::uint8_t>& nv12, bool eis_enabled,
+                      const eis::EisCropWindow& eis_win, bool write_nv12, std::uint64_t pts_ns) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto& slot = slots_[pending_slot_];
+        fill(slot, nv12, eis_enabled, eis_win, write_nv12, pts_ns);
+        publish(slot);
+    }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+        }
+        ready_.notify_one();
+        if (worker_.joinable()) worker_.join();
+    }
+
+    std::atomic<bool> failed{false};
+    std::atomic<std::uint64_t> drops{0};
+
+private:
+    struct PreviewSlot {
+        std::vector<std::uint8_t> nv12 = std::vector<std::uint8_t>(inference::yolo_frame_bytes);
+        std::vector<std::uint8_t> stabilized = std::vector<std::uint8_t>(inference::yolo_frame_bytes);
+        bool eis_enabled = false;
+        eis::EisCropWindow eis_win{};
+        std::uint64_t frame_pts_ns = 0;
+        bool write_nv12 = false;
+    };
+
+    static void fill(PreviewSlot& slot, const std::vector<std::uint8_t>& nv12, bool eis_enabled,
+                     const eis::EisCropWindow& eis_win, bool write_nv12, std::uint64_t pts_ns) {
+        std::copy_n(nv12.data(), slot.nv12.size(), slot.nv12.data());
+        slot.eis_enabled = eis_enabled;
+        slot.eis_win = eis_win;
+        slot.write_nv12 = write_nv12;
+        slot.frame_pts_ns = pts_ns;
+    }
+
+    void publish(PreviewSlot& slot) {
+        if (slot.write_nv12) {
+            const int fd = open(nv12_tmp_.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+            if (fd < 0) throw std::runtime_error("cannot open Studio NV12 preview");
+            std::size_t bytes = 0;
+            while (bytes < slot.nv12.size()) {
+                const auto written = write(fd, slot.nv12.data() + bytes, slot.nv12.size() - bytes);
+                if (written < 0 && errno == EINTR) continue;
+                if (written <= 0) break;
+                bytes += static_cast<std::size_t>(written);
+            }
+            if (close(fd) != 0 || bytes != slot.nv12.size()) {
+                throw std::runtime_error("cannot write Studio NV12 preview");
+            }
+            fs::rename(nv12_tmp_, nv12_destination_);
+        }
+        const bool stabilized = slot.eis_enabled && slot.eis_win.w > 0 &&
+            eis_.crop_and_resize_nv12(slot.nv12.data(), width, height, slot.eis_win, slot.stabilized.data());
+        jpeg_.publish(stabilized ? slot.stabilized : slot.nv12);
+    }
+
+    void run() {
+        std::uint64_t pts_ns = 0;
+        try {
+            while (true) {
+                std::unique_lock<std::mutex> lock(mutex_);
+                ready_.wait(lock, [this] { return stopping_ || has_pending_; });
+                if (stopping_) return;
+                auto& slot = slots_[pending_slot_];
+                pending_slot_ = 1 - pending_slot_;
+                has_pending_ = false;
+                lock.unlock();
+                pts_ns = slot.frame_pts_ns;
+                publish(slot);
+            }
+        } catch (const std::exception& error) {
+            failed.store(true);
+            std::cerr << "Studio preview frame " << pts_ns << ": " << error.what() << '\n';
+        }
+    }
+
+    JpegPublisher jpeg_;
+    static_assert(!eis::EisStabilizer::feeds_back_to_gimbal);
+    eis::EisStabilizer eis_;
+    const fs::path nv12_tmp_, nv12_destination_;
+    std::array<PreviewSlot, 2> slots_{};
+    std::mutex mutex_;
+    std::condition_variable ready_;
+    bool stopping_{false};
+    bool has_pending_{false};
+    std::size_t pending_slot_{0};
+    std::thread worker_;
+};
+
 using Fields = std::map<std::string, std::string>;
 
 Fields parse(const std::string& line) {
@@ -498,7 +606,7 @@ public:
     Studio(const Options& opts, Capture& capture, record::VpuRecorder& recorder,
            inference::BpuYoloDetector* detector, inference::BpuYoloPoseDetector* pose_detector)
         : opts_(opts), capture_(capture), recorder_(recorder), detector_(detector), pose_detector_(pose_detector),
-          jpeg_(opts.runtime), legacy_rotation_(detector ? inference::yolo_frame_bytes : 0) {
+          preview_worker_(opts.runtime), legacy_rotation_(detector ? inference::yolo_frame_bytes : 0) {
         selector_.reset_session(session_);
     }
 
@@ -589,7 +697,10 @@ public:
             cancel();
             if (has_prev_y_) reset_eis();
         }
-        const bool should_publish = fresh && frame_->pts_ns != published_ && (force_publish || now >= next_publish_ns_);
+        const auto publish_interval = eco_active_ ? eco_jpeg_publish_ns : jpeg_publish_ns;
+        const bool should_publish = fresh && frame_->pts_ns != published_ &&
+            (published_ == 0 || now - last_preview_ns_ >= publish_interval);
+        (void)force_publish;
         const bool first_publish = should_publish && published_ == 0;
         if (should_publish) {
             quality::Rect roi{0, 0, width, height};
@@ -600,7 +711,9 @@ public:
                 roi = {x, y, static_cast<int>(box.x2) - x, static_cast<int>(box.y2) - y};
             }
             sharpness_ = quality::SharpnessEvaluator::evaluate_y_plane(frame_->nv12.data(), width, height, width, roi);
-            if (first_publish) publish_preview(now);
+            if (first_publish) {
+                preview_worker_.publish_sync(frame_->nv12, eis_enabled_, eis_win_, opts_.write_nv12, frame_->pts_ns);
+            }
         }
         const auto elapsed = now - previous_ns_;
         if (elapsed >= 1'000'000'000) {
@@ -615,7 +728,8 @@ public:
             << ",\"frame_id\":" << (frame_ ? frame_->id : 0) << ",\"frame_pts_ns\":"
             << (frame_ ? frame_->pts_ns : 0) << ",\"borrowed\":" << lease.borrowed
             << ",\"returned\":" << lease.returned << ",\"outstanding\":" << lease.outstanding
-            << ",\"duplicate_returns\":" << lease.duplicate_returns << "},\"bpu\":{\"enabled\":"
+            << ",\"duplicate_returns\":" << lease.duplicate_returns
+            << ",\"preview_drops\":" << preview_worker_.drops.load() << "},\"bpu\":{\"enabled\":"
             << (detector_ || pose_detector_) << ",\"bpu_ms\":" << infer_ms_
             << ",\"power_mode\":\"" << (eco_active_ ? "eco_10hz" : "active_30hz")
             << "\",\"eco_mode\":" << eco_mode_ << "},\"tracks\":[";
@@ -654,8 +768,17 @@ public:
             << ",\"label\":" << json_string(sharpness_label()) << "},\"record\":{\"active\":" << recording_
             << ",\"encoded\":" << record_stats_.encoded << ",\"error\":" << json_string(record_stats_.error) << "}}\n";
         std::cout << out.str() << std::flush;
-        if (should_publish && !first_publish) publish_preview(now);
+        if (should_publish) {
+            if (!first_publish) {
+                preview_worker_.submit(frame_->nv12, eis_enabled_, eis_win_, opts_.write_nv12, frame_->pts_ns);
+            }
+            published_ = frame_->pts_ns;
+            last_preview_ns_ = now;
+        }
     }
+
+    bool preview_failed() const { return preview_worker_.failed.load(); }
+    void stop_preview() { preview_worker_.stop(); }
 
     void stop_recording() {
         if (!recording_) return;
@@ -702,10 +825,7 @@ private:
             else if (auto_selected_) cancel();
         } else if (cmd == "set_eis") {
             if (eis_enabled_ == enable) return;
-            if (enable) {
-                prev_y_.resize(width * height);
-                eis_nv12_.resize(inference::yolo_frame_bytes);
-            }
+            if (enable) prev_y_.resize(width * height);
             eis_enabled_ = enable;
             reset_eis();
         } else if (cmd == "set_eco_mode") {
@@ -756,15 +876,6 @@ private:
         if (observation) prev_eis_box_ = observation->box;
         std::copy_n(frame_->nv12.data(), prev_y_.size(), prev_y_.data());
         has_prev_y_ = true;
-    }
-
-    void publish_preview(std::uint64_t now) {
-        if (opts_.write_nv12) publish_nv12(opts_.runtime, frame_->nv12);
-        const bool stabilized = eis_enabled_ && eis_win_.w > 0 &&
-            eis_.crop_and_resize_nv12(frame_->nv12.data(), width, height, eis_win_, eis_nv12_.data());
-        jpeg_.publish(stabilized ? eis_nv12_ : frame_->nv12);
-        published_ = frame_->pts_ns;
-        next_publish_ns_ = now + jpeg_publish_ns;
     }
 
     void update_gesture() {
@@ -991,7 +1102,7 @@ private:
     record::VpuRecorder& recorder_;
     inference::BpuYoloDetector* detector_;
     inference::BpuYoloPoseDetector* pose_detector_;
-    JpegPublisher jpeg_;
+    PreviewWorker preview_worker_;
     tracking::ByteTracker tracker_{tracker_config()};
     tracking::SubjectSelector selector_{selector_config()};
     tracking::ReIdMatcher reid_{reid_config()};
@@ -1037,7 +1148,6 @@ private:
     bool has_prev_eis_box_ = false;
     tracking::Detection prev_eis_box_{};
     std::vector<std::uint8_t> prev_y_;
-    std::vector<std::uint8_t> eis_nv12_;
     bool eco_mode_ = true;
     bool eco_active_ = false;
     std::uint64_t last_activity_ns_ = now_ns();
@@ -1047,7 +1157,7 @@ private:
     std::uint64_t previous_ns_ = now_ns();
     std::uint64_t previous_frames_ = 0;
     std::uint64_t published_ = 0;
-    std::uint64_t next_publish_ns_ = 0;
+    std::uint64_t last_preview_ns_ = 0;
     static constexpr std::uint64_t session_ = 1;
 };
 
@@ -1089,7 +1199,8 @@ int run(const Options& opts) {
         std::uint64_t due = 0;
         std::string pending;
         try {
-            while (!interrupted.load(std::memory_order_relaxed) && !studio.quitting && !capture.failed.load() && std::cout) {
+            while (!interrupted.load(std::memory_order_relaxed) && !studio.quitting &&
+                   !capture.failed.load() && !studio.preview_failed() && std::cout) {
                 bool processed_frame = false;
                 bool subject_lost = false;
                 if (auto frame = capture.frames.try_take()) {
@@ -1097,7 +1208,7 @@ int run(const Options& opts) {
                     processed_frame = true;
                 }
                 command_input(studio, pending, processed_frame ? 0 : 10);
-                if (studio.quitting) break;
+                if (studio.quitting || studio.preview_failed()) break;
                 const auto now = now_ns();
                 if (processed_frame || subject_lost || now >= due) {
                     studio.telemetry(now, capture.status(), false, subject_lost);
@@ -1116,9 +1227,10 @@ int run(const Options& opts) {
             std::cerr << "Studio bridge: " << error.what() << '\n';
             ok = false;
         }
+        studio.stop_preview();
         const auto stats = camera.stats();
         studio.telemetry(now_ns(), {stats, capture.status().frames}, true);
-        ok = ok && std::cout && !capture.failed.load() && stats.borrowed == stats.returned
+        ok = ok && std::cout && !capture.failed.load() && !studio.preview_failed() && stats.borrowed == stats.returned
              && stats.outstanding == 0 && stats.duplicate_returns == 0;
     }
     detector.reset();

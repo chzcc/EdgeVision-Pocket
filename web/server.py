@@ -1,6 +1,7 @@
 """Run with `python -B web/server.py` for the offline Pocket Studio."""
 
 import argparse
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -16,6 +17,7 @@ import tempfile
 import threading
 import time
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 if __package__:
     from .gimbal_controller import ControlError, GimbalController, SerialPort
@@ -38,6 +40,8 @@ MEDIA_OPTIONS = {
     "/api/power/eco": ("eco_mode", "set_eco_mode"),
     "/api/record/gesture": ("gesture_record_enabled", "set_gesture_record"),
 }
+LIVE_GIMBAL_PATHS = ("/api/gimbal/arm", "/api/gimbal/jog", "/api/gimbal/follow",
+                     "/api/gimbal/recenter", "/api/gimbal/preset")
 
 
 def servo_telemetry(status="idle", yaw=0.0, pitch=0.0, yaw_rate=0.0, pitch_rate=0.0):
@@ -189,6 +193,7 @@ class Studio:
                  mode=None, standby=False, bridge_command=None, runtime=None):
         self.bridge, self.record_dir = bridge, record_dir
         self.mode = mode or ("x5" if bridge else "mock")
+        self.instance_id = uuid4().hex[:12]
         self.bridge_command, self.runtime = bridge_command, runtime
         self.session_seq = 0
         self.last_stop_mono = None
@@ -218,6 +223,10 @@ class Studio:
         self.mock_lock = threading.Lock()
         self.mock_key = self.mock_sample = None
         self.mock_active = False
+        # An entire 60 s run at 0.5 s intervals fits in the queue, including the final shot.
+        self.preset_shots = deque(maxlen=128) if record_dir is not None else None
+        self.preset_saver_stop = threading.Event()
+        self.preset_saver = None
         self.gimbal = self._controller(port, bridge)
         if self.live_state == "STANDBY":
             self.gimbal.feedback = None
@@ -230,7 +239,7 @@ class Studio:
         return GimbalController(port, live_ready=lambda: self.live_state == "LIVE" and not self.stop_requested
                                 and (bridge.ready() if bridge else self.mode == "mock"),
                                 follow_plan=lambda now, feedback: self._follow_plan(bridge, now, feedback),
-                                initial_epoch=epoch, follow_slew=(self.mode == "x5"))
+                                initial_epoch=epoch, follow_slew=(self.mode == "x5"), preset_shots=self.preset_shots)
 
     def start_live(self):
         with self.lifecycle:
@@ -306,6 +315,11 @@ class Studio:
             finally:
                 try:
                     self.gimbal.quiesce("live stopped")
+                    # Drain already-queued final preset snapshots before closing bridge (bounded 2 s).
+                    if self.preset_shots is not None and self.preset_saver is not None:
+                        drain_deadline = time.monotonic() + 2.0
+                        while self.preset_shots and time.monotonic() < drain_deadline:
+                            time.sleep(0.02)
                     if self.bridge:
                         rc = self.bridge.close()
                         if rc not in (0, None):
@@ -524,7 +538,7 @@ class Studio:
             record = dict(active=False, simulated=True)
         if live_state == "LIVE" and started is not None and (self.mode == "mock" or connected):
             record = {**record, "active": True, "elapsed_s": time.monotonic() - started}
-        return dict(mode=self.mode, camera=camera, bpu=bpu, tracks=tracks, subject_id=subject,
+        return dict(instance_id=self.instance_id, mode=self.mode, camera=camera, bpu=bpu, tracks=tracks, subject_id=subject,
                     tracking_state=tracking_state, eis=eis, gesture=gesture,
                     framing=framing, auto_lock=auto_lock, servo=servo, sharpness=sharpness, system=self._system(bridge),
                     gimbal=controller.snapshot(), record=record, live_state=live_state,
@@ -536,7 +550,7 @@ class Studio:
         connected = live_state == "LIVE" and bool(bridge and bridge.connected())
         recording = (live_state == "LIVE" and (connected or self.mode == "mock")
                      and self.record_started is not None)
-        return dict(mode=self.mode, uptime_s=time.monotonic() - self.start, recording=recording,
+        return dict(instance_id=self.instance_id, mode=self.mode, uptime_s=time.monotonic() - self.start, recording=recording,
                     armed=gimbal["armed"], gimbal_state=gimbal["state"], epoch=gimbal["epoch"],
                     live_state=live_state, standby_supported=True, bridge_connected=connected)
 
@@ -688,6 +702,58 @@ class Studio:
                                  '<path fill="#1b2028" d="M0 0h640v360H0z"/>'
                                  '<path fill="#292e35" d="M0 285h640v75H0z"/>' + shapes + '</svg>').encode()
 
+    @staticmethod
+    def _write_preset_file(path, data):
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+                temp_path = Path(temp.name)
+                temp.write(data)
+            temp_path.replace(path)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+
+    def _save_preset_shots(self):
+        instance = uuid4().hex
+        while not self.preset_saver_stop.is_set():
+            try:
+                controller, run_id, mode, index, yaw, pitch = self.preset_shots.popleft()
+            except IndexError:
+                self.preset_saver_stop.wait(0.02)
+                continue
+            if controller is not self.gimbal or self.live_state != "LIVE":
+                continue
+            try:
+                jpeg = self.bridge.jpeg() if (self.mode == "x5" and self.bridge) else (None if self.mode == "x5" else self.jpeg())
+                if jpeg:
+                    mime, data = "image/jpeg", jpeg
+                elif not self.stop_requested:
+                    mime, data = self.snapshot()
+                else:
+                    continue
+                if controller is not self.gimbal or self.live_state != "LIVE":
+                    continue
+                directory = self.record_dir / f"{mode}-{instance}-{run_id}"
+                directory.mkdir(parents=True, exist_ok=True)
+                manifest_path = directory / "manifest.json"
+                try:
+                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    manifest = dict(mode=mode, shots=[], created_s=time.time(), angles_deg=[])
+                extension = ".jpg" if mime == "image/jpeg" else ".svg"
+                shot = directory / f"shot_{index:03d}{extension}"
+                self._write_preset_file(shot, data)
+                manifest["shots"].append(shot.name)
+                manifest["angles_deg"].append(dict(yaw=yaw, pitch=pitch))
+                try:
+                    self._write_preset_file(manifest_path, (json.dumps(manifest, indent=2) + "\n").encode())
+                except OSError:
+                    shot.unlink(missing_ok=True)
+                    raise
+            except (OSError, ControlError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                print(f"Studio preset {run_id}, shot {index}: {exc}", file=sys.stderr)
+
     def post(self, path, body, stamp):
         if path == "/api/live/start":
             return self.start_live()
@@ -701,7 +767,7 @@ class Studio:
             return self.control(path, body, stamp)
 
     def control(self, path, body, stamp):
-        if path in ("/api/gimbal/arm", "/api/gimbal/jog", "/api/gimbal/follow", "/api/gimbal/recenter"):
+        if path in LIVE_GIMBAL_PATHS:
             if self.live_state != "LIVE":
                 raise ControlError(403, "live media is in standby")
             if stamp <= self.live_barrier_ns:
@@ -735,6 +801,19 @@ class Studio:
                     raise ControlError(409, "stale follow request")
                 self.gimbal.follow(body.get("enable"), epoch=body.get("epoch"),
                                    sequence=body.get("sequence"), received_ns=stamp)
+        elif path == "/api/gimbal/preset":
+            parameters = {name: body[name] for name in ("action", "shots", "start_yaw", "end_yaw", "pitch",
+                                                         "duration_s", "interval_s") if name in body}
+            self.gimbal.preset(body.get("enable"), epoch=body.get("epoch"), sequence=body.get("sequence"),
+                               received_ns=stamp, **parameters)
+            if body["enable"] and self.preset_shots is not None and self.preset_saver is None:
+                saver = threading.Thread(target=self._save_preset_shots, name="studio-preset-saver")
+                try:
+                    saver.start()
+                except RuntimeError as exc:
+                    self.gimbal.disarm("preset saver unavailable")
+                    raise ControlError(503, "could not start preset snapshot saver") from exc
+                self.preset_saver = saver
         elif path == "/api/framing/preset":
             if self.live_state == "LIVE":
                 if stamp <= self.live_barrier_ns:
@@ -786,9 +865,14 @@ class Studio:
         return self.status()
 
     def close(self):
-        with self.lifecycle:
-            self.closed = True
-            self.stop_live()
+        try:
+            with self.lifecycle:
+                self.closed = True
+                self.stop_live()
+        finally:
+            self.preset_saver_stop.set()
+            if self.preset_saver is not None:
+                self.preset_saver.join()
 
 
 class StudioHandler(BaseHTTPRequestHandler):
@@ -895,8 +979,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                 raw_body = self.rfile.read(peek_len)
             else:
                 raw_body = b""
-            if studio.live_state == "STANDBY" and path in (
-                    "/api/gimbal/arm", "/api/gimbal/jog", "/api/gimbal/recenter", "/api/gimbal/follow"):
+            if studio.live_state == "STANDBY" and path in LIVE_GIMBAL_PATHS:
                 raise ControlError(403, "live media is in standby")
             if path == "/api/record/start" and studio.live_state == "STANDBY":
                 raise ControlError(409, "live media is in standby")

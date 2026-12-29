@@ -27,6 +27,8 @@ const anchorLabels = {eye_midpoint: "EYE", face_partial: "FACE", shoulder_fallba
 const view = {mode: null, telemetry: null, epoch: -1, state: "OBSERVE", ready: false, live: null, online: false};
 const tracks = new Map();
 const directions = [...document.querySelectorAll(".dpad button")];
+const presetButtons = [...document.querySelectorAll("[data-shooting-preset]")];
+const presetStop = $("preset-stop");
 const width = 640;
 const height = 360;
 const palette = {
@@ -41,6 +43,7 @@ const palette = {
 };
 let motion = null;
 let follow = null;
+let preset = null;
 let sequence = 0;
 let telemetryAt = 0;
 let checkingStream = false;
@@ -102,8 +105,11 @@ function syncGimbal(state, epoch, ready = view.ready) {
   if (follow && (follow.epoch !== epoch || (state !== "FOLLOW" && (state !== "ARMED" || follow.accepted)))) {
     discardFollow();
   }
+  if (preset && (preset.epoch !== epoch || (state !== "PRESET" && (state !== "ARMED" || preset.accepted)))) {
+    discardPreset();
+  }
   const enabled = view.online && view.live === "LIVE" && !livePending && !revoking;
-  const manual = enabled && state === "ARMED" && !follow;
+  const manual = enabled && state === "ARMED" && !follow && !preset;
   $("gimbal-state").textContent = state;
   $("gimbal-state").dataset.active = !observing;
   gimbalPanel.dataset.gimbalState = state;
@@ -116,6 +122,9 @@ function syncGimbal(state, epoch, ready = view.ready) {
   $("follow").disabled = !enabled || !(follow || state === "FOLLOW" ||
     (manual && !motion && ready && view.telemetry?.camera.fresh && view.telemetry.subject_id != null &&
       ["active", "in_deadzone"].includes(view.telemetry.servo?.status)));
+  presetButtons.forEach(button => { button.disabled = !manual || Boolean(motion) || !ready; });
+  presetStop.hidden = !preset && state !== "PRESET";
+  presetStop.disabled = !enabled || presetStop.hidden;
 }
 
 function closeStream() {
@@ -213,6 +222,17 @@ function syncAxisMeter(g, axis) {
 }
 
 function showTelemetry(data) {
+  if (data.instance_id && data.instance_id !== view.instanceId) {
+    if (view.instanceId !== undefined) {
+      discardMotion();
+      discardFollow();
+      discardPreset();
+      ++armSeq;
+      armPending = false;
+      view.epoch = -1;
+    }
+    view.instanceId = data.instance_id;
+  }
   if (data.gimbal.epoch < view.epoch) return;
   if (view.mode !== data.mode) {
     view.mode = data.mode;
@@ -263,6 +283,12 @@ function showTelemetry(data) {
   }
   const g = data.gimbal;
   syncGimbal(g.state, g.epoch, g.ready);
+  const shooting = g.preset;
+  const results = {completed: "已完成", timeout: "已超时", cancelled: "已取消"};
+  $("preset-status").textContent = shooting?.result === "running" ?
+    (shooting.mode === "panorama" ?
+      `全景 ${Math.min(shooting.step + 1, shooting.total)}/${shooting.total}${shooting.settled ? " · 停稳抓拍" : ""}` :
+      `延时 ${shooting.shot_index}/${shooting.total}`) : results[shooting?.result] || "";
   const plan = data.servo;
   const servoLabel = $("servo-hud");
   servoLabel.hidden = subject == null || !data.camera.fresh || !plan || plan.status === "idle";
@@ -294,6 +320,7 @@ function showTelemetry(data) {
     g.state === "FOLLOW" && searching ? "目标短暂遮挡，搜寻中（保持零速）" :
     g.state === "FOLLOW" && g.boundary_hold ? "已达软限位边界，等待目标回框" :
     g.state === "FOLLOW" ? `视觉跟拍中 · ±${followCap} °/s` :
+    g.state === "PRESET" ? "拍摄预设运行中 · Esc 或空格停止" :
     reasons[g.reason] || (g.recenter_result === "centered" && !g.reason ? "已回中 · |mtr_yaw| ≤ 1.5°" : "按住点动，松开归零。");
   telemetryFields.forEach(([, value], index) => { telemetryValues[index].textContent = value(data); });
   if (view.live === "LIVE") {
@@ -628,7 +655,7 @@ async function pollTelemetry() {
     view.online = false;
     telemetryAt = 0;
     closeStream();
-    if (motion || follow || view.state !== "OBSERVE") void revoke("disarm", true);
+    if (motion || follow || preset || view.state !== "OBSERVE") void revoke("disarm", true);
     syncLive(view.live);
     syncGimbal(view.state, view.epoch, false);
   } finally {
@@ -1072,6 +1099,62 @@ function discardFollow() {
   follow = null;
 }
 
+function discardPreset() {
+  if (!preset) return;
+  clearInterval(preset.timer);
+  preset = null;
+}
+
+async function presetHeartbeat(command) {
+  if (preset !== command || command.busy) return;
+  command.busy = true;
+  try {
+    const fields = command.accepted ? {} : command.fields;
+    const result = await post("gimbal/preset", {...fields, enable: true, epoch: command.epoch, sequence: ++sequence},
+      {signal: AbortSignal.timeout(350)});
+    if (preset !== command) return;
+    command.accepted = result.gimbal_state === "PRESET";
+    syncGimbal(result.gimbal_state, result.epoch);
+  } catch (error) {
+    if (preset === command) {
+      notice(error.message, true);
+      void revoke("disarm", true);
+    }
+  } finally {
+    command.busy = false;
+  }
+}
+
+function startPreset(button) {
+  if (button.disabled || view.state !== "ARMED") return;
+  const action = button.dataset.shootingPreset;
+  const fields = action === "panorama" ? {action, shots: Number(button.dataset.shots)} : {action};
+  const command = {fields, epoch: view.epoch, busy: false, accepted: false, timer: null};
+  preset = command;
+  syncGimbal(view.state, view.epoch);
+  command.timer = setInterval(() => void presetHeartbeat(command), 150);
+  void presetHeartbeat(command);
+}
+
+async function stopPreset() {
+  if (presetStop.disabled) return;
+  const epoch = view.epoch;
+  discardPreset();
+  revoking = true;
+  syncGimbal("OBSERVE", epoch, false);
+  try {
+    const result = await post("gimbal/preset", {enable: false, epoch, sequence: ++sequence},
+      {keepalive: true, signal: AbortSignal.timeout(450)});
+    syncGimbal(result.gimbal_state, result.epoch, false);
+  } catch (error) {
+    revoking = false;
+    void revoke("disarm", true);
+    notice(error.message, true);
+  } finally {
+    revoking = false;
+  }
+}
+
 async function followHeartbeat(command) {
   if (follow !== command || command.busy) return;
   command.busy = true;
@@ -1140,7 +1223,7 @@ async function heartbeat(command) {
 }
 
 function press(button) {
-  if (motion || follow || button.disabled || view.state !== "ARMED") return;
+  if (motion || follow || preset || button.disabled || view.state !== "ARMED") return;
   const speed = Number($("speed").value);
   const command = {button, yaw: speed * Number(button.dataset.yaw), pitch: speed * Number(button.dataset.pitch),
     epoch: view.epoch, busy: false, timer: null};
@@ -1164,6 +1247,7 @@ function release(button) {
 async function revoke(action, quiet = false) {
   discardMotion();
   discardFollow();
+  discardPreset();
   if (revoking && action === "disarm") return;
   revoking = true;
   const stamp = view.epoch;
@@ -1186,6 +1270,7 @@ async function toggleLive() {
   if (stopping) {
     discardMotion();
     discardFollow();
+    discardPreset();
     closeStream();
   }
   syncLive(view.live);
@@ -1206,6 +1291,8 @@ async function toggleLive() {
 $("live-toggle").addEventListener("click", () => void toggleLive());
 $("standby-start").addEventListener("click", () => void toggleLive());
 $("follow").addEventListener("click", () => void toggleFollow());
+presetButtons.forEach(button => button.addEventListener("click", () => startPreset(button)));
+presetStop.addEventListener("click", () => void stopPreset());
 
 for (const [input, path, key] of [[framingPreset, "framing/preset", "preset"],
   [autoLock, "subject/auto_lock", "enable"], [followProfile, "gimbal/profile", "profile"]]) {
@@ -1332,7 +1419,7 @@ function leaveControls() {
   const wasArming = armPending;
   armPending = false;
   if ($("arm-dialog").open) $("arm-dialog").close("cancel");
-  if (wasArming || view.state !== "OBSERVE" || motion || follow) void revoke("disarm", true);
+  if (wasArming || view.state !== "OBSERVE" || motion || follow || preset) void revoke("disarm", true);
 }
 window.addEventListener("blur", leaveControls);
 window.addEventListener("pagehide", leaveControls);

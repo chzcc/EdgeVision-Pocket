@@ -10,7 +10,12 @@ param(
     [string]$X5User = 'sunrise',
     [ValidateNotNullOrEmpty()]
     [string]$X5RepoDir = '~/EdgeVision-Pocket',
-    [switch]$NoBrowser
+    [switch]$NoBrowser,
+    [switch]$AutoReconnect,
+    [ValidateRange(1, 10)]
+    [int]$MaxRetries = 5,
+    [ValidateRange(1, 30)]
+    [int]$RetryDelaySeconds = 3
 )
 
 $ErrorActionPreference = 'Stop'
@@ -107,65 +112,84 @@ exit "$rc"
 }
 
 $start.Arguments = ($childArgs | ForEach-Object { Quote-WindowsArgument $_ }) -join ' '
-$child = New-Object System.Diagnostics.Process
-$child.StartInfo = $start
-$started = $false
-try {
-    $started = $child.Start()
-    if (-not $started) { throw 'Could not start Studio.' }
-    Write-Host "Waiting for Pocket Studio ($Mode) at $url"
-    $deadline = [DateTime]::UtcNow.AddSeconds(60)
-    while (-not (Test-StudioReady $probeUrl $Mode)) {
-        if ($child.WaitForExit(200)) {
-            throw "Studio process exited before startup (exit $($child.ExitCode))."
-        }
-        if ([DateTime]::UtcNow -ge $deadline) {
-            throw "Timed out waiting for Pocket Studio at $url"
-        }
-    }
-    if ($child.HasExited) { throw "Studio process exited (exit $($child.ExitCode))." }
-    if (-not $NoBrowser) { Start-Process $url }
-    Write-Host "Pocket Studio is in standby at $url. Press Ctrl+C to stop."
-    while (-not $child.WaitForExit(200)) {}
-    if ($child.ExitCode -ne 0) { throw "Studio process exited (exit $($child.ExitCode))." }
-} finally {
+function Invoke-StudioSession([bool]$OpenBrowser) {
+    $child = New-Object System.Diagnostics.Process
+    $child.StartInfo = $start
+    $started = $false
     try {
-        if ($started -and -not $child.HasExited) {
-            if ($Mode -eq 'x5') {
-                try {
-                    $child.StandardInput.WriteLine('stop')
-                    $child.StandardInput.Close()
-                } catch [System.IO.IOException] {
-                    # The SSH session is already closing.
-                }
-                if (-not $child.WaitForExit(20000)) {
-                    Write-Warning 'Timed out waiting for remote Pocket Studio shutdown acknowledgement.'
-                } else {
-                    $out = $child.StandardOutput.ReadToEnd()
-                    if ($out -notmatch 'STUDIO_REMOTE_CLEANUP_OK') {
-                        Write-Warning 'Remote Pocket Studio cleanup acknowledgement was not received.'
-                    }
-                }
-            } else {
-                try {
-                    $stopReq = [System.Net.HttpWebRequest]::Create(($probeUrl + 'api/live/stop'))
-                    $stopReq.Method = 'POST'
-                    $stopReq.Proxy = $null
-                    $stopReq.Timeout = 1500
-                    $stopReq.ContentLength = 0
-                    $stopResp = $stopReq.GetResponse()
-                    $stopResp.Dispose()
-                } catch {
-                    # Best-effort graceful stop before terminating mock process.
-                }
-                [void]$child.WaitForExit(2000)
+        $started = $child.Start()
+        if (-not $started) { throw 'Could not start Studio.' }
+        Write-Host "Waiting for Pocket Studio ($Mode) at $url"
+        $deadline = [DateTime]::UtcNow.AddSeconds(60)
+        while (-not (Test-StudioReady $probeUrl $Mode)) {
+            if ($child.WaitForExit(200)) {
+                return @{ Code = $child.ExitCode; Ready = $false; Failure = "Studio process exited before startup (exit $($child.ExitCode))." }
             }
-            if (-not $child.HasExited) {
-                $child.Kill()
-                [void]$child.WaitForExit(5000)
+            if ([DateTime]::UtcNow -ge $deadline) {
+                throw "Timed out waiting for Pocket Studio at $url"
             }
         }
+        if ($child.HasExited) {
+            return @{ Code = $child.ExitCode; Ready = $false; Failure = "Studio process exited (exit $($child.ExitCode))." }
+        }
+        if ($OpenBrowser) { Start-Process $url }
+        Write-Host "Pocket Studio is in standby at $url. Press Ctrl+C to stop."
+        while (-not $child.WaitForExit(200)) {}
+        $failure = $null
+        if ($child.ExitCode -ne 0) { $failure = "Studio process exited (exit $($child.ExitCode))." }
+        return @{ Code = $child.ExitCode; Ready = $true; Failure = $failure }
     } finally {
-        $child.Dispose()
+        try {
+            if ($started -and -not $child.HasExited) {
+                if ($Mode -eq 'x5') {
+                    try {
+                        $child.StandardInput.WriteLine('stop')
+                        $child.StandardInput.Close()
+                    } catch [System.IO.IOException] {
+                        # The SSH session is already closing.
+                    }
+                    if (-not $child.WaitForExit(20000)) {
+                        Write-Warning 'Timed out waiting for remote Pocket Studio shutdown acknowledgement.'
+                    } else {
+                        $out = $child.StandardOutput.ReadToEnd()
+                        if ($out -notmatch 'STUDIO_REMOTE_CLEANUP_OK') {
+                            Write-Warning 'Remote Pocket Studio cleanup acknowledgement was not received.'
+                        }
+                    }
+                } else {
+                    try {
+                        $stopReq = [System.Net.HttpWebRequest]::Create(($probeUrl + 'api/live/stop'))
+                        $stopReq.Method = 'POST'
+                        $stopReq.Proxy = $null
+                        $stopReq.Timeout = 1500
+                        $stopReq.ContentLength = 0
+                        $stopResp = $stopReq.GetResponse()
+                        $stopResp.Dispose()
+                    } catch {
+                        # Best-effort graceful stop before terminating mock process.
+                    }
+                    [void]$child.WaitForExit(2000)
+                }
+                if (-not $child.HasExited) {
+                    $child.Kill()
+                    [void]$child.WaitForExit(5000)
+                }
+            }
+        } finally {
+            $child.Dispose()
+        }
     }
+}
+
+$openBrowser = -not $NoBrowser
+for ($retries = 0; ; $retries++) {
+    $result = Invoke-StudioSession $openBrowser
+    if ($result.Ready) { $openBrowser = $false }
+    if (-not $result.Failure) { break }
+    if (-not $AutoReconnect -or $Mode -ne 'x5' -or $result.Code -ne 255 -or $retries -ge $MaxRetries) {
+        throw $result.Failure
+    }
+    $attempt = $retries + 1
+    Write-Host "SSH exited 255. Reconnecting in ${RetryDelaySeconds}s ($attempt/$MaxRetries)."
+    Start-Sleep -Seconds $RetryDelaySeconds
 }

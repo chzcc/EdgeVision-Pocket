@@ -59,6 +59,38 @@ class FieldToolsTest(unittest.TestCase):
             "batch_p3_eval.py", "--clips-dir", self.root, "--video-eval", self.root / "missing_video_eval", *args,
         )
 
+    def test_stitch_panorama_dry_run_and_fail_closed(self):
+        manifest = self.root / "manifest.json"
+        report = self.root / "report.json"
+        output = self.root / "strip.png"
+        shot = "shot_001.jpg"
+        (self.root / shot).write_bytes(b"dry-run does not decode images")
+
+        def run(shots, *flags):
+            manifest.write_text(json.dumps(dict(mode="panorama", shots=shots)), encoding="utf-8")
+            return subprocess.run(
+                [sys.executable, "-B", "-S", str(FIELD_SCRIPTS / "stitch_panorama.py"),
+                 "--manifest", str(manifest), "--out", str(output), "--report", str(report), *flags],
+                capture_output=True, text=True, check=False,
+            )
+
+        result = run([shot], "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(report.read_text(encoding="utf-8")),
+                         dict(shot_count=1, output_size=None, missing_shots=[], status="dry_run"))
+        for shots, error in ((["../evil.jpg"], "invalid relative shot filename"),
+                             ([], "non-empty shots list"), (["missing.jpg"], "missing or non-regular shots")):
+            with self.subTest(shots=shots):
+                result = run(shots, "--dry-run")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(error, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["status"], "error")
+        self.assertEqual(json.loads(result.stdout)["missing_shots"], ["missing.jpg"])
+        result = run([shot])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("install Pillow or OpenCV", result.stderr)
+        self.assertFalse(output.exists())
+
     def test_focus_perfect_separation_across_four_distances(self):
         for distance in ("0.5", "1", "2", "3"):
             for label, variance in (("sharp", "100"), ("blur", "10")):
