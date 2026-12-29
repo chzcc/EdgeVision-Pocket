@@ -142,7 +142,7 @@ small, .muted { color: var(--muted); }
   border-bottom-color: var(--green);
   background: linear-gradient(180deg, transparent, rgba(184, 242, 128, 0.06));
 }
-.topbar nav small { margin-left: 5px; font-size: 0.72rem; color: inherit; opacity: 0.62; }
+.topbar nav small { margin-left: 5px; font-size: 0.72rem; color: inherit; opacity: 0.86; }
 .live-actions { display: flex; align-items: center; gap: 9px; }
 .mode, .state {
   align-self: center;
@@ -778,6 +778,16 @@ dialog p { margin-top: 8px; color: var(--muted); font-size: 0.88rem; line-height
   .topbar { padding: 0 16px; gap: 10px; }
   .topbar nav small, .brand-edition { display: none; }
   .console-grid { grid-template-columns: 1fr; }
+  #estop {
+    position: fixed;
+    right: 14px;
+    bottom: 14px;
+    z-index: 30;
+    padding: 10px 16px;
+    border-radius: 999px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55), 0 0 22px rgba(255, 90, 101, 0.38);
+  }
+  main { padding-bottom: 78px; }
 }
 @media (max-width: 680px) {
   .topbar { flex-wrap: wrap; padding: 8px 12px 0; }
@@ -794,5 +804,5 @@ dialog p { margin-top: 8px; color: var(--muted); font-size: 0.88rem; line-height
   th, td { padding: 9px 10px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+  *, *::before, *::after { animation: none !important; transition: none !important; }
 }

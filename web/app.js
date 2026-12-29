@@ -35,6 +35,9 @@ let retryStreamAt = 0;
 const snapshots = [];
 const perfHistory = [], axisHistory = [];
 let armEpoch = null;
+let armPending = false;
+let armSeq = 0;
+let dialDirty = true;
 let livePending = false;
 let revoking = false;
 let recordPending = false;
@@ -91,6 +94,7 @@ function syncGimbal(state, epoch, ready = view.ready) {
   $("gimbal-state").textContent = state;
   $("gimbal-state").dataset.active = !observing;
   gimbalPanel.dataset.gimbalState = state;
+  dialDirty = true;
   $("arm").textContent = observing ? "解锁台架" : "撤销授权";
   $("arm").disabled = !enabled || (observing && !ready);
   $("recenter").disabled = !manual;
@@ -342,15 +346,18 @@ function sparkline(id, values, ranges) {
 
 function drawGimbalDial(g, active) {
   const rect = dialCanvas.getBoundingClientRect();
+  if (rect.width === 0) return;
   const logicalW = Math.max(240, Math.round(rect.width || 320));
   const logicalH = 132;
   const {w, h} = fitCanvas(dialCanvas, dial, logicalW, logicalH);
   dial.clearRect(0, 0, w, h);
 
   const ready = Boolean(active && g && g.ready);
-  const rollDeg = ready && Number.isFinite(g.cam_roll) ? g.cam_roll : 0;
-  const pitchDeg = ready && Number.isFinite(g.cam_pitch) ? g.cam_pitch : 0;
-  const yawDeg = ready && Number.isFinite(g.mtr_yaw) ? g.mtr_yaw : 0;
+  const horizonValid = ready && Number.isFinite(g.cam_roll) && Number.isFinite(g.cam_pitch);
+  const yawValid = ready && Number.isFinite(g.mtr_yaw);
+  const rollDeg = horizonValid ? g.cam_roll : 0;
+  const pitchDeg = horizonValid ? g.cam_pitch : 0;
+  const yawDeg = yawValid ? g.mtr_yaw : 0;
 
   // Left: Artificial Horizon
   const hx = Math.round(w * 0.27);
@@ -378,7 +385,7 @@ function drawGimbalDial(g, active) {
   dial.fillStyle = gndGrad;
   dial.fillRect(-hr * 2, pitchOffset, hr * 4, hr * 2);
 
-  dial.strokeStyle = ready ? palette.cyan : "rgba(148,163,184,0.35)";
+  dial.strokeStyle = horizonValid ? palette.cyan : "rgba(148,163,184,0.35)";
   dial.lineWidth = 1.4;
   dial.beginPath();
   dial.moveTo(-hr * 1.4, pitchOffset);
@@ -414,7 +421,7 @@ function drawGimbalDial(g, active) {
     dial.stroke();
   }
   // Fixed camera reticle
-  dial.strokeStyle = ready ? palette.mint : palette.muted;
+  dial.strokeStyle = horizonValid ? palette.mint : palette.muted;
   dial.lineWidth = 1.8;
   dial.beginPath();
   dial.moveTo(hx - 15, hy);
@@ -422,7 +429,7 @@ function drawGimbalDial(g, active) {
   dial.moveTo(hx + 5, hy);
   dial.lineTo(hx + 15, hy);
   dial.stroke();
-  dial.fillStyle = ready ? palette.mint : palette.muted;
+  dial.fillStyle = horizonValid ? palette.mint : palette.muted;
   dial.beginPath();
   dial.arc(hx, hy, 2.2, 0, Math.PI * 2);
   dial.fill();
@@ -458,7 +465,7 @@ function drawGimbalDial(g, active) {
   dial.stroke();
 
   // Safe mint sector (-22..+22)
-  dial.strokeStyle = ready ? "rgba(184, 242, 128, 0.48)" : "rgba(148, 163, 184, 0.28)";
+  dial.strokeStyle = yawValid ? "rgba(184, 242, 128, 0.48)" : "rgba(148, 163, 184, 0.28)";
   dial.lineWidth = 5;
   dial.beginPath();
   dial.arc(yx, yy, yr, angleFor(-22), angleFor(22));
@@ -487,11 +494,11 @@ function drawGimbalDial(g, active) {
 
   // Needle
   const na = angleFor(yawDeg);
-  const needleColor = !ready ? palette.muted :
+  const needleColor = !yawValid ? palette.muted :
     Math.abs(yawDeg) >= 22 ? palette.amber :
     view.state === "ARMED" ? palette.amber : palette.mint;
   dial.save();
-  if (ready) {
+  if (yawValid) {
     dial.shadowColor = needleColor;
     dial.shadowBlur = 10;
   }
@@ -511,10 +518,10 @@ function drawGimbalDial(g, active) {
   dial.arc(yx, yy, 1.6, 0, Math.PI * 2);
   dial.fill();
 
-  dial.fillStyle = ready ? palette.ink : palette.muted;
+  dial.fillStyle = yawValid ? palette.ink : palette.muted;
   dial.font = "600 13px monospace";
   dial.textAlign = "center";
-  dial.fillText(ready ? `${yawDeg >= 0 ? "+" : ""}${yawDeg.toFixed(1)}°` : "—", yx, yy + 22);
+  dial.fillText(yawValid ? `${yawDeg >= 0 ? "+" : ""}${yawDeg.toFixed(1)}°` : "—", yx, yy + 22);
   dial.fillStyle = palette.muted;
   dial.font = "500 9.5px monospace";
   dial.fillText("YAW ENCODER", yx, h - 5);
@@ -816,124 +823,130 @@ function drawErrorVector(anchor, refX, refY) {
 }
 
 function drawFrame() {
-  const data = view.telemetry;
-  const live = view.live === "LIVE";
-  const fresh = live && view.online && performance.now() - telemetryAt < 1200 && data?.camera.fresh;
-  for (const {next, draw} of tracks.values()) {
-    for (const key of ["x1", "x2", "y1", "y2"]) {
-      draw[key] = view.mode === "mock" ? draw[key] + 0.28 * (next[key] - draw[key]) : next[key];
-    }
-    draw.score = next.score;
-  }
-
-  fitCanvas(sceneCanvas, scene, width, height);
-  fitCanvas(hudCanvas, hud, width, height);
-  scene.clearRect(0, 0, width, height);
-  hud.clearRect(0, 0, width, height);
-
-  if (fresh && view.mode === "mock") {
-    scene.save();
-    if (rotate.checked) {
-      scene.translate(width, height);
-      scene.rotate(Math.PI);
-    }
-    mockScene();
-    scene.restore();
-  } else if (live && stream.hidden) {
-    fill(scene, "#0b0f14", 0, 0, width, height);
-    scene.fillStyle = palette.muted;
-    scene.font = "500 13px monospace";
-    scene.textAlign = "center";
-    scene.fillText("WAITING FOR LIVE STREAM", width / 2, height / 2);
-  }
-
-  if (fresh) {
-    const upright = rotate.checked === (view.mode === "x5");
-    const ref = data.framing.reference_y ?? 0.35;
-    const line = (upright ? ref : 1 - ref) * height;
-    const center = width / 2;
-
-    if (guides.checked) {
-      // Rule-of-thirds & 5% safe-area corner marks
-      hud.save();
-      hud.strokeStyle = "rgba(237, 241, 245, 0.11)";
-      hud.lineWidth = 1;
-      hud.beginPath();
-      for (const fx of [1 / 3, 2 / 3]) {
-        const gx = Math.round(width * fx) + 0.5;
-        hud.moveTo(gx, 0); hud.lineTo(gx, height);
+  if (!$("live").hidden) {
+    const data = view.telemetry;
+    const live = view.live === "LIVE";
+    const fresh = live && view.online && performance.now() - telemetryAt < 1200 && data?.camera.fresh;
+    for (const {next, draw} of tracks.values()) {
+      for (const key of ["x1", "x2", "y1", "y2"]) {
+        draw[key] = view.mode === "mock" ? draw[key] + 0.28 * (next[key] - draw[key]) : next[key];
       }
-      for (const fy of [1 / 3, 2 / 3]) {
-        const gy = Math.round(height * fy) + 0.5;
-        hud.moveTo(0, gy); hud.lineTo(width, gy);
+      draw.score = next.score;
+    }
+
+    fitCanvas(sceneCanvas, scene, width, height);
+    fitCanvas(hudCanvas, hud, width, height);
+    scene.clearRect(0, 0, width, height);
+    hud.clearRect(0, 0, width, height);
+
+    if (fresh && view.mode === "mock") {
+      scene.save();
+      if (rotate.checked) {
+        scene.translate(width, height);
+        scene.rotate(Math.PI);
       }
-      hud.stroke();
-      const sx = width * 0.05;
-      const sy = height * 0.05;
-      drawCornerBrackets(sx, sy, width - sx * 2, height - sy * 2, "rgba(237, 241, 245, 0.24)", false);
-      hud.restore();
-
-      // Calibrated eye-line reference
-      hud.save();
-      hud.strokeStyle = "rgba(237, 241, 245, 0.40)";
-      hud.lineWidth = 1;
-      hud.setLineDash([4, 5]);
-      hud.beginPath();
-      hud.moveTo(20, line);
-      hud.lineTo(width - 20, line);
-      hud.stroke();
-      hud.setLineDash([]);
-      // Center optical target reticle
-      hud.strokeStyle = "rgba(184, 242, 128, 0.85)";
-      hud.lineWidth = 1.4;
-      hud.beginPath();
-      hud.arc(center, line, 10, 0, Math.PI * 2);
-      hud.moveTo(center - 16, line); hud.lineTo(center - 6, line);
-      hud.moveTo(center + 6, line); hud.lineTo(center + 16, line);
-      hud.moveTo(center, line - 16); hud.lineTo(center, line - 6);
-      hud.moveTo(center, line + 6); hud.lineTo(center, line + 16);
-      hud.stroke();
-      hud.font = "500 9.5px monospace";
-      hud.fillStyle = "rgba(237, 241, 245, 0.72)";
-      hud.textAlign = "left";
-      hud.fillText("EYE LINE 0.35", 22, line - 7);
-      hud.restore();
+      mockScene();
+      scene.restore();
+    } else if (live && stream.hidden) {
+      fill(scene, "#0b0f14", 0, 0, width, height);
+      scene.fillStyle = palette.muted;
+      scene.font = "500 13px monospace";
+      scene.textAlign = "center";
+      scene.fillText("WAITING FOR LIVE STREAM", width / 2, height / 2);
     }
 
-    for (const {draw} of tracks.values()) {
-      const t = displayBox(draw);
-      const x = t.x1 * width;
-      const y = t.y1 * height;
-      const bw = (t.x2 - t.x1) * width;
-      const bh = (t.y2 - t.y1) * height;
-      const locked = data.subject_id === draw.track_id;
-      const color = locked ? palette.mint : palette.cyan;
+    if (fresh) {
+      const upright = rotate.checked === (view.mode === "x5");
+      const ref = data.framing.reference_y ?? 0.35;
+      const line = (upright ? ref : 1 - ref) * height;
+      const center = width / 2;
 
-      hud.fillStyle = locked ? "rgba(184, 242, 128, 0.055)" : "rgba(104, 220, 232, 0.035)";
-      hud.fillRect(x, y, bw, bh);
-      drawCornerBrackets(x, y, bw, bh, color, locked);
+      if (guides.checked) {
+        // Rule-of-thirds & 5% safe-area corner marks
+        hud.save();
+        hud.strokeStyle = "rgba(237, 241, 245, 0.11)";
+        hud.lineWidth = 1;
+        hud.beginPath();
+        for (const fx of [1 / 3, 2 / 3]) {
+          const gx = Math.round(width * fx) + 0.5;
+          hud.moveTo(gx, 0); hud.lineTo(gx, height);
+        }
+        for (const fy of [1 / 3, 2 / 3]) {
+          const gy = Math.round(height * fy) + 0.5;
+          hud.moveTo(0, gy); hud.lineTo(width, gy);
+        }
+        hud.stroke();
+        const sx = width * 0.05;
+        const sy = height * 0.05;
+        drawCornerBrackets(sx, sy, width - sx * 2, height - sy * 2, "rgba(237, 241, 245, 0.24)", false);
+        hud.restore();
 
-      const label = locked ? `LOCKED #${draw.track_id} · ${Math.round(draw.score * 100)}%` :
-        `#${draw.track_id} · ${Math.round(draw.score * 100)}%`;
-      hud.font = "600 10px monospace";
-      const tw = hud.measureText(label).width + 12;
-      const ty = Math.max(0, y - 20);
-      hud.fillStyle = locked ? "rgba(18, 29, 14, 0.86)" : "rgba(9, 12, 16, 0.78)";
-      hud.fillRect(x, ty, tw, 17);
-      hud.strokeStyle = locked ? "rgba(184, 242, 128, 0.52)" : "rgba(104, 220, 232, 0.38)";
-      hud.lineWidth = 1;
-      hud.strokeRect(x + 0.5, ty + 0.5, tw - 1, 16);
-      hud.fillStyle = color;
-      hud.textAlign = "left";
-      hud.fillText(label, x + 6, ty + 12);
+        // Calibrated eye-line reference
+        hud.save();
+        hud.strokeStyle = "rgba(237, 241, 245, 0.40)";
+        hud.lineWidth = 1;
+        hud.setLineDash([4, 5]);
+        hud.beginPath();
+        hud.moveTo(20, line);
+        hud.lineTo(width - 20, line);
+        hud.stroke();
+        hud.setLineDash([]);
+        // Center optical target reticle
+        hud.strokeStyle = "rgba(184, 242, 128, 0.85)";
+        hud.lineWidth = 1.4;
+        hud.beginPath();
+        hud.arc(center, line, 10, 0, Math.PI * 2);
+        hud.moveTo(center - 16, line); hud.lineTo(center - 6, line);
+        hud.moveTo(center + 6, line); hud.lineTo(center + 16, line);
+        hud.moveTo(center, line - 16); hud.lineTo(center, line - 6);
+        hud.moveTo(center, line + 6); hud.lineTo(center, line + 16);
+        hud.stroke();
+        hud.font = "500 9.5px monospace";
+        hud.fillStyle = "rgba(237, 241, 245, 0.72)";
+        hud.textAlign = "left";
+        hud.fillText("EYE LINE 0.35", 22, line - 7);
+        hud.restore();
+      }
+
+      for (const {draw} of tracks.values()) {
+        const t = displayBox(draw);
+        const x = t.x1 * width;
+        const y = t.y1 * height;
+        const bw = (t.x2 - t.x1) * width;
+        const bh = (t.y2 - t.y1) * height;
+        const locked = data.subject_id === draw.track_id;
+        const color = locked ? palette.mint : palette.cyan;
+
+        hud.fillStyle = locked ? "rgba(184, 242, 128, 0.055)" : "rgba(104, 220, 232, 0.035)";
+        hud.fillRect(x, y, bw, bh);
+        drawCornerBrackets(x, y, bw, bh, color, locked);
+
+        const label = locked ? `LOCKED #${draw.track_id} · ${Math.round(draw.score * 100)}%` :
+          `#${draw.track_id} · ${Math.round(draw.score * 100)}%`;
+        hud.font = "600 10px monospace";
+        const tw = hud.measureText(label).width + 12;
+        const ty = Math.max(0, y - 20);
+        hud.fillStyle = locked ? "rgba(18, 29, 14, 0.86)" : "rgba(9, 12, 16, 0.78)";
+        hud.fillRect(x, ty, tw, 17);
+        hud.strokeStyle = locked ? "rgba(184, 242, 128, 0.52)" : "rgba(104, 220, 232, 0.38)";
+        hud.lineWidth = 1;
+        hud.strokeRect(x + 0.5, ty + 0.5, tw - 1, 16);
+        hud.fillStyle = color;
+        hud.textAlign = "left";
+        hud.fillText(label, x + 6, ty + 12);
+      }
+
+      if (data.framing.anchor) drawErrorVector(data.framing.anchor, center, line);
     }
 
-    if (data.framing.anchor) drawErrorVector(data.framing.anchor, center, line);
+    if (dialDirty) {
+      drawGimbalDial(data?.gimbal, live && view.online);
+      dialDirty = false;
+    }
   }
-
-  drawGimbalDial(data?.gimbal, live && view.online);
   requestAnimationFrame(drawFrame);
 }
+window.addEventListener("resize", () => { dialDirty = true; });
 
 async function post(path, body = {}, options) {
   return (await request(`/api/${path}`, body, options)).json();
@@ -1113,12 +1126,22 @@ $("arm").addEventListener("click", () => {
 $("arm-dialog").addEventListener("close", async () => {
   const epoch = armEpoch;
   armEpoch = null;
-  if ($("arm-dialog").returnValue !== "confirm" || $("arm").disabled || epoch !== view.epoch) return;
+  if ($("arm-dialog").returnValue !== "confirm" || $("arm").disabled || epoch !== view.epoch || document.hidden) return;
+  const seq = ++armSeq;
+  armPending = true;
   try {
     const result = await post("gimbal/arm", {confirm: true, epoch});
+    if (seq !== armSeq || document.hidden) {
+      void revoke("disarm", true);
+      return;
+    }
     syncGimbal(result.gimbal_state, result.epoch);
     notice("已解锁台架点动。");
-  } catch (error) { notice(error.message, true); }
+  } catch (error) {
+    if (seq === armSeq) notice(error.message, true);
+  } finally {
+    if (seq === armSeq) armPending = false;
+  }
 });
 $("recenter").addEventListener("click", async () => {
   discardMotion();
@@ -1130,9 +1153,11 @@ $("recenter").addEventListener("click", async () => {
 $("estop").addEventListener("click", () => void revoke("estop"));
 const arrowButtons = {ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right"};
 document.addEventListener("keydown", event => {
-  if (event.code === "Space" || event.code === "Escape") {
+  if (event.code === "Escape" || (event.code === "Space" && !(view.state === "OBSERVE" && !armPending && event.target === guides))) {
     event.preventDefault();
     if (event.repeat) return;
+    ++armSeq;
+    armPending = false;
     if ($("arm-dialog").open) $("arm-dialog").close("cancel");
     if (event.code === "Escape" && $("snapshot-dialog").open) $("snapshot-dialog").close();
     void revoke("estop");
@@ -1156,8 +1181,11 @@ document.addEventListener("keyup", event => {
   if (arrow && motion?.button.classList.contains(arrow)) release(motion.button);
 });
 function leaveControls() {
+  ++armSeq;
+  const wasArming = armPending;
+  armPending = false;
   if ($("arm-dialog").open) $("arm-dialog").close("cancel");
-  if (view.state !== "OBSERVE" || motion || follow) void revoke("disarm", true);
+  if (wasArming || view.state !== "OBSERVE" || motion || follow) void revoke("disarm", true);
 }
 window.addEventListener("blur", leaveControls);
 window.addEventListener("pagehide", leaveControls);
@@ -1174,11 +1202,12 @@ $("hud").addEventListener("click", event => {
   const bounds = event.currentTarget.getBoundingClientRect();
   const x = (event.clientX - bounds.left) / bounds.width;
   const y = (event.clientY - bounds.top) / bounds.height;
+  const srcX = rotate.checked ? 1 - x : x;
+  const srcY = rotate.checked ? 1 - y : y;
   if (![...tracks.values()].some(({draw}) => {
-    const box = displayBox(draw);
-    return box.x1 <= x && x < box.x2 && box.y1 <= y && y < box.y2;
+    return draw.x1 <= srcX && srcX < draw.x2 && draw.y1 <= srcY && srcY < draw.y2;
   })) return;
-  void selectSubject({x: rotate.checked ? 1 - x : x, y: rotate.checked ? 1 - y : y});
+  void selectSubject({x: srcX, y: srcY});
 });
 $("subject-track").addEventListener("change", event => {
   if (event.target.value) void selectSubject({track_id: Number(event.target.value)});
