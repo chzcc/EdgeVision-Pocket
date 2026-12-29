@@ -54,8 +54,8 @@
 | 工单 | 交付 | 状态 |
 |---|---|---|
 | [G1](workorders/G1_ISP_COLOR_3A_AND_IQ_LAB.md) | NV12 色彩配置、软件 3A 建议、ΔE2000 评估、ISP 后端控制契约、JPEG/VPU 集成与 Studio A/B | F5/F6/G1 合并验收 X5 原生 CTest 30/30。Cortex-A55 P50 基线为 640×360 扫描行 10.02 ms、1920×1080 NV12 58.01 ms。[CTest](../outputs/f5_f6_g1_x5_verify/ctest3.log) · [基准](../outputs/f5_f6_g1_x5_verify/summary.json) |
-| [G2](workorders/G2_X5_HARDWARE_ISP_VPU_VUI_AND_FAST_COLOR.md) | 色彩查表加速、X5 硬件 ISP 能力与读回、Studio 硬件 ISP 控制、H.264 VUI | 进行中，待 X5 原生构建、CTest、色彩基准、ISP 探测及 VUI 验证 |
-| G3 | ColorChecker 同场景 A/B，比较预览和录像并记录 ΔE2000 | 待采样与评估 |
+| [G2](workorders/G2_X5_HARDWARE_ISP_VPU_VUI_AND_FAST_COLOR.md) | 色彩查表加速、X5 硬件 ISP 能力与读回、Studio 硬件 ISP 控制、H.264 VUI | ✅ 已完成（`472622f`）：X5 原生 CTest `30/30`；640×360 扫描行 `10.02 → 2.01 ms`（`5.0×`），1080p NV12 `58.01 → 14.33 ms`（`4.05×`）；`pocket_isp_probe` 实时读出通过，VUI 遗留项已在 G3 闭环 |
+| [G3](workorders/G3_X5_ISP_AUTO_MANUAL_VUI_AND_CONSISTENCY.md) | X5 硬件 ISP `AUTO↔MANUAL` 闭环、VPU H.264 VUI 修复、NEON `vqtbl4q_u8` 1080p LUT、预览/录像 ΔE2000 与 Pose 视频评测 | ✅ 已完成（[G3 评审](reviews/G3_X5_ISP_LIVE_CLOSED_LOOP_REVIEW.md)）：X5 GCC 11 `-Werror` 零告警、CTest `32/32`；1080p NV12 **`10.08 ms`**（较 G1 `5.75×`）；ISP `AUTO(0)→MANUAL(1)→AUTO(0)` 写读回 `1.0→1.01→1.00999999` 通过（9 项只读模块全 `true`）；VUI `yuv420p/tv/smpte170m` 生效；预览 vs 录像 `standard` `ΔE2000=2.09`、`cinema_warm` `2.30`；`people.mp4` BPU Pose `total_ms` P50 `9.80 ms` |
 
 ## 与 EdgeVision-RK 的技术演进与分工
 

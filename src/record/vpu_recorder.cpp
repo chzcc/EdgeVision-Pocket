@@ -58,8 +58,8 @@ public:
         p.rc_params.h264_cbr_params.bit_rate = 5000;
         check_codec("VPU initialize", hb_mm_mc_initialize(&context_));
         initialized_ = true;
-        check_codec("VPU configure", hb_mm_mc_configure(&context_));
         configure_vui();
+        check_codec("VPU configure", hb_mm_mc_configure(&context_));
         mc_av_codec_startup_params_t startup{};
         check_codec("VPU start", hb_mm_mc_start(&context_, &startup));
         started_ = true;
@@ -126,20 +126,33 @@ public:
 private:
     void configure_vui() {
         mc_video_vui_params_t vui{};
-        int rc = hb_mm_mc_get_vui_config(&context_, &vui);
-        if (rc == 0) {
-            auto& h264 = vui.h264_vui;
-            const hb_u8 color_code = output_matrix_ == quality::ColorMatrix::Bt709 ? 1 : 6;
-            h264.video_signal_type_present_flag = 1;
-            h264.video_format = 5;
-            h264.video_full_range_flag = 0;
-            h264.colour_description_present_flag = 1;
-            h264.colour_primaries = color_code;
-            h264.transfer_characteristics = color_code;
-            h264.matrix_coefficients = color_code;
-            rc = hb_mm_mc_set_vui_config(&context_, &vui);
+        const int get_rc = hb_mm_mc_get_vui_config(&context_, &vui);
+        auto& h264 = vui.h264_vui;
+        if (get_rc != 0) {
+            vui = {};
+            std::fprintf(stderr, "VPU VUI get_vui_config rc=%d\n", get_rc);
+            h264.aspect_ratio_idc = 1;
+            h264.vui_fixed_frame_rate_flag = 1;
         }
-        if (rc != 0) std::fprintf(stderr, "VPU VUI config skipped rc=%d\n", rc);
+        if (h264.sar_width == 0) h264.sar_width = 1;
+        if (h264.sar_height == 0) h264.sar_height = 1;
+        if (h264.vui_num_units_in_tick == 0) h264.vui_num_units_in_tick = 1000;
+        if (h264.vui_time_scale == 0) h264.vui_time_scale = static_cast<hb_u32>(record_fps * 1000);
+        const hb_u8 color_code = output_matrix_ == quality::ColorMatrix::Bt709 ? 1 : 6;
+        h264.video_signal_type_present_flag = 1;
+        h264.video_format = 5;
+        h264.video_full_range_flag = 0;
+        h264.colour_description_present_flag = 1;
+        h264.colour_primaries = color_code;
+        h264.transfer_characteristics = color_code;
+        h264.matrix_coefficients = color_code;
+        const int set_rc = hb_mm_mc_set_vui_config(&context_, &vui);
+        if (set_rc == 0) {
+            std::fprintf(stderr, "VPU VUI configured color_code=%u full_range=0 get_rc=%d\n",
+                         static_cast<unsigned>(color_code), get_rc);
+        } else {
+            std::fprintf(stderr, "VPU VUI config skipped get_rc=%d set_rc=%d\n", get_rc, set_rc);
+        }
     }
 
     quality::ColorConfig color_config_{};

@@ -224,6 +224,14 @@ if(BUILD_TESTING)
     target_link_libraries(test_color_and_3a PRIVATE pocket_imaging)
     add_test(NAME color_and_3a COMMAND test_color_and_3a)
 
+    add_executable(test_isp_controller tests/quality/test_isp_controller.cpp)
+    target_include_directories(test_isp_controller PRIVATE src)
+    add_test(NAME isp_controller COMMAND test_isp_controller)
+
+    add_executable(test_color_pipeline tests/quality/test_color_pipeline.cpp)
+    target_link_libraries(test_color_pipeline PRIVATE pocket_imaging)
+    add_test(NAME color_pipeline COMMAND test_color_pipeline)
+
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         find_package(Python3 COMPONENTS Interpreter REQUIRED)
         add_test(NAME p7b_bench_smoke COMMAND "${Python3_EXECUTABLE}" -B -c [=[

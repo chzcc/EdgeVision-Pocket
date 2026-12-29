@@ -31,6 +31,7 @@ public:
     virtual IspCapabilities discover() = 0;
     virtual bool read(IspParam param, double& out) = 0;
     virtual bool write(IspParam param, double value) = 0;
+    virtual bool restore_hardware_state() { return true; }
 };
 
 // Use one controller per device and serialize calls on the device owner thread.
@@ -46,6 +47,8 @@ public:
     bool snapshot_baseline() {
         if (locked_out_ || modified()) return false;
         writes_enabled_ = false;
+        // Writing a baseline value can still change hardware mode.
+        if (hardware_state_dirty_ && !restore_hardware_state()) return false;
         baseline_.clear();
         capabilities_ = backend_.discover();
         std::map<IspParam, Baseline> snapshot;
@@ -83,6 +86,7 @@ public:
             const auto& range = capabilities_.params.at(param);
             const double requested = std::clamp(value, range.min_val, range.max_val);
             auto& baseline = entry->second;
+            hardware_state_dirty_ = true;
             baseline.modified = true;
             if (write_verified(param, requested, result.readback)) {
                 baseline.modified = result.readback != baseline.value;
@@ -92,6 +96,11 @@ public:
                 result.locked_out = locked_out_;
                 result.reason = locked_out_ ? "rollback verification failed"
                                             : "write or readback verification failed";
+                if (result.rolled_back && !modified() && !restore_hardware_state()) {
+                    result.rolled_back = false;
+                    result.locked_out = true;
+                    result.reason = "hardware mode restore failed";
+                }
             }
         }
         return result;
@@ -104,7 +113,7 @@ public:
             double readback = 0.0;
             if (entry.second.modified && !restore(entry.first, entry.second, readback)) return false;
         }
-        return true;
+        return restore_hardware_state();
     }
 
 private:
@@ -135,6 +144,20 @@ private:
         return false;
     }
 
+    bool restore_hardware_state() {
+        try {
+            if (backend_.restore_hardware_state()) {
+                hardware_state_dirty_ = false;
+                return true;
+            }
+        } catch (...) {
+            // An unverified hardware mode must prevent further writes.
+        }
+        writes_enabled_ = false;
+        locked_out_ = true;
+        return false;
+    }
+
     IspHardwareBackend& backend_;
     const std::set<IspParam> allowlist_;
     const double tolerance_;
@@ -142,6 +165,7 @@ private:
     std::map<IspParam, Baseline> baseline_;
     bool writes_enabled_ = false;
     bool locked_out_ = false;
+    bool hardware_state_dirty_ = false;
 };
 
 }  // namespace pocket::media

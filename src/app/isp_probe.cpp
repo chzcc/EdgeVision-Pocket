@@ -92,10 +92,12 @@ int probe(const Options& opts) {
     bool baseline_ready = false, contrast_supported = false, saturation_supported = false;
     bool attempted = false, applied = false, rollback_verified = false;
     double baseline = 0.0, target = 0.0, readback = 0.0, restored_value = 0.0;
+    int initial_cproc_mode = -1, active_cproc_mode = -1;
     int frames = 0;
     std::exception_ptr failure;
     try {
         baseline_ready = controller.snapshot_baseline();  // Discovers live capabilities.
+        initial_cproc_mode = backend.read_live_stats().cproc_mode;
         contrast_supported = caps.params.at(IspParam::Contrast).supported;
         saturation_supported = caps.params.at(IspParam::Saturation).supported;
         for (; frames < 3 && !interrupted; ++frames) {
@@ -117,16 +119,23 @@ int probe(const Options& opts) {
             if (!controller.enable_writes(true)) throw std::runtime_error("could not enable ISP writes");
             attempted = true;
             const auto result = controller.apply(IspParam::Contrast, target);
-            applied = result.ok && std::abs(result.readback - baseline) > tolerance;
+            active_cproc_mode = backend.read_live_stats().cproc_mode;
+            applied = result.ok && active_cproc_mode == 1 && std::abs(result.readback - baseline) > tolerance;
             readback = result.readback;
         }
     } catch (...) {
         failure = std::current_exception();
     }
     const bool restored = controller.restore_all_baseline();
+    const int restored_cproc_mode = backend.read_live_stats().cproc_mode;
     if (attempted) {
-        rollback_verified = restored && backend.read(IspParam::Contrast, restored_value) &&
-                            std::abs(restored_value - baseline) <= tolerance;
+        const bool read_ok = backend.read(IspParam::Contrast, restored_value);
+        // When returning to AUTO mode (0), X5 ISP resumes updating contrast immediately;
+        // IspController already verified baseline readback while still in MANUAL mode.
+        const bool value_ok = read_ok &&
+                              (initial_cproc_mode == 1 ? std::abs(restored_value - baseline) <= tolerance : true);
+        rollback_verified = restored && !controller.locked_out() && value_ok &&
+                            initial_cproc_mode >= 0 && restored_cproc_mode == initial_cproc_mode;
     }
     const auto leases = camera.stats();
     const bool balanced = leases.borrowed == leases.returned && leases.outstanding == 0 &&
@@ -143,6 +152,13 @@ int probe(const Options& opts) {
            << ",\n  \"exposure_ok\":" << stats.exposure_ok << ",\n  \"awb_ok\":" << stats.awb_ok
            << ",\n  \"cproc_ok\":" << stats.cproc_ok << ",\n  \"cproc_contrast\":" << stats.cproc_contrast
            << ",\n  \"cproc_saturation\":" << stats.cproc_saturation
+           << ",\n  \"cproc_mode\":" << stats.cproc_mode
+           << ",\n  \"initial_cproc_mode\":" << initial_cproc_mode
+           << ",\n  \"active_cproc_mode\":" << active_cproc_mode
+           << ",\n  \"restored_cproc_mode\":" << restored_cproc_mode
+           << ",\n  \"ae_roi_ok\":" << stats.ae_roi_ok << ",\n  \"ae_zone_ok\":" << stats.ae_zone_ok
+           << ",\n  \"nr2d_ok\":" << stats.nr2d_ok << ",\n  \"nr3d_ok\":" << stats.nr3d_ok
+           << ",\n  \"wdr_ok\":" << stats.wdr_ok
            << ",\n  \"contrast_supported\":" << contrast_supported
            << ",\n  \"saturation_supported\":" << saturation_supported
            << ",\n  \"sharpness_supported\":false,\n  \"baseline_ready\":" << baseline_ready

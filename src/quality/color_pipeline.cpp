@@ -77,6 +77,17 @@ int16x8_t scale_chroma(int16x8_t centered, int factor, int bias) {
 }
 #endif
 
+#if defined(__aarch64__)
+uint8x16_t lookup_luma(const uint8x16x4_t (&tables)[4], uint8x16_t indices) {
+    // Each lookup returns zero outside its 64 entries. Exactly one contributes per lane.
+    const auto v0 = vqtbl4q_u8(tables[0], indices);
+    const auto v1 = vqtbl4q_u8(tables[1], vsubq_u8(indices, vdupq_n_u8(64)));
+    const auto v2 = vqtbl4q_u8(tables[2], vsubq_u8(indices, vdupq_n_u8(128)));
+    const auto v3 = vqtbl4q_u8(tables[3], vsubq_u8(indices, vdupq_n_u8(192)));
+    return vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
+}
+#endif
+
 }  // namespace
 
 ColorPipeline::ColorPipeline(ColorConfig config) {
@@ -230,6 +241,11 @@ void ColorPipeline::grade_chroma_row(const std::uint8_t* src, std::uint8_t* dst,
             dst[pair + 1] = static_cast<std::uint8_t>(uv >> 8);
         };
         for (; x <= paired_width - 8; x += 8) {
+#if defined(__aarch64__)
+            if (x <= paired_width - 16) {
+                __builtin_prefetch(uv_lut_.data() + uv_index(src[x + 8], src[x + 9]));
+            }
+#endif
             store_pair(x);
             store_pair(x + 2);
             store_pair(x + 4);
@@ -317,15 +333,27 @@ void ColorPipeline::grade_nv12_planes(const std::uint8_t* src_y, const std::uint
     if (!src_y || !src_uv || !dst_y || !dst_uv || width <= 0 || height <= 0 ||
         src_stride < width || dst_stride < width) return;
     const int chroma_rows = height / 2;
-    if (!sharpen_q8_ && !matrix_applied_) {
+    if (identity_) {
         for (int row = 0; row < height; ++row) {
             const auto* y = src_y + static_cast<std::ptrdiff_t>(row) * src_stride;
             auto* out = dst_y + static_cast<std::ptrdiff_t>(row) * dst_stride;
-            if (identity_) {
-                if (out != y) std::memcpy(out, y, static_cast<std::size_t>(width));
-                continue;
-            }
+            if (out != y) std::memcpy(out, y, static_cast<std::size_t>(width));
+        }
+    } else if (!sharpen_q8_ && !matrix_applied_) {
+#if defined(__aarch64__)
+        const auto* lut = y_lut_.data();
+        const uint8x16x4_t tables[4] = {vld1q_u8_x4(lut), vld1q_u8_x4(lut + 64),
+                                       vld1q_u8_x4(lut + 128), vld1q_u8_x4(lut + 192)};
+#endif
+        for (int row = 0; row < height; ++row) {
+            const auto* y = src_y + static_cast<std::ptrdiff_t>(row) * src_stride;
+            auto* out = dst_y + static_cast<std::ptrdiff_t>(row) * dst_stride;
             int x = 0;
+#if defined(__aarch64__)
+            for (; x <= width - 16; x += 16) {
+                vst1q_u8(out + x, lookup_luma(tables, vld1q_u8(y + x)));
+            }
+#else
             for (; x <= width - 8; x += 8) {
                 out[x] = y_lut_[y[x]];
                 out[x + 1] = y_lut_[y[x + 1]];
@@ -336,6 +364,7 @@ void ColorPipeline::grade_nv12_planes(const std::uint8_t* src_y, const std::uint
                 out[x + 6] = y_lut_[y[x + 6]];
                 out[x + 7] = y_lut_[y[x + 7]];
             }
+#endif
             for (; x < width; ++x) out[x] = y_lut_[y[x]];
         }
     } else {
