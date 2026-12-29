@@ -35,7 +35,9 @@
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
+#include <type_traits>
 
 #include <jpeglib.h>
 #include <jerror.h>
@@ -334,7 +336,7 @@ private:
 
     X5Camera& camera_;
     record::VpuRecorder& recorder_;
-    common::FramePool detection_pool_{4, inference::yolo_frame_bytes};
+    common::FramePool detection_pool_{5, inference::yolo_frame_bytes};
     common::FramePool record_pool_{6, record::record_bytes};
     std::atomic<bool> stopping_{false};
     std::atomic<std::uint64_t> recording_gen_{0};
@@ -668,17 +670,59 @@ float coordinate(const std::string& text, int size) {
     return static_cast<float>(value * size);
 }
 
-std::string json_string(const std::string& text) {
-    std::ostringstream result;
-    result << '"';
+void append_json_string(std::string& out, std::string_view text) {
+    constexpr char hex[] = "0123456789abcdef";
+    out += '"';
     for (const unsigned char ch : text) {
-        if (ch == '\\' || ch == '"') result << '\\' << ch;
-        else if (ch < 32 || ch >= 127) result << "\\u00" << std::hex << std::setw(2) << std::setfill('0') << int(ch);
-        else result << ch;
+        if (ch < 32 || ch >= 127) {
+            out += "\\u00";
+            out += hex[ch >> 4];
+            out += hex[ch & 0xf];
+        } else {
+            if (ch == '\\' || ch == '"') out += '\\';
+            out += static_cast<char>(ch);
+        }
     }
-    result << '"';
-    return result.str();
+    out += '"';
 }
+
+class TelemetryWriter {
+public:
+    explicit TelemetryWriter(std::string& out) : out_(out) {}
+
+    TelemetryWriter& operator<<(const char* text) {
+        out_ += text;
+        return *this;
+    }
+    TelemetryWriter& operator<<(char ch) {
+        out_ += ch;
+        return *this;
+    }
+    TelemetryWriter& operator<<(bool value) { return *this << (value ? "true" : "false"); }
+
+    template <class Int, std::enable_if_t<std::is_integral_v<Int>, int> = 0>
+    TelemetryWriter& operator<<(Int value) {
+        char buffer[32];
+        const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value);
+        out_.append(buffer, static_cast<std::size_t>(result.ptr - buffer));
+        return *this;
+    }
+
+    TelemetryWriter& operator<<(double value) {
+        char buffer[32];
+        // Match the six significant digits of the previous default stream formatting.
+        const int size = std::snprintf(buffer, sizeof(buffer), "%.6g", std::isfinite(value) ? value : 0.0);
+        if (size > 0 && static_cast<std::size_t>(size) < sizeof(buffer))
+            out_.append(buffer, static_cast<std::size_t>(size));
+        else out_ += '0';
+        return *this;
+    }
+
+    void quoted(std::string_view value) { append_json_string(out_, value); }
+
+private:
+    std::string& out_;
+};
 
 class Studio {
 public:
@@ -687,6 +731,11 @@ public:
         : opts_(opts), capture_(capture), recorder_(recorder), detector_(detector), pose_detector_(pose_detector),
           preview_worker_(opts.runtime), legacy_rotation_(detector ? inference::yolo_frame_bytes : 0) {
         selector_.reset_session(session_);
+        telemetry_buf_.reserve(4096);
+        if (pose_detector_) {
+            pose_detections_.reserve(32);
+            pose_boxes_.reserve(32);
+        }
     }
 
     bool process(FramePtr frame) {
@@ -697,10 +746,9 @@ public:
             return false;
         }
         if (pose_detector_) {
-            auto result = pose_detector_->detect(inference::packed_yolo_frame(frame_->nv12.data(), frame_->nv12.size()),
-                                                 true);
-            infer_ms_ = result.infer_ms;
-            pose_detections_ = std::move(result.detections);
+            const auto timings = pose_detector_->detect_into(
+                inference::packed_yolo_frame(frame_->nv12.data(), frame_->nv12.size()), pose_detections_, true);
+            infer_ms_ = timings.infer_ms;
             inference::rotate_pose_detections_180(pose_detections_);
             pose_boxes_.clear();
             for (const auto& pose : pose_detections_) pose_boxes_.push_back(pose.box);
@@ -765,8 +813,10 @@ public:
         } catch (const std::exception& error) {
             const char* message = "invalid media command";
             if (dynamic_cast<const std::runtime_error*>(&error)) message = error.what();
+            std::string quoted_message;
+            append_json_string(quoted_message, message);
             std::cout << "{\"type\":\"ack\",\"id\":" << id << ",\"ok\":false,\"error\":"
-                      << json_string(message) << "}\n" << std::flush;
+                      << quoted_message << "}\n" << std::flush;
         }
     }
 
@@ -782,7 +832,7 @@ public:
                 clear_framing();
                 reset_servo();
             }
-            if (has_prev_y_) reset_eis();
+            if (prev_eis_frame_) reset_eis();
         }
         const auto publish_interval = eco_active_ ? eco_jpeg_publish_ns : jpeg_publish_ns;
         const bool should_publish = fresh && frame_->pts_ns != published_ &&
@@ -809,8 +859,9 @@ public:
             previous_ns_ = now;
         }
         const auto& lease = status.leases;
-        std::ostringstream out;
-        out << std::boolalpha << "{\"type\":\"telemetry\",\"camera\":{\"width\":" << width
+        telemetry_buf_.clear();
+        TelemetryWriter out(telemetry_buf_);
+        out << "{\"type\":\"telemetry\",\"camera\":{\"width\":" << width
             << ",\"height\":" << height << ",\"fresh\":" << fresh << ",\"capture_fps\":" << fps_
             << ",\"frame_id\":" << (frame_ ? frame_->id : 0) << ",\"frame_pts_ns\":"
             << (frame_ ? frame_->pts_ns : 0) << ",\"borrowed\":" << lease.borrowed
@@ -854,9 +905,15 @@ public:
             << ",\"planned_pitch_dps\":" << servo_output_.rates.pitch / 10.0
             << "},\"sharpness\":{\"laplacian_var\":" << sharpness_.laplacian_var
             << ",\"tenengrad_mean\":" << sharpness_.tenengrad_mean << ",\"contrast_std\":" << sharpness_.contrast_std
-            << ",\"label\":" << json_string(sharpness_label()) << "},\"record\":{\"active\":" << recording_
-            << ",\"encoded\":" << record_stats_.encoded << ",\"error\":" << json_string(record_stats_.error) << "}}\n";
-        std::cout << out.str() << std::flush;
+            << ",\"label\":";
+        out.quoted(sharpness_label());
+        out << "},\"record\":{\"active\":" << recording_ << ",\"encoded\":" << record_stats_.encoded
+            << ",\"error\":";
+        out.quoted(record_stats_.error);
+        out << "}}";
+        std::cout.write(telemetry_buf_.data(), static_cast<std::streamsize>(telemetry_buf_.size()));
+        std::cout.put('\n');
+        std::cout.flush();
         if (should_publish) {
             if (!first_publish) {
                 preview_worker_.submit(frame_->nv12, eis_enabled_, eis_win_, opts_.write_nv12, frame_->pts_ns);
@@ -867,7 +924,10 @@ public:
     }
 
     bool preview_failed() const { return preview_worker_.failed.load(); }
-    void stop_preview() { preview_worker_.stop(); }
+    void stop_preview() {
+        reset_eis();
+        preview_worker_.stop();
+    }
 
     void stop_recording() {
         if (!recording_) return;
@@ -914,7 +974,6 @@ private:
             else if (auto_selected_) cancel();
         } else if (cmd == "set_eis") {
             if (eis_enabled_ == enable) return;
-            if (enable) prev_y_.resize(width * height);
             eis_enabled_ = enable;
             reset_eis();
         } else if (cmd == "set_eco_mode") {
@@ -931,17 +990,17 @@ private:
     }
 
     void reset_eis() {
+        prev_eis_frame_.reset();
         eis_ = eis::EisStabilizer{};
         eis_motion_ = {};
         eis_win_ = {};
-        has_prev_y_ = false;
         has_prev_eis_box_ = false;
     }
 
     void update_eis() {
         if (!eis_enabled_) return;
         const auto observation = selector_.current_observation();
-        if (has_prev_y_) {
+        if (prev_eis_frame_) {
             std::optional<quality::Rect> exclude;
             if (observation || has_prev_eis_box_) {
                 auto box = observation ? observation->box : prev_eis_box_;
@@ -957,14 +1016,13 @@ private:
                 exclude = quality::Rect{x, y, static_cast<int>(std::ceil(box.x2)) + padding_px - x,
                                         static_cast<int>(std::ceil(box.y2)) + padding_px - y};
             }
-            eis_motion_ = eis_.estimate_background_shift(prev_y_.data(), frame_->nv12.data(),
+            eis_motion_ = eis_.estimate_background_shift(prev_eis_frame_->nv12.data(), frame_->nv12.data(),
                                                          width, height, width, exclude);
             eis_win_ = eis_.update(eis_motion_, width, height);
         }
         has_prev_eis_box_ = observation.has_value();
         if (observation) prev_eis_box_ = observation->box;
-        std::copy_n(frame_->nv12.data(), prev_y_.size(), prev_y_.data());
-        has_prev_y_ = true;
+        prev_eis_frame_ = frame_;
     }
 
     void update_gesture() {
@@ -997,7 +1055,8 @@ private:
         }
     }
 
-    void subject_json(std::ostream& out) const {
+    template <class Writer>
+    void subject_json(Writer& out) const {
         if (const auto id = selector_.locked_track_id()) out << id;
         else out << "null";
     }
@@ -1072,7 +1131,7 @@ private:
         update_plan(now_ns());
     }
 
-    void framing_json(std::ostream& out) const {
+    void framing_json(TelemetryWriter& out) const {
         // Every point on the wire uses normalized raw ISP coordinates.
         const auto normalized = [](float value, int size) { return std::clamp(value / size, 0.0f, 1.0f); };
         const auto write_point = [&](float x, float y) {
@@ -1204,6 +1263,7 @@ private:
     control::ServoOutput servo_output_{};
     const char* servo_status_ = "idle";
     quality::SharpnessMetrics sharpness_{};
+    std::string telemetry_buf_;
     std::vector<tracking::TrackedObject> tracks_;
     std::vector<inference::PoseDetection> pose_detections_;
     std::vector<tracking::Detection> pose_boxes_;
@@ -1223,10 +1283,9 @@ private:
     eis::EisMotion eis_motion_{};
     eis::EisCropWindow eis_win_{};
     bool eis_enabled_ = false;
-    bool has_prev_y_ = false;
     bool has_prev_eis_box_ = false;
     tracking::Detection prev_eis_box_{};
-    std::vector<std::uint8_t> prev_y_;
+    FramePtr prev_eis_frame_;
     bool eco_mode_ = true;
     bool eco_active_ = false;
     std::uint64_t last_activity_ns_ = now_ns();

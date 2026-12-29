@@ -4,14 +4,40 @@
 #include <cmath>
 #include <stdexcept>
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace pocket::inference {
 namespace {
 
 constexpr int box_channels = 4 * detail::dfl_bins;
 constexpr int keypoint_channels = 3 * pose_keypoint_count;
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+uint32x4_t nonfinite_mask(float32x4_t values) {
+    const auto exponent = vdupq_n_u32(0x7f800000u);
+    return vceqq_u32(vandq_u32(vreinterpretq_u32_f32(values), exponent), exponent);
+}
+
+bool any_lane(uint32x4_t mask) {
+#if defined(__aarch64__)
+    return vmaxvq_u32(mask) != 0;
+#else
+    const auto pair = vorr_u32(vget_low_u32(mask), vget_high_u32(mask));
+    return (vget_lane_u32(pair, 0) | vget_lane_u32(pair, 1)) != 0;
+#endif
+}
+#endif
+
 bool finite(const float* data, int count) {
-    return std::all_of(data, data + count, [](float value) { return std::isfinite(value); });
+    int index = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    for (; index <= count - 4; index += 4) {
+        if (any_lane(nonfinite_mask(vld1q_f32(data + index)))) return false;
+    }
+#endif
+    return std::all_of(data + index, data + count, [](float value) { return std::isfinite(value); });
 }
 
 float sigmoid(float logit) {
@@ -61,10 +87,26 @@ YoloPoseResult::Status YoloPosePostProcess::decode_into(const std::array<YoloTen
 
     candidate_cells_.clear();
     candidates_.clear();
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const auto threshold = vdupq_n_f32(threshold_logit_);
+#endif
     for (std::size_t level = 0; level < yolo_strides.size(); ++level) {
         const int grid = yolo_side / yolo_strides[level];
+        const int count = grid * grid;
         const auto* classes = tensors[level * 3].data;
-        for (int index = 0; index < grid * grid; ++index) {
+        int index = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        for (; index <= count - 4; index += 4) {
+            const auto values = vld1q_f32(classes + index);
+            if (!any_lane(vorrq_u32(nonfinite_mask(values), vcgeq_f32(values, threshold)))) continue;
+            for (int lane = 0; lane < 4; ++lane) {
+                const float score = classes[index + lane];
+                if (!std::isfinite(score)) return Status::nonfinite_tensor;
+                if (score >= threshold_logit_) candidate_cells_.push_back({level, index + lane, score});
+            }
+        }
+#endif
+        for (; index < count; ++index) {
             const float score = classes[index];
             if (!std::isfinite(score)) return Status::nonfinite_tensor;
             if (score >= threshold_logit_) candidate_cells_.push_back({level, index, score});

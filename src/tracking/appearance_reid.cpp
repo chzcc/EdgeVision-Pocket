@@ -3,6 +3,10 @@
 #include <algorithm>
 #include <cmath>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace pocket::tracking {
 namespace {
 
@@ -33,9 +37,9 @@ bool extract(const std::uint8_t* nv12, int width, int height, const Detection& b
         const auto* chroma_row = uv + stride * (y / 2);
         for (int x = left; x < right; x += 2) {
             const int chroma_x = x & ~1;
-            ++counts[luma_row[x] * y_bins / 256];
-            ++counts[y_bins + chroma_row[chroma_x] * uv_bins / 256];
-            ++counts[y_bins + uv_bins + chroma_row[chroma_x + 1] * uv_bins / 256];
+            ++counts[luma_row[x] >> 4];
+            ++counts[y_bins + ((static_cast<unsigned>(chroma_row[chroma_x]) * 24u) >> 8)];
+            ++counts[y_bins + uv_bins + ((static_cast<unsigned>(chroma_row[chroma_x + 1]) * 24u) >> 8)];
             ++samples;
         }
     }
@@ -54,8 +58,12 @@ bool extract_nv12_appearance(const std::uint8_t* nv12, int width, int height,
 }
 
 float bhattacharyya_similarity(const AppearanceFeature& a, const AppearanceFeature& b) {
-    float sum = 0;
-    for (std::size_t i = 0; i < a.size(); ++i) sum += std::sqrt(a[i] * b[i]);
+    float sum = 0.0f;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const float prod = a[i] * b[i];
+        if (!(prod >= 0.0f)) return 0.0f;
+        sum += std::sqrt(prod);
+    }
     return std::min(sum, 1.0f);
 }
 

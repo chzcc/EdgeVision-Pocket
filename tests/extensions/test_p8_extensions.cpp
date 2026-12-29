@@ -185,6 +185,56 @@ void eis_nv12_cases() {
           "NV12 accepted an invalid layout");
 }
 
+void eis_edge_and_resize_parity() {
+    const eis::EisStabilizer stabilizer({0.075, 0.15, 12});
+    constexpr int side = 24;
+    std::vector<std::uint8_t> prev(side * side), curr(side * side);
+    std::uint32_t state = 123;
+    for (auto& pixel : prev) {
+        state = 1664525u * state + 1013904223u;
+        pixel = static_cast<std::uint8_t>(state >> 24);
+    }
+    for (int y = 1; y < side; ++y) {
+        for (int x = 1; x < side; ++x) curr[y * side + x] = prev[(y - 1) * side + x - 1];
+    }
+    // Leave only the rightmost anchors. Their matching centers reach x = width - 3
+    // and the bottom match's last patch row reaches the end of the allocated plane.
+    const auto shift = stabilizer.estimate_background_shift(prev.data(), curr.data(), side, side, side,
+                                                             quality::Rect{0, 0, 16, side});
+    check(shift.valid && shift.dx_px == 1 && shift.dy_px == 1, "EIS lost a right-edge match");
+
+    const auto reference_resize = [](const std::uint8_t* input, int width, int height, int stride,
+                                     const eis::EisCropWindow& crop, int sample_bytes, std::uint8_t* output) {
+        const int cols = width / sample_bytes;
+        const int rows = height / sample_bytes;
+        for (int y = 0; y < rows; ++y) {
+            const int sy = (crop.y + (2 * y + 1) * crop.h / (2 * rows)) / sample_bytes;
+            for (int x = 0; x < cols; ++x) {
+                const int sx = (crop.x + (2 * x + 1) * crop.w / (2 * cols)) / sample_bytes;
+                for (int byte = 0; byte < sample_bytes; ++byte) {
+                    output[y * width + x * sample_bytes + byte] = input[sy * stride + sx * sample_bytes + byte];
+                }
+            }
+        }
+    };
+    constexpr int y_width = 13, y_height = 9, y_stride = 17;
+    const eis::EisCropWindow odd_y_crop{1, 1, 11, 7};
+    std::vector<std::uint8_t> resized(y_width * y_height), expected(resized.size());
+    reference_resize(prev.data(), y_width, y_height, y_stride, odd_y_crop, 1, expected.data());
+    check(stabilizer.crop_and_resize_y_plane(prev.data(), y_width, y_height, y_stride, odd_y_crop, resized.data()) &&
+          resized == expected, "unrolled odd-sized Y resize differs from the reference");
+
+    constexpr int nv_width = 18, nv_height = 10, luma_bytes = nv_width * nv_height;
+    const eis::EisCropWindow odd_nv12_crop{3, 1, 13, 7};
+    resized.resize(luma_bytes * 3 / 2);
+    expected.resize(resized.size());
+    reference_resize(prev.data(), nv_width, nv_height, nv_width, odd_nv12_crop, 1, expected.data());
+    reference_resize(prev.data() + luma_bytes, nv_width, nv_height, nv_width, odd_nv12_crop, 2,
+                     expected.data() + luma_bytes);
+    check(stabilizer.crop_and_resize_nv12(prev.data(), nv_width, nv_height, odd_nv12_crop, resized.data()) &&
+          resized == expected, "unrolled NV12 resize differs from the reference");
+}
+
 void gesture_cases() {
     using namespace interaction;
     static_assert(!SelfieSelector::authorizes_gimbal_motion);
@@ -269,6 +319,7 @@ int main() {
         af_cases();
         eis_cases();
         eis_nv12_cases();
+        eis_edge_and_resize_parity();
         gesture_cases();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

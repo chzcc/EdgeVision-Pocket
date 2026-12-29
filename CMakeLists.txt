@@ -87,7 +87,7 @@ target_link_libraries(pocket_app_core PUBLIC pocket_modes pocket_tracking pocket
     pocket_servo pocket_record)
 
 add_executable(pocket_p_bench src/app/p_bench.cpp)
-target_link_libraries(pocket_p_bench PRIVATE pocket_app_core pocket_extensions)
+target_link_libraries(pocket_p_bench PRIVATE pocket_app_core pocket_extensions pocket_yolo_postprocess)
 
 add_executable(pocket_replay src/main.cpp)
 target_compile_definitions(pocket_replay PRIVATE POCKET_PLATFORM="${POCKET_PLATFORM}")

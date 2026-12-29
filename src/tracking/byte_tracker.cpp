@@ -136,16 +136,17 @@ private:
 // take precedence over total IoU cost, and forbidden edges cost more than a dummy.
 template <class Workspace, class Cost>
 const std::vector<std::size_t>& assign(Workspace& ws, std::size_t rows, std::size_t real_columns, Cost cost) {
+    auto& [u, v, distance, owner, previous, visited, matches] = ws;
+    matches.assign(rows, real_columns);
+    if (rows == 0 || real_columns == 0) return matches;
     const auto columns = real_columns + rows;
     const double dummy = static_cast<double>(rows) + 1;
-    auto& [u, v, distance, owner, previous, visited, matches] = ws;
     u.assign(rows + 1, 0.0);
     v.assign(columns + 1, 0.0);
     owner.assign(columns + 1, 0);
     distance.resize(columns + 1);
     previous.resize(columns + 1);
     visited.resize(columns + 1);
-    matches.assign(rows, real_columns);
     for (std::size_t row = 1; row <= rows; ++row) {
         owner[0] = row;
         std::fill(distance.begin(), distance.end(), std::numeric_limits<double>::infinity());
@@ -219,6 +220,8 @@ struct ByteTracker::Track {
 struct ByteTracker::Workspace {
     std::vector<const Detection*> high, low;
     std::vector<Track*> confirmed, tentative;
+    std::vector<Box> track_boxes, det_boxes;
+    std::vector<double> cost_matrix;
     struct Assignment {
         std::vector<double> u, v, distance;
         std::vector<std::size_t> owner, previous;
@@ -254,7 +257,7 @@ std::vector<TrackedObject> ByteTracker::update(const std::vector<Detection>& det
     last_update_ns_ = now_ns;
     ++frame_;
     removed_.clear();
-    auto& [high, low, confirmed, tentative, assignment] = *ws_;
+    auto& [high, low, confirmed, tentative, track_boxes, det_boxes, cost_matrix, assignment] = *ws_;
     high.clear();
     low.clear();
     confirmed.clear();
@@ -284,16 +287,32 @@ std::vector<TrackedObject> ByteTracker::update(const std::vector<Detection>& det
     const auto associate = [&](const std::vector<Track*>& candidates, std::vector<const Detection*>& boxes,
                                double max_cost) {
         if (candidates.empty() || boxes.empty()) return;
-        const auto& matches = assign(ws_->assignment, candidates.size(), boxes.size(),
-            [&](std::size_t row, std::size_t column, double forbidden) {
-                const auto& track = *candidates[row];
-                const auto& detection = *boxes[column];
-                if (track.object.class_id != detection.class_id) return forbidden;
-                const auto cost = 1 - iou(track.filter.bounds(), box(detection));
-                return cost <= max_cost ? cost : forbidden;
+        const auto rows = candidates.size();
+        const auto columns = boxes.size();
+        track_boxes.resize(rows);
+        det_boxes.resize(columns);
+        for (std::size_t row = 0; row < rows; ++row) track_boxes[row] = candidates[row]->filter.bounds();
+        for (std::size_t col = 0; col < columns; ++col) det_boxes[col] = box(*boxes[col]);
+        const auto edge_cost = [&](std::size_t row, std::size_t col, double forbidden) {
+            if (candidates[row]->object.class_id != boxes[col]->class_id) return forbidden;
+            const auto cost = 1 - iou(track_boxes[row], det_boxes[col]);
+            return cost <= max_cost ? cost : forbidden;
+        };
+        // Preserve assignment for dimensions that cannot be represented by a flat vector.
+        const auto& matches = [&]() -> const std::vector<std::size_t>& {
+            if (rows > cost_matrix.max_size() / columns) return assign(assignment, rows, columns, edge_cost);
+            cost_matrix.resize(rows * columns);
+            const double forbidden = 2 * (static_cast<double>(rows) + 1);
+            for (std::size_t row = 0; row < rows; ++row) {
+                for (std::size_t col = 0; col < columns; ++col)
+                    cost_matrix[row * columns + col] = edge_cost(row, col, forbidden);
+            }
+            return assign(assignment, rows, columns, [&](std::size_t row, std::size_t col, double) {
+                return cost_matrix[row * columns + col];
             });
-        for (std::size_t i = 0; i < candidates.size(); ++i) {
-            if (matches[i] == boxes.size()) continue;
+        }();
+        for (std::size_t i = 0; i < rows; ++i) {
+            if (matches[i] == columns) continue;
             candidates[i]->observe(*boxes[matches[i]], frame_, now_ns, config_.min_hits);
             boxes[matches[i]] = nullptr;
         }

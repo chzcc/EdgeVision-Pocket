@@ -63,6 +63,117 @@ class FieldToolsTest(unittest.TestCase):
             "batch_p3_eval.py", "--clips-dir", self.root, "--video-eval", self.root / "missing_video_eval", *args,
         )
 
+    def field_acceptance(self, *args):
+        return self.run_tool("run_field_acceptance.py", "--artifacts-dir", self.root / "artifacts", *args)
+
+    def write_field_summary(self, directory, data):
+        path = self.root / "artifacts" / directory / "summary.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data) if isinstance(data, dict) else data, encoding="utf-8")
+
+    def test_field_acceptance_dry_run_lists_order_and_schema(self):
+        result = self.field_acceptance("--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = self.read_json("ACCEPTANCE_SCORECARD.json")
+        tracks = ["B2/P7-A", "B3/P3", "B4/P4", "B5/P5", "B6/P6"]
+        self.assertTrue(report["dry_run"])
+        self.assertEqual(report["status"], "PENDING_HARDWARE")
+        self.assertEqual([track["id"] for track in report["tracks"]], tracks)
+        self.assertEqual([result.stdout.index(track) for track in tracks],
+                         sorted(result.stdout.index(track) for track in tracks))
+        self.assertIn("balanced_accuracy", result.stdout)
+        self.assertIn("p6_handheld/summary.json", result.stdout)
+        self.assertEqual((self.output / "ACCEPTANCE_SCORECARD.md").read_text(encoding="utf-8"), result.stdout)
+
+    def test_field_acceptance_all_missing(self):
+        result = self.field_acceptance()
+        self.assertEqual((result.returncode, result.stdout.strip()), (2, "PENDING_HARDWARE"))
+        report = self.read_json("ACCEPTANCE_SCORECARD.json")
+        self.assertFalse(report["dry_run"])
+        self.assertEqual(report["status"], "PENDING_HARDWARE")
+        self.assertEqual(len(report["tracks"]), 5)
+        for track in report["tracks"]:
+            self.assertEqual((track["status"], track["metrics"]), ("PENDING_HARDWARE", {}))
+
+    def test_field_acceptance_rejects_malformed_invalid_and_below_threshold(self):
+        valid = dict(distances_covered=[0.5, 1, 2, 3], sample_requirement_met=True, balanced_accuracy=0.85)
+        for invalid, issue in (
+            ("{", "invalid summary"), ("[]", "expected a JSON object"),
+            ('{"balanced_accuracy": 0.85, "balanced_accuracy": 0.9}', "duplicate JSON key"),
+            ('{"balanced_accuracy": NaN}', "non-finite JSON number"),
+            ('{"balanced_accuracy": 1e999}', "non-finite JSON number"),
+            ({}, "missing field balanced_accuracy"),
+            ({**valid, "sample_requirement_met": 1}, "sample_requirement_met must be true"),
+            ({**valid, "balanced_accuracy": 0.849}, "balanced_accuracy must be"),
+        ):
+            with self.subTest(invalid=invalid):
+                self.write_field_summary("p7a_focus", invalid)
+                result = self.field_acceptance()
+                self.assertEqual((result.returncode, result.stdout.strip()), (1, "FAIL"))
+                report = self.read_json("ACCEPTANCE_SCORECARD.json")
+                self.assertEqual(report["status"], "FAIL")
+                self.assertEqual(report["tracks"][0]["status"], "FAIL")
+                self.assertIn(issue, "\n".join(report["tracks"][0]["issues"]))
+                self.assertEqual(report["tracks"][1]["status"], "PENDING_HARDWARE")
+
+    def test_field_acceptance_partial_pass(self):
+        self.write_field_summary("p7a_focus",
+                                 dict(distances_covered=[0.5, 1, 2, 3], sample_requirement_met=True,
+                                      balanced_accuracy=0.91, total_samples=80))
+        result = self.field_acceptance()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        report = self.read_json("ACCEPTANCE_SCORECARD.json")
+        self.assertEqual(report["status"], "PENDING_HARDWARE")
+        self.assertEqual([track["status"] for track in report["tracks"]],
+                         ["PASS"] + ["PENDING_HARDWARE"] * 4)
+        self.assertEqual(report["tracks"][0]["metrics"]["balanced_accuracy"], 0.91)
+
+    def test_field_acceptance_full_pass(self):
+        summaries = {
+            "p7a_focus": dict(distances_covered=[0.5, 1, 2, 3], sample_requirement_met=True, balanced_accuracy=0.85),
+            "p3_eval": dict(detector_mode="pose", annotated_clip_count=18, eval_clip_count=6,
+                            eval_categories_missing=[], run_count=18, false_authorizations=0, expired_overrides=0,
+                            revivals_after_revoke=0, pose_anchor_metrics_verified=True, passed=True),
+            "p4_servo": dict(authorized_step=True, step_trials=20, step_passed_trials=18, min_direction_passes=4,
+                             limit_hits=0, unauthorized_outputs=0, bbox_composition_rate=0.60,
+                             min_eye_line_trial_rate=0.85, wrong_subject_switches=0, auto_restarts_after_revoke=0),
+            "p5_snapshot": dict(angular_rate_feedback_verified=True, trials=20, successful_snapshots=18,
+                                wrong_frames=0, duplicates=0, false_successes=0),
+            "p6_handheld": dict(yaw_residual_ratio=0.50, pitch_residual_ratio=0.65, roll_residual_ratio=0.70,
+                                min_composition_rate=0.8, wrong_subject_switches=0, end_to_end_sample_verified=True),
+        }
+        for directory, summary in summaries.items():
+            self.write_field_summary(directory, summary)
+        result = self.field_acceptance()
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "PASS"))
+        report = self.read_json("ACCEPTANCE_SCORECARD.json")
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual([track["status"] for track in report["tracks"]], ["PASS"] * 5)
+        self.assertIn("## B6/P6 - PASS", (self.output / "ACCEPTANCE_SCORECARD.md").read_text(encoding="utf-8"))
+
+    def test_field_acceptance_rejects_symlinks_before_reading(self):
+        import stat as stat_mod
+        from types import SimpleNamespace
+        from scripts.field import run_field_acceptance
+
+        valid_target = self.root / "real_summary.json"
+        valid_target.write_text(
+            json.dumps(dict(distances_covered=[0.5, 1, 2, 3], sample_requirement_met=True, balanced_accuracy=0.95)),
+            encoding="utf-8",
+        )
+        track = run_field_acceptance.TRACKS[0]
+        # Parent directory symlink and leaf file symlink must fail closed before open().
+        for label, symlink_at in (("parent", "p7a_focus"), ("leaf", "summary.json")):
+            with self.subTest(symlink_at=label):
+                def fake_lstat(path, *, _at=symlink_at):
+                    mode = stat_mod.S_IFLNK if Path(path).name == _at else stat_mod.S_IFDIR
+                    return SimpleNamespace(st_mode=mode)
+
+                with patch.object(run_field_acceptance.os, "lstat", side_effect=fake_lstat):
+                    entry = run_field_acceptance.score_track(self.root, track, False)
+                self.assertEqual(entry["status"], "FAIL")
+                self.assertIn("symlink", "\n".join(entry["issues"]))
+
     def test_stitch_panorama_dry_run_and_fail_closed(self):
         manifest = self.root / "manifest.json"
         report = self.root / "report.json"

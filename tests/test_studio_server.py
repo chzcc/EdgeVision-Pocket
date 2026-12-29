@@ -109,7 +109,7 @@ class StudioServerTest(unittest.TestCase):
         code, _, data = self.request("/api/milestones")
         self.assertEqual(code, 200)
         self.assertEqual([card["id"] for card in data["cards"]],
-                         ["A3", "C1", "C3", "D3", "P7-C", "E3/E4", "E5/E6"])
+                         ["A3", "C1", "C3", "D3", "P7-C", "E3/E4", "E5/E6", "F2-F6"])
         soak = data["soak"]
         self.assertEqual((len(soak["temp_c"]), len(soak["rss_kib"]), len(soak["fd"])), (60, 59, 59))
         self.assertEqual((soak["temp_c"][0], max(soak["temp_c"]), soak["temp_c"][-1]), (57.26, 82.52, 82.52))

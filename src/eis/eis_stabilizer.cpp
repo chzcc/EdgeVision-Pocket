@@ -9,6 +9,10 @@
 #include <stdexcept>
 #include <vector>
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace pocket::eis {
 namespace {
 
@@ -65,6 +69,17 @@ std::optional<Offset> match_patch(const std::uint8_t* prev, const std::uint8_t* 
     const auto contrast = std::minmax_element(reference.begin(), reference.end());
     if (*contrast.second - *contrast.first < 12) return std::nullopt;
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    constexpr std::uint8_t mask_bytes[8]{0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0};
+    const auto mask = vld1_u8(mask_bytes);
+    uint8x8_t ref_rows[patch_side];
+    for (int row = 0; row < patch_side; ++row) {
+        std::uint8_t lanes[8]{};
+        std::copy_n(reference.data() + row * patch_side, patch_side, lanes);
+        ref_rows[row] = vld1_u8(lanes);
+    }
+#endif
+
     const int left = anchor.x - std::min(radius, anchor.x - patch_half);
     const int right = anchor.x + std::min(radius, (width - 1 - patch_half) - anchor.x);
     const int top = anchor.y - std::min(radius, anchor.y - patch_half);
@@ -77,6 +92,22 @@ std::optional<Offset> match_patch(const std::uint8_t* prev, const std::uint8_t* 
             if (excluded.overlaps_patch(x, y)) continue;
             const auto* candidate = patch_start(curr, x, y, stride);
             int cost = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            // Use the image width, excluding stride padding, for each eight-byte load.
+            if (x - patch_half <= width - 8) {
+                for (int row = 0; row < patch_side; ++row) {
+                    const auto* pixels = candidate + static_cast<std::ptrdiff_t>(row) * stride;
+                    const auto diff = vand_u8(vabd_u8(ref_rows[row], vld1_u8(pixels)), mask);
+#if defined(__aarch64__)
+                    cost += vaddlv_u8(diff);
+#else
+                    const auto sums = vpaddl_u32(vpaddl_u16(vpaddl_u8(diff)));
+                    cost += static_cast<int>(vget_lane_u64(sums, 0));
+#endif
+                    if (cost > best_cost) break;
+                }
+            } else
+#endif
             for (int row = 0; row < patch_side; ++row) {
                 const auto* pixels = candidate + static_cast<std::ptrdiff_t>(row) * stride;
                 const auto* ref = reference.data() + row * patch_side;
@@ -126,11 +157,19 @@ void resize_plane(const std::uint8_t* src, int width, int height, int stride,
         const int source_y = (win.y + resize_coordinate(y, win.h, rows)) / sample_bytes;
         const auto* row = src + static_cast<std::ptrdiff_t>(source_y) * stride;
         auto* out = dst + static_cast<std::ptrdiff_t>(y) * width;
-        for (int x = 0; x < cols; ++x) {
+        const auto copy_sample = [&](int x) {
             const int sx = x_map[x];
             out[sample_bytes * x] = row[sx];
             if constexpr (sample_bytes == 2) out[2 * x + 1] = row[sx + 1];
+        };
+        int x = 0;
+        for (; x <= cols - 4; x += 4) {
+            copy_sample(x);
+            copy_sample(x + 1);
+            copy_sample(x + 2);
+            copy_sample(x + 3);
         }
+        for (; x < cols; ++x) copy_sample(x);
     }
 }
 

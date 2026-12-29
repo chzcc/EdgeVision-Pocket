@@ -139,6 +139,17 @@ BpuYoloPoseDetector::BpuYoloPoseDetector(const std::string& model_path, float sc
 BpuYoloPoseDetector::~BpuYoloPoseDetector() = default;
 
 BpuYoloPoseResult BpuYoloPoseDetector::detect(Nv12View frame, bool rotate_180) {
+    BpuYoloPoseResult result;
+    const auto timings = detect_into(frame, result.detections, rotate_180);
+    result.letterbox_ms = timings.letterbox_ms;
+    result.infer_ms = timings.infer_ms;
+    result.postprocess_ms = timings.postprocess_ms;
+    return result;
+}
+
+BpuYoloPoseTimings BpuYoloPoseDetector::detect_into(Nv12View frame, std::vector<PoseDetection>& out,
+                                                 bool rotate_180) {
+    out.clear();
     if (impl_->dma_in_flight) {
         throw std::runtime_error("previous BPU task did not finish");
     }
@@ -177,10 +188,9 @@ BpuYoloPoseResult BpuYoloPoseDetector::detect(Nv12View frame, bool rotate_180) {
     }
     task.release();
     const auto inferred = Clock::now();
-    auto result = impl_->postprocess.decode(views);
-    if (result.status != YoloPoseResult::Status::ok) throw std::runtime_error("invalid YOLO output");
-    return {std::move(result.detections), ms(start, padded), ms(padded, inferred),
-            ms(inferred, Clock::now())};
+    if (impl_->postprocess.decode_into(views, out) != YoloPoseResult::Status::ok)
+        throw std::runtime_error("invalid YOLO output");
+    return {ms(start, padded), ms(padded, inferred), ms(inferred, Clock::now())};
 }
 
 }  // namespace pocket::inference

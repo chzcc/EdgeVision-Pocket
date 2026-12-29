@@ -134,6 +134,40 @@ void finiteness() {
     CHECK(post.decode(tensors.views).status == Status::ok);
 }
 
+void scan_lanes_and_order() {
+    Tensors tensors;
+    const YoloPosePostProcess post;
+    tensors.person(20, 30, 3.0f);
+    tensors.person(21, 30, 2.0f);
+    tensors.person(40, 40, 2.0f);
+    tensors.person(65, 50, 2.0f);
+    std::vector<PoseDetection> detections;
+    detections.reserve(3);
+    CHECK(post.decode_into(tensors.views, detections) == Status::ok);
+    CHECK(detections.size() == 3);
+    CHECK(detections[0].keypoints[0].x == 160);
+    CHECK(detections[1].keypoints[0].x == 520);
+    CHECK(detections[2].keypoints[0].x == 320);
+    const auto* storage = detections.data();
+
+    const auto check_logit = [&](float& logit) {
+        const float original = logit;
+        const auto inf = std::numeric_limits<float>::infinity();
+        for (const auto bad : {std::numeric_limits<float>::quiet_NaN(), inf, -inf}) {
+            logit = bad;
+            CHECK(post.decode_into(tensors.views, detections) == Status::nonfinite_tensor);
+            CHECK(detections.empty());
+        }
+        logit = original;
+    };
+    // Mix threshold hits and low logits in the same four-lane group.
+    for (int lane = 0; lane < 4; ++lane) check_logit(tensors.data[0][30 * 80 + 20 + lane]);
+    // Global cells 8397..8399 are the last three lanes of the stride-32 head.
+    for (int cell = 397; cell < 400; ++cell) check_logit(tensors.data[6][cell]);
+    CHECK(post.decode_into(tensors.views, detections) == Status::ok);
+    CHECK(detections.size() == 3 && detections.data() == storage);
+}
+
 void fused_rotation() {
     std::vector<std::uint8_t> packed(yolo_frame_bytes), rotated(yolo_frame_bytes);
     std::vector<std::uint8_t> expected(yolo_input_bytes), fused(yolo_input_bytes);
@@ -185,5 +219,6 @@ int main() {
     tensor_contract();
     decode_and_rotate();
     finiteness();
+    scan_lanes_and_order();
     fused_rotation();
 }

@@ -3,6 +3,7 @@
 #include "tracking/appearance_reid.hpp"
 #include "tracking/subject_selector.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <future>
@@ -20,6 +21,37 @@ namespace {
 const FrameTransform plain{100, 50, 100, 50};
 const TrackedObject a{7, 0, .9f, 0, 0, 30, 40};
 const TrackedObject b{7, 0, .9f, 40, 0, 70, 40};
+
+void dense_assignment() {
+    ByteTrackConfig config;
+    config.min_hits = 1;
+    ByteTracker tracker(config);
+    CHECK(tracker.update({}, 1).empty());
+    std::vector<Detection> boxes;
+    for (int i = 0; i < 12; ++i) {
+        const float x = 20.0f + 8 * i;
+        boxes.push_back({x, 10, x + 32, 50, 0.9f, i % 2});
+    }
+    const auto initial = tracker.update(boxes, 33'333'334);
+    CHECK(initial.size() == boxes.size());
+    CHECK(tracker.update({}, 66'666'667).empty());
+    CHECK(tracker.removed().empty());
+
+    auto reordered = boxes;
+    std::reverse(reordered.begin(), reordered.end());
+    for (auto& detection : reordered) {
+        detection.x1 += 2;
+        detection.x2 += 2;
+    }
+    const auto matched = tracker.update(reordered, 100'000'000);
+    CHECK(matched.size() == boxes.size());
+    for (std::size_t i = 0; i < matched.size(); ++i) {
+        CHECK(matched[i].track_id == initial[i].track_id);
+        CHECK(matched[i].class_id == boxes[i].class_id);
+        CHECK(matched[i].hits == 2 && matched[i].age == 3);
+        CHECK(matched[i].x1 == boxes[i].x1 + 2 && matched[i].x2 == boxes[i].x2 + 2);
+    }
+}
 
 void mapping() {
     FrameTransform tf{100, 50, 200, 200, 0, 50, 2};
@@ -278,6 +310,7 @@ void queues() {
 }  // namespace
 
 int main() {
+    dense_assignment();
     mapping();
     authorization();
     coasting();

@@ -1,9 +1,13 @@
 #include "control/servo_bench.hpp"
 #include "eis/eis_stabilizer.hpp"
 #include "focus/af_controller.hpp"
+#include "inference/yolo_pose_postprocess.hpp"
 #include "interaction/gesture_record.hpp"
 #include "quality/focus_bench.hpp"
+#include "quality/sharpness.hpp"
 #include "stabilization/horizon_estimator.hpp"
+#include "tracking/appearance_reid.hpp"
+#include "tracking/byte_tracker.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,10 +17,12 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <locale>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -24,16 +30,17 @@ namespace {
 namespace fs = std::filesystem;
 using namespace pocket;
 constexpr auto usage = "Usage: pocket_p_bench --out <DIR> [--p4-step] [--p4-ab] [--p6-horizon]"
-                       " [--p7-focus] [--p8-af] [--p8-eis] [--p8-gesture] [--all]\n";
+                       " [--p7-focus] [--p8-af] [--p8-eis] [--p8-gesture] [--perf-modules] [--all]\n";
 
 struct Options {
     fs::path out;
     bool step{}, ab{}, horizon{}, focus{};
     bool p8_af{}, p8_eis{}, p8_gesture{};
+    bool perf_modules{};
 
     bool extensions_selected() const { return p8_af || p8_eis || p8_gesture; }
     void select_all() {
-        step = ab = horizon = focus = p8_af = p8_eis = p8_gesture = true;
+        step = ab = horizon = focus = p8_af = p8_eis = p8_gesture = perf_modules = true;
     }
 };
 
@@ -60,6 +67,8 @@ Options parse_options(int argc, char** argv) {
             options.p8_eis = true;
         } else if (arg == "--p8-gesture") {
             options.p8_gesture = true;
+        } else if (arg == "--perf-modules") {
+            options.perf_modules = true;
         } else if (arg == "--all") {
             options.select_all();
         } else {
@@ -67,7 +76,8 @@ Options parse_options(int argc, char** argv) {
         }
     }
     if (options.out.empty()) throw std::invalid_argument("--out is required");
-    if (!(options.step || options.ab || options.horizon || options.focus || options.extensions_selected()))
+    if (!(options.step || options.ab || options.horizon || options.focus || options.extensions_selected() ||
+          options.perf_modules))
         options.select_all();
     return options;
 }
@@ -204,6 +214,192 @@ void write_report(const fs::path& path, const std::string& contents) {
     file.close();
 }
 
+constexpr int perf_width = 640;
+constexpr int perf_height = 360;
+constexpr int perf_y_bytes = perf_width * perf_height;
+constexpr std::size_t perf_iterations = 64, perf_warmup = 8;
+
+struct PerfResult {
+    double p50_us, p95_us, max_us;
+    bool passed;
+};
+
+template <class Workload>
+PerfResult measure(Workload run) {
+    using Clock = std::chrono::steady_clock;
+    bool passed = true;
+    for (std::size_t i = 0; i < perf_warmup; ++i) passed = run() && passed;
+    std::array<double, perf_iterations> durations{};
+    for (auto& duration : durations) {
+        const auto start = Clock::now();
+        passed = run() && passed;
+        duration = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+    }
+    std::sort(durations.begin(), durations.end());
+    return {durations[(50 * durations.size() + 99) / 100 - 1],
+            durations[(95 * durations.size() + 99) / 100 - 1], durations.back(), passed};
+}
+
+PerfResult perf_pose() {
+    using namespace inference;
+    using Status = YoloPoseResult::Status;
+    std::array<std::vector<float>, 9> data;
+    std::array<YoloTensorView, 9> views{};
+    for (std::size_t i = 0; i < data.size(); ++i) {
+        const auto& shape = yolo_pose_output_shapes[i];
+        data[i].resize(shape[1] * shape[2] * shape[3], i % 3 == 0 ? -12.0f : 0.0f);
+        views[i] = {data[i].data(), data[i].size(), shape};
+    }
+    data[0][25 * 80 + 15] = 3.0f;
+    data[0][40 * 80 + 40] = 2.0f;
+    data[0][55 * 80 + 65] = 1.0f;
+    YoloPosePostProcess decoder;
+    std::vector<PoseDetection> detections;
+    detections.reserve(3);
+    auto result = measure([&] {
+        return decoder.decode_into(views, detections) == Status::ok && detections.size() == 3;
+    });
+    data[6].back() = std::numeric_limits<float>::quiet_NaN();
+    const auto status = decoder.decode_into(views, detections);
+    result.passed = result.passed && status == Status::nonfinite_tensor && detections.empty();
+    return result;
+}
+
+std::vector<std::uint8_t> perf_image(std::size_t bytes) {
+    std::vector<std::uint8_t> pixels(bytes);
+    std::uint32_t state = 123;
+    for (auto& pixel : pixels) {
+        state = 1664525u * state + 1013904223u;
+        pixel = static_cast<std::uint8_t>(state >> 24);
+    }
+    return pixels;
+}
+
+void shift_luma(const std::vector<std::uint8_t>& source, std::vector<std::uint8_t>& shifted,
+                int w, int h, int dx, int dy) {
+    for (int y = dy; y < h; ++y)
+        std::copy_n(source.data() + (y - dy) * w, w - dx, shifted.data() + y * w + dx);
+}
+
+PerfResult perf_eis(const std::vector<std::uint8_t>& frame) {
+    constexpr quality::Rect exclude{280, 32, 80, 96};
+    constexpr int shift_x = 3, shift_y = 2;
+    eis::EisStabilizer stabilizer({0.075, 0.15, 12});
+    auto shifted = frame;
+    auto resized = frame;
+    shift_luma(frame, shifted, perf_width, perf_height, shift_x, shift_y);
+    for (int y = exclude.y; y < exclude.y + exclude.h; ++y)
+        std::fill_n(shifted.data() + y * perf_width + exclude.x, exclude.w, 0);
+    auto result = measure([&] {
+        const auto motion = stabilizer.estimate_background_shift(frame.data(), shifted.data(),
+                                                                 perf_width, perf_height, perf_width, exclude);
+        const auto crop = stabilizer.update(motion, perf_width, perf_height);
+        const bool resized_ok = stabilizer.crop_and_resize_nv12(shifted.data(), perf_width, perf_height,
+                                                               crop, resized.data());
+        return resized_ok && motion.valid && motion.dx_px == shift_x && motion.dy_px == shift_y &&
+            crop.black_border_pixels == 0;
+    });
+    // This shift places the rightmost and bottommost patches flush with the plane edges.
+    constexpr int edge = 24;
+    const auto edge_prev = perf_image(edge * edge);
+    std::vector<std::uint8_t> edge_curr(edge * edge);
+    shift_luma(edge_prev, edge_curr, edge, edge, 1, 1);
+    const auto motion = stabilizer.estimate_background_shift(edge_prev.data(), edge_curr.data(), edge, edge, edge);
+    result.passed = result.passed && motion.valid && motion.dx_px == 1 && motion.dy_px == 1;
+    return result;
+}
+
+PerfResult perf_tracking() {
+    tracking::ByteTracker tracker;
+    std::array<tracking::Detection, 12> expected{};
+    std::vector<tracking::Detection> detections;
+    detections.reserve(expected.size());
+    int tick = 0;
+    return measure([&] {
+        const int turn = tick % 48;
+        const int phase = std::min(turn, 48 - turn);
+        const bool drop = tick % 24 == 12;
+        expected[0] = {78.0f + 3 * phase, 52, 116.0f + 3 * phase, 100, 0.9f, 0};
+        expected[1] = {159.0f - 3 * phase, 64, 197.0f - 3 * phase, 112, 0.9f, 0};
+        for (std::size_t i = 2; i < expected.size(); ++i) {
+            const float x = 36.0f + 112 * ((i - 2) % 5) + phase;
+            const float y = 130.0f + 90 * ((i - 2) / 5);
+            expected[i] = {x, y, x + 38, y + 48, 0.9f, 0};
+        }
+        detections.assign(expected.begin(), expected.begin() + expected.size() - (drop ? 1 : 0));
+        if (tick % 2 != 0) std::reverse(detections.begin(), detections.end());
+        const auto tracks = tracker.update(detections, static_cast<std::uint64_t>(++tick) * 33'333'333);
+        if (tracks.size() != detections.size()) return false;
+        for (std::size_t i = 0; i < tracks.size(); ++i) {
+            const auto& track = tracks[i];
+            const auto& box = expected[i];
+            if (track.track_id != i + 1 || track.x1 != box.x1 || track.y1 != box.y1 ||
+                track.x2 != box.x2 || track.y2 != box.y2 || !std::isfinite(track.score)) return false;
+        }
+        return true;
+    });
+}
+
+PerfResult perf_appearance() {
+    std::vector<std::uint8_t> frame(perf_y_bytes * 3 / 2);
+    constexpr tracking::Detection box{24, 48, 124, 300, 0.9f, 0};
+    std::vector<tracking::TrackedObject> tracks;
+    for (int i = 0; i < 4; ++i) {
+        const int left = i * 160;
+        const float offset = static_cast<float>(left);
+        tracks.push_back({static_cast<std::uint64_t>(i + 1), 0, 0.9f, box.x1 + offset, box.y1,
+                          box.x2 + offset, box.y2, 1, 1});
+        for (int y = 0; y < perf_height * 3 / 2; ++y)
+            std::fill_n(frame.data() + y * perf_width + left, 160, static_cast<std::uint8_t>(32 + 48 * i));
+    }
+    tracking::AppearanceFeature reference{};
+    const bool ready = tracking::extract_nv12_appearance(frame.data(), perf_width, perf_height, box, reference);
+    tracking::ReIdConfig config;
+    config.max_center_shift_ratio = 1.0f;
+    tracking::ReIdMatcher matcher(config);
+    matcher.observe(frame.data(), perf_width, perf_height, box);
+    return measure([&] {
+        tracking::AppearanceFeature feature{};
+        const bool extracted = tracking::extract_nv12_appearance(frame.data(), perf_width, perf_height, box, feature);
+        const auto id = matcher.match(frame.data(), perf_width, perf_height, tracks);
+        const float similarity = tracking::bhattacharyya_similarity(reference, feature);
+        return ready && extracted && id == tracks.front().track_id && similarity >= 0.9999f && similarity <= 1.0f;
+    });
+}
+
+bool report_perf_modules(std::ostream& summary, const fs::path& out) {
+    const auto frame = perf_image(perf_y_bytes * 3 / 2);
+    const auto sharpness = measure([&] {
+        const auto full = quality::SharpnessEvaluator::evaluate_y_plane(
+            frame.data(), perf_width, perf_height, perf_width, {0, 0, perf_width, perf_height});
+        const auto portrait = quality::SharpnessEvaluator::evaluate_y_plane(
+            frame.data(), perf_width, perf_height, perf_width, {234, 45, 172, 270});
+        return full.label == quality::SharpnessLabel::Sharp && portrait.label == quality::SharpnessLabel::Sharp;
+    });
+    const std::array<std::pair<const char*, PerfResult>, 5> modules{{
+        {"yolo_pose_postprocess", perf_pose()},
+        {"eis_estimate_and_resize", perf_eis(frame)},
+        {"byte_tracker_update", perf_tracking()},
+        {"appearance_reid", perf_appearance()},
+        {"sharpness_y_plane", sharpness},
+    }};
+    std::ostringstream json;
+    json.imbue(std::locale::classic());
+    json << std::boolalpha << "{\n";
+    bool passed = true;
+    for (const auto& [name, result] : modules) {
+        json << "    \"" << name << "\": {\"iterations\": " << perf_iterations
+             << ", \"p50_us\": " << result.p50_us << ", \"p95_us\": " << result.p95_us
+             << ", \"max_us\": " << result.max_us << ", \"passed\": " << result.passed << "},\n";
+        passed = result.passed && passed;
+    }
+    json << "    \"passed\": " << passed << "\n  }";
+    const auto contents = json.str();
+    write_report(out / "perf_modules.json", contents + '\n');
+    summary << "  \"perf_modules\": " << contents << ",\n";
+    return passed;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -222,6 +418,7 @@ int main(int argc, char** argv) {
         if (options.ab) passed = report_composition(json, options.out) && passed;
         if (options.horizon) passed = report_horizon(json, options.out) && passed;
         if (options.focus) passed = report_focus(json, options.out) && passed;
+        if (options.perf_modules) passed = report_perf_modules(json, options.out) && passed;
         if (options.extensions_selected()) {
             std::ostringstream p8;
             p8.imbue(std::locale::classic());

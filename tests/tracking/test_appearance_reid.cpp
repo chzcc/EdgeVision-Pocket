@@ -1,5 +1,7 @@
 #include "tracking/appearance_reid.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 
@@ -7,7 +9,47 @@ using namespace pocket::tracking;
 
 #define CHECK(expr) do { if (!(expr)) { std::cerr << __LINE__ << ": " #expr "\n"; std::abort(); } } while (false)
 
+void binning_and_similarity() {
+    constexpr int width = 16, height = 16;
+    constexpr Detection box{0, 0, width, height, 0.9f, 0};
+    std::vector<std::uint8_t> frame(width * height * 3 / 2);
+    for (int value = 0; value < 256; ++value) {
+        std::fill(frame.begin(), frame.end(), static_cast<std::uint8_t>(value));
+        AppearanceFeature expected{}, actual{};
+        expected[value * 16 / 256] = 0.25f;
+        expected[16 + value * 24 / 256] = 0.375f;
+        expected[40 + value * 24 / 256] = 0.375f;
+        CHECK(extract_nv12_appearance(frame.data(), width, height, box, actual));
+        CHECK(actual == expected);
+    }
+    AppearanceFeature a{}, b{};
+    a[0] = b[1] = 1.0f;
+    CHECK(bhattacharyya_similarity(a, b) == 0.0f);
+    CHECK(bhattacharyya_similarity(a, a) == 1.0f);
+    float scalar = 0.0f;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        a[i] = static_cast<float>(i) / 2016.0f;
+        b[i] = static_cast<float>(a.size() - 1 - i) / 2016.0f;
+        scalar += std::sqrt(a[i] * b[i]);
+    }
+    const auto similarity = bhattacharyya_similarity(a, b);
+    CHECK(similarity >= 0.0f && similarity <= 1.0f);
+    CHECK(std::abs(similarity - scalar) < 1e-6f);
+    // Exact scalar parity on boundary distributions flagged in F6 audit.
+    AppearanceFeature h1{}, h2{};
+    h1[1] = static_cast<float>(153) / 1275.0f * 0.25f;
+    h1[2] = static_cast<float>(1122) / 1275.0f * 0.25f;
+    h2[1] = static_cast<float>(153) / 1275.0f * 0.25f;
+    h2[3] = static_cast<float>(1122) / 1275.0f * 0.25f;
+    h1[16] = h2[16] = 0.375f;
+    h1[40] = h2[40] = 0.375f;
+    float expected_sum = 0.0f;
+    for (std::size_t i = 0; i < h1.size(); ++i) expected_sum += std::sqrt(h1[i] * h2[i]);
+    CHECK(bhattacharyya_similarity(h1, h2) == std::min(expected_sum, 1.0f));
+}
+
 int main() {
+    binning_and_similarity();
     constexpr int width = 64, height = 64;
     constexpr Detection box{8, 8, 32, 52, 0.9f, 0};
     constexpr TrackedObject candidate{2, 0, 0.9f, 8, 8, 32, 52, 1, 1};
