@@ -11,19 +11,75 @@
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstdio>
+#include <cstring>
+#include <exception>
 #include <fcntl.h>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace pocket::record {
 namespace {
 using Clock = std::chrono::steady_clock;
 using File = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
 constexpr std::size_t luma_bytes = record_width * record_height;
+
+#if defined(POCKET_HAS_X5_SDK)
+constexpr std::size_t packet_capacity = (record_bytes + 1023) & ~std::size_t{1023};
+
+struct Packet {
+    std::vector<std::uint8_t> data = std::vector<std::uint8_t>(packet_capacity);
+    std::size_t bytes = 0;
+    std::uint32_t frame_id = 0;
+    std::uint64_t capture_ns = 0, pts_us = 0;
+};
+
+class PacketQueue {
+public:
+    Packet* reserve() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        ready_.wait(lock, [this] { return depth_ < packets_.size() || finished_; });
+        return finished_ ? nullptr : &packets_[(head_ + depth_) % packets_.size()];
+    }
+
+    void commit() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++depth_;
+        ready_.notify_all();
+    }
+
+    const Packet* front() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        ready_.wait(lock, [this] { return depth_ || finished_; });
+        return depth_ ? &packets_[head_] : nullptr;
+    }
+
+    void release() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        head_ = (head_ + 1) % packets_.size();
+        --depth_;
+        ready_.notify_all();
+    }
+
+    void finish() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        finished_ = true;
+        ready_.notify_all();
+    }
+
+private:
+    std::array<Packet, 4> packets_{};
+    std::mutex mutex_;
+    std::condition_variable ready_;
+    std::size_t head_ = 0, depth_ = 0;
+    bool finished_ = false;
+};
+#endif
 
 #ifndef POCKET_TEST_VPU_ENCODER
 constexpr int codec_timeout_ms = 1000;
@@ -48,7 +104,7 @@ public:
         p.width = record_width;
         p.height = record_height;
         p.pix_fmt = MC_PIXEL_FORMAT_NV12;
-        p.bitstream_buf_size = (record_bytes + 1023) & ~std::size_t{1023};
+        p.bitstream_buf_size = packet_capacity;
         p.frame_buf_count = 5;
         p.bitstream_buf_count = 8;
         p.gop_params.gop_preset_idx = 1;  // X5 supports this low-delay IP GOP.
@@ -70,7 +126,7 @@ public:
         started_ = true;
     }
 
-    std::size_t write(const Frame& frame, std::uint64_t pts_us, std::FILE* video,
+    std::size_t encode(const Frame& frame, std::uint64_t pts_us, Packet& packet,
                       std::mutex& config_mutex, const quality::ColorConfig& config) {
         quality::ColorConfig snapshot;
         {
@@ -109,8 +165,9 @@ public:
                                                                         codec_timeout_ms));
         const auto& stream = output.vstream_buf;
         const auto size = stream.size;
-        const bool valid = stream.vir_ptr && size > 0 && stream.pts == pts_us;
-        const bool wrote = valid && std::fwrite(stream.vir_ptr, 1, size, video) == size;
+        const bool valid = stream.vir_ptr && size > 0 &&
+            static_cast<std::size_t>(size) <= packet.data.size() && stream.pts == pts_us;
+        if (valid) std::memcpy(packet.data.data(), stream.vir_ptr, size);
         const auto actual_pts = stream.pts;
         check_codec("VPU return output", hb_mm_mc_queue_output_buffer(&context_, &output, codec_timeout_ms));
         if (!valid) {
@@ -118,7 +175,6 @@ public:
                                      " pts=" + std::to_string(actual_pts) +
                                      " expected pts=" + std::to_string(pts_us));
         }
-        if (!wrote) throw std::runtime_error("write H.264 failed");
         return size;
     }
 
@@ -217,7 +273,8 @@ struct VpuRecorder::Session {
     VpuStatusSnapshot status() const {
         std::lock_guard<std::mutex> lock(status_mutex);
         const auto counters = queue.live_stats();
-        return {state, encoded, counters.dropped, encoded_pts_us, counters.depth, status_error};
+        return {state, encoded, counters.dropped, encoded_pts_us, counters.depth, status_error,
+                queue.oldest_pts_ns()};
     }
 
     void fail(const char* error) {
@@ -250,11 +307,81 @@ struct VpuRecorder::Session {
         return false;
     }
 
+    void write_pts(std::FILE* file, std::uint32_t frame_id, std::uint64_t capture_ns,
+                   std::uint64_t pts_us, std::size_t bytes) {
+        if (std::fprintf(file, "%" PRIu32 ",%" PRIu64 ",%" PRIu64 ",%zu\n",
+                         frame_id, capture_ns, pts_us, bytes) < 0) {
+            throw std::runtime_error("write VPU PTS audit failed");
+        }
+        ++stats.encoded;
+        stats.bytes += bytes;
+        std::lock_guard<std::mutex> lock(status_mutex);
+        encoded_pts_us = pts_us;
+        encoded = stats.encoded;
+    }
+
+    bool ready_to_write() {
+        if (options.slow_disk_ms) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(options.slow_disk_ms));
+        }
+        return stats.encoded == 0 || stats.encoded % 30 != 0 || space_available();
+    }
+
+#if defined(POCKET_HAS_X5_SDK)
+    void write_async(Encoder& encoder, std::FILE* video, std::FILE* pts) {
+        PacketQueue packets;
+        std::exception_ptr writer_error;
+        std::thread writer([&] {
+            try {
+                while (const auto* packet = packets.front()) {
+                    if (!ready_to_write()) break;
+                    if (std::fwrite(packet->data.data(), 1, packet->bytes, video) != packet->bytes)
+                        throw std::runtime_error("write H.264 failed");
+                    write_pts(pts, packet->frame_id, packet->capture_ns, packet->pts_us, packet->bytes);
+                    packets.release();
+                }
+            } catch (...) {
+                writer_error = std::current_exception();
+                accepting.store(false);
+                queue.abort();
+            }
+            packets.finish();
+        });
+        try {
+            std::uint64_t first_ns = 0, last_pts_us = 0;
+            bool has_pts = false;
+            while (const auto frame = queue.take()) {
+                auto* packet = packets.reserve();
+                if (!packet) break;
+                if (frame->nv12.size() != record_bytes) throw std::runtime_error("invalid 1080p NV12 size");
+                if (!has_pts) first_ns = frame->pts_ns;
+                const auto pts_us = (frame->pts_ns - first_ns) / 1000;
+                if (has_pts && pts_us <= last_pts_us) throw std::runtime_error("VPU PTS regressed");
+                packet->bytes = encoder.encode(*frame, pts_us, *packet, owner.color_mutex_, owner.color_config_);
+                packet->frame_id = frame->id;
+                packet->capture_ns = frame->pts_ns;
+                packet->pts_us = pts_us;
+                last_pts_us = pts_us;
+                has_pts = true;
+                packets.commit();
+            }
+        } catch (...) {
+            packets.finish();
+            writer.join();
+            throw;
+        }
+        packets.finish();
+        writer.join();
+        if (writer_error) std::rethrow_exception(writer_error);
+    }
+#endif
+
     void run() {
         const std::filesystem::path video_final(stem.string() + ".h264");
         const std::filesystem::path pts_final(stem.string() + ".pts.csv");
         const std::filesystem::path video_part(stem.string() + ".h264.part");
         const std::filesystem::path pts_part(stem.string() + ".pts.csv.part");
+        bool pts_published = false;
         try {
             if (!space_available()) return;
             File video(std::fopen(video_part.c_str(), "wbx"), &std::fclose);
@@ -274,37 +401,29 @@ struct VpuRecorder::Session {
                 std::lock_guard<std::mutex> lock(status_mutex);
                 if (state == VpuState::Starting) state = VpuState::Recording;
             }
+#if defined(POCKET_HAS_X5_SDK)
+            write_async(encoder, video.get(), pts.get());
+#else
             std::uint64_t first_ns = 0;
             std::uint64_t last_pts_us = 0;
             while (const auto frame = queue.take()) {
-                if (options.slow_disk_ms) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(options.slow_disk_ms));
-                }
-                if (!space_available()) break;
+                if (!ready_to_write()) break;
                 if (frame->nv12.size() != record_bytes) throw std::runtime_error("invalid 1080p NV12 size");
                 if (!stats.encoded) first_ns = frame->pts_ns;
                 const auto pts_us = (frame->pts_ns - first_ns) / 1000;
                 if (stats.encoded && pts_us <= last_pts_us) throw std::runtime_error("VPU PTS regressed");
                 const auto bytes = encoder.write(*frame, pts_us, video.get(), owner.color_mutex_,
                                                  owner.color_config_);
-                if (std::fprintf(pts.get(), "%" PRIu32 ",%" PRIu64 ",%" PRIu64 ",%zu\n",
-                                 frame->id, frame->pts_ns, pts_us, bytes) < 0) {
-                    throw std::runtime_error("write VPU PTS audit failed");
-                }
+                write_pts(pts.get(), frame->id, frame->pts_ns, pts_us, bytes);
                 last_pts_us = pts_us;
-                ++stats.encoded;
-                stats.bytes += bytes;
-                {
-                    std::lock_guard<std::mutex> lock(status_mutex);
-                    encoded_pts_us = pts_us;
-                    encoded = stats.encoded;
-                }
             }
+#endif
             check_codec("VPU shutdown", encoder.close());
             close_output(video);
             close_output(pts);
-            std::filesystem::rename(video_part, video_final);
             std::filesystem::rename(pts_part, pts_final);
+            pts_published = true;
+            std::filesystem::rename(video_part, video_final);
             {
                 std::lock_guard<std::mutex> lock(status_mutex);
                 if (state != VpuState::Failed) state = VpuState::Stopped;
@@ -315,6 +434,7 @@ struct VpuRecorder::Session {
             std::error_code ec;
             std::filesystem::remove(video_part, ec);
             std::filesystem::remove(pts_part, ec);
+            if (pts_published) std::filesystem::remove(pts_final, ec);
             stats.error = error.what();
             std::fprintf(stderr, "%s\n", error.what());
         }

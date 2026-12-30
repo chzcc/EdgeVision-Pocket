@@ -1,4 +1,5 @@
 #include "quality/isp_3a.hpp"
+#include "quality/frame_analysis_cache.hpp"
 
 #include <algorithm>
 #include <array>
@@ -6,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 
 namespace pocket::quality {
 namespace {
@@ -53,7 +55,7 @@ void Isp3AEngine::reset() {
     r_gain_ = 1.0f;
     b_gain_ = 1.0f;
     previous_ns_.reset();
-    previous_luma_p50_.reset();
+    previous_scene_luma_.reset();
     cast_ = Cast::Neutral;
     moving_ = false;
 }
@@ -89,6 +91,14 @@ Isp3AMetrics Isp3AEngine::analyze(const std::uint8_t* nv12, int width, int heigh
 Isp3AMetrics Isp3AEngine::analyze_timed(const std::uint8_t* nv12, int width, int height, int stride,
                                        std::uint64_t now_ns, std::optional<Rect> face_roi,
                                        float motion_px_s, ColorSpec spec, bool face_priority) {
+    return analyze_with_hw_hist(nv12, width, height, stride, face_roi, motion_px_s, spec,
+                                nullptr, face_priority, now_ns);
+}
+
+Isp3AMetrics Isp3AEngine::analyze_with_hw_hist(
+    const std::uint8_t* nv12, int width, int height, int stride, std::optional<Rect> face_roi,
+    float motion_px_s, ColorSpec spec, const std::array<std::uint32_t, 256>* hw_hist,
+    bool face_priority, std::uint64_t now_ns, const FrameAnalysisCache* cache) {
     Isp3AMetrics metrics;
     if (!nv12 || width < 2 || height < 2 || stride < width ||
         static_cast<std::uint64_t>(width) * height > std::numeric_limits<std::uint32_t>::max() ||
@@ -114,9 +124,10 @@ Isp3AMetrics Isp3AEngine::analyze_timed(const std::uint8_t* nv12, int width, int
     const float chroma_scale = limited ? 255.0f / 224.0f : 1.0f;
     const auto* uv_plane = nv12 + static_cast<std::ptrdiff_t>(stride) * height;
     std::array<std::uint32_t, 225> grid_counts{};
+    const auto hw_samples = hw_hist
+        ? std::accumulate(hw_hist->begin(), hw_hist->end(), std::uint64_t{0}) : 0;
+    if (hw_samples) metrics.histogram = *hw_hist;
     std::uint32_t samples = 0;
-    std::uint32_t highlights = 0;
-    std::uint32_t shadows = 0;
     std::uint32_t face_samples = 0;
     double y_sum = 0;
     double face_sum = 0;
@@ -132,13 +143,11 @@ Isp3AMetrics Isp3AEngine::analyze_timed(const std::uint8_t* nv12, int width, int
             const int code = row[x];
             const float level = y_luma_lut[code];
             const auto grid = static_cast<std::size_t>(grid_base + x_grid_[x]);
-            ++metrics.histogram[code];
+            if (!hw_samples) ++metrics.histogram[code];
             ++grid_counts[grid];
             metrics.grid_luma[grid] += level;
             ++samples;
             y_sum += level;
-            highlights += level >= 0.98f;
-            shadows += level <= 0.02f;
             if (in_face_row && x >= face.x && x < face.x + face.w) {
                 face_sum += level;
                 ++face_samples;
@@ -159,9 +168,10 @@ Isp3AMetrics Isp3AEngine::analyze_timed(const std::uint8_t* nv12, int width, int
     for (std::size_t i = 0; i < grid_counts.size(); ++i) {
         if (grid_counts[i]) metrics.grid_luma[i] /= grid_counts[i];
     }
+    const auto hist_samples = hw_samples ? hw_samples : samples;
     const auto percentile = [&](std::uint64_t percent) {
-        const auto rank = (percent * samples + 99) / 100;
-        std::uint32_t count = 0;
+        const auto rank = (percent * hist_samples + 99) / 100;
+        std::uint64_t count = 0;
         for (int code = 0; code < 256; ++code) {
             count += metrics.histogram[code];
             if (count >= rank) return y_luma_lut[code];
@@ -170,8 +180,11 @@ Isp3AMetrics Isp3AEngine::analyze_timed(const std::uint8_t* nv12, int width, int
     };
     metrics.luma_p10 = percentile(10);
     metrics.luma_p50 = percentile(50);
-    const bool scene_cut = previous_luma_p50_ && std::abs(metrics.luma_p50 - *previous_luma_p50_) > 0.25f;
-    previous_luma_p50_ = metrics.luma_p50;
+    const float scene_luma = cache && !hw_samples
+        ? (limited ? std::clamp((cache->mean_luma() - 16) / 219, 0.0f, 1.0f) : cache->mean_luma() / 255)
+        : metrics.luma_p50;
+    const bool scene_cut = previous_scene_luma_ && std::abs(scene_luma - *previous_scene_luma_) > 0.25f;
+    previous_scene_luma_ = scene_luma;
     if (scene_cut) {
         ev_bias_ = 0;
         r_gain_ = b_gain_ = 1;
@@ -179,8 +192,13 @@ Isp3AMetrics Isp3AEngine::analyze_timed(const std::uint8_t* nv12, int width, int
         moving_ = false;
     }
     metrics.luma_p90 = percentile(90);
-    metrics.highlight_clip_pct = 100.0f * highlights / samples;
-    metrics.shadow_clip_pct = 100.0f * shadows / samples;
+    std::uint64_t highlights = 0, shadows = 0;
+    for (std::size_t code = 0; code < metrics.histogram.size(); ++code) {
+        if (y_luma_lut[code] >= 0.98f) highlights += metrics.histogram[code];
+        if (y_luma_lut[code] <= 0.02f) shadows += metrics.histogram[code];
+    }
+    metrics.highlight_clip_pct = 100.0f * highlights / hist_samples;
+    metrics.shadow_clip_pct = 100.0f * shadows / hist_samples;
     metrics.has_face_roi = face_samples > 0;
     if (metrics.has_face_roi) metrics.face_luma = static_cast<float>(face_sum / face_samples);
     const float weight = face_priority && metrics.has_face_roi ? config_.face_weight : 0.0f;

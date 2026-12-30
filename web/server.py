@@ -102,6 +102,7 @@ class Bridge:
         self.eof = False
         self.serial = 0
         self.pending = {}
+        self.motion_context = None
         self._init_jpeg_cache()
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
         self.reader = threading.Thread(target=self._read, name="studio-bridge")
@@ -128,6 +129,7 @@ class Bridge:
         self._jpeg_seq = 0
 
     def _read(self):
+        previous_motion_context = None
         try:
             with io.BufferedReader(self.process.stdout) as stdout:
                 for line in stdout:
@@ -144,6 +146,14 @@ class Bridge:
                         elif message.get("type") == "ack" and message.get("id") in self.pending:
                             self.pending[message["id"]] = message
                         self.condition.notify_all()
+                    if message.get("type") == "telemetry" and self.motion_context is not None:
+                        context = self.motion_context()
+                        if context != previous_motion_context:
+                            try:
+                                self.send("motion_context", context, reply=False)
+                                previous_motion_context = context
+                            except ControlError:
+                                pass
         finally:
             with self.condition:
                 self.observed = 0.0
@@ -414,6 +424,8 @@ class Studio:
                             bridge.send(command, {field: value if choices else int(value)}, reply=False)
                 previous = self.gimbal.snapshot()
                 controller = self._controller(port, bridge, previous["epoch"] + 1)
+                if bridge is not None:
+                    bridge.motion_context = controller.media_motion_context
                 controller.set_follow_profile(previous["follow_profile"])
                 if self.start_worker and not self.no_gimbal:
                     controller.start()

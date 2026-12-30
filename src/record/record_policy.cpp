@@ -46,6 +46,7 @@ bool BoundedRecordQueue::offer(FramePtr frame) {
         }
         slots_[(head_ + depth_) % slots_.size()] = std::move(frame);
         ++depth_;
+        oldest_pts_ns_.store(slots_[head_]->pts_ns, std::memory_order_relaxed);
         live_depth_.store(depth_, std::memory_order_relaxed);
         stats_.max_depth = std::max(stats_.max_depth, depth_);
     }
@@ -60,6 +61,7 @@ FramePtr BoundedRecordQueue::take() {
     auto result = std::move(slots_[head_]);
     head_ = (head_ + 1) % slots_.size();
     --depth_;
+    oldest_pts_ns_.store(depth_ ? slots_[head_]->pts_ns : 0, std::memory_order_relaxed);
     live_depth_.store(depth_, std::memory_order_relaxed);
     return result;
 }
@@ -80,6 +82,7 @@ void BoundedRecordQueue::abort() {
         stats_.dropped_stopped += depth_;
         dropped_.fetch_add(depth_, std::memory_order_relaxed);
         depth_ = 0;
+        oldest_pts_ns_.store(0, std::memory_order_relaxed);
         live_depth_.store(0, std::memory_order_relaxed);
         discarded.swap(slots_);
     }

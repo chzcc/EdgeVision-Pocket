@@ -278,6 +278,24 @@ void timed_advisor() {
     CHECK(analyze(23 * second, 63).ae_shutter_ms > 10);
 }
 
+void hardware_histogram() {
+    constexpr int width = 8, height = 8;
+    std::array<std::uint8_t, width * height * 3 / 2> frame{};
+    frame.fill(128);
+    const ColorSpec spec{ColorMatrix::Bt601, ColorRange::Full};
+    Isp3AEngine software, empty, hardware;
+    std::array<std::uint32_t, 256> histogram{};
+    const auto expected = software.analyze(frame.data(), width, height, width, {}, 0, spec);
+    const auto fallback = empty.analyze_with_hw_hist(frame.data(), width, height, width, {}, 0, spec, &histogram);
+    CHECK(fallback.histogram == expected.histogram && fallback.luma_p50 == expected.luma_p50);
+    histogram[0] = std::numeric_limits<std::uint32_t>::max();
+    histogram[255] = histogram[0];
+    const auto result = hardware.analyze_with_hw_hist(frame.data(), width, height, width, {}, 0, spec, &histogram);
+    CHECK(result.histogram == histogram && result.luma_p10 == 0 && result.luma_p50 == 0 && result.luma_p90 == 1);
+    CHECK(result.highlight_clip_pct == 50 && result.shadow_clip_pct == 50);
+    CHECK(result.grid_luma == expected.grid_luma && result.wb_neutral_samples == expected.wb_neutral_samples);
+}
+
 void iq() {
     // Sharma, Wu and Dalal (2005), supplementary CIEDE2000 test data.
     struct Pair { Lab reference, sample; double distance; };
@@ -362,6 +380,7 @@ int main() {
     matrix_profiles_and_coring();
     advisor();
     timed_advisor();
+    hardware_histogram();
     iq();
     controller();
 }

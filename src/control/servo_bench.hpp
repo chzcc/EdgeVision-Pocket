@@ -27,7 +27,15 @@ struct CompositionBenchTrial {
     int wrong_subject_switches{}, auto_restarts_after_revoke{};
 };
 
+struct PredictiveServoBench {
+    double baseline_rms_deg{};
+    double predictive_rms_deg{};
+    double preset_derivative_kick_dps{};
+    bool passed{};
+};
+
 std::array<StepBenchTrial, 20> run_p4b_step_bench(const std::string& csv_path = "");
 std::array<CompositionBenchTrial, 6> run_p4c_composition_ab(const std::string& csv_path = "");
+PredictiveServoBench run_predictive_servo_bench();
 
 }  // namespace pocket::control

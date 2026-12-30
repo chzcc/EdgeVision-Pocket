@@ -388,4 +388,63 @@ std::array<CompositionBenchTrial, 6> run_p4c_composition_ab(const std::string& c
     return results;
 }
 
+PredictiveServoBench run_predictive_servo_bench() {
+    const calibration::CameraModel model{{640, 360, 322, 322, 320, 180, {}, "predictive_bench"}, {1, -1}};
+    ServoConfig config;
+    config.expected_calibration_id = model.calibration_id();
+    config.inner_deadzone_deg = config.outer_deadzone_deg = 0;
+    config.k_ff = 0.85;
+    const auto target_px = [&](double angle_deg) {
+        return *model.project_normalized(std::tan(angle_deg * radians), 0);
+    };
+    const auto rms = [&](bool predictive) {
+        auto settings = config;
+        settings.enable_alpha_beta_prediction = predictive;
+        VisualServo servo(settings);
+        std::uint64_t stamp = 100 * ms;
+        double camera = 0, camera_rate = 0, energy = 0;
+        std::array<double, 2> delayed_camera{}, delayed_rate{};
+        constexpr int frames = 450, warmup = 60;
+        for (int i = 0; i < frames; ++i) {
+            const auto step_ns = (28 + 5 * (i % 3)) * ms;
+            const auto delay_ns = (i % 3 == 0 ? 71 : i % 3 == 1 ? 66 : 61) * ms;
+            const auto observed = stamp - delay_ns;
+            const auto slot = i % delayed_camera.size();
+            const double current_target = 12 * std::sin(stamp * 1e-9);
+            const double observed_target = 12 * std::sin(observed * 1e-9);
+            const auto output = servo.compute(model, target_px(observed_target - delayed_camera[slot]),
+                                               {320, 180}, observed, stamp, 0, 1,
+                                               GimbalRate{delayed_rate[slot], 0});
+            delayed_camera[slot] = camera;
+            delayed_rate[slot] = camera_rate;
+            if (i >= warmup) energy += (current_target - camera) * (current_target - camera);
+            camera_rate = output.rates.yaw * 0.1;
+            camera += camera_rate * step_ns * 1e-9;
+            stamp += step_ns;
+        }
+        return std::sqrt(energy / (frames - warmup));
+    };
+
+    PredictiveServoBench result;
+    result.baseline_rms_deg = rms(false);
+    result.predictive_rms_deg = rms(true);
+    config.enable_alpha_beta_prediction = true;
+    VisualServo fixed(config), switched(config);
+    bool active = true;
+    for (int i = 0; i < 60; ++i) {
+        const auto stamp = (100 + 33 * i) * ms;
+        const auto target = target_px(25 + i * 0.12);
+        const double reference_x = i < 20 ? 320.0 : i < 40 ? 640.0 / 3 : 1280.0 / 3;
+        const auto a = fixed.compute(model, target, {320, 180}, stamp, stamp + 50 * ms, 0, 1, GimbalRate{});
+        const auto b = switched.compute(model, target, {reference_x, 180}, stamp, stamp + 50 * ms,
+                                        0, 1, GimbalRate{});
+        active = active && a.status == ServoStatus::Active && b.status == ServoStatus::Active;
+        result.preset_derivative_kick_dps = std::max(result.preset_derivative_kick_dps,
+            std::abs(a.estimated_target_rate.yaw_deg_s - b.estimated_target_rate.yaw_deg_s));
+    }
+    result.passed = active && result.predictive_rms_deg < result.baseline_rms_deg &&
+        result.preset_derivative_kick_dps == 0;
+    return result;
+}
+
 }  // namespace pocket::control

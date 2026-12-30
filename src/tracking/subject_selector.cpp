@@ -54,6 +54,7 @@ void SubjectSelector::revoke(SubjectState state) {
     has_crossing_since_ = false;
     crossing_since_ns_ = 0;
     coasting_since_ns_.reset();
+    reacquired_ns_.reset();
     observation_.reset();
 }
 
@@ -143,6 +144,7 @@ UpdateResult SubjectSelector::update(std::uint64_t session_id, std::uint64_t epo
     }
     if (awaiting_reidentification()) {
         if (!coasting_since_ns_) coasting_since_ns_ = now_ns;
+        reacquired_ns_.reset();
         observation_.reset();
         last_obs_ns_ = obs_ns;
         return {UpdateStatus::Coasting, std::nullopt};
@@ -168,7 +170,16 @@ bool SubjectSelector::rebind_track(std::uint64_t session_id, std::uint64_t epoch
     if (!target || ambiguous(*target, tracks, config_)) return false;
     track_id_ = new_track_id;
     observe(*target, obs_ns);
+    if (config_.enable_reacquire_ramp) reacquired_ns_ = obs_ns;
     return true;
+}
+
+float SubjectSelector::reacquire_ramp_scale(std::uint64_t obs_ns) const {
+    if (!config_.enable_reacquire_ramp) return 1.0f;
+    if (!observation_) return 0.0f;
+    if (!reacquired_ns_) return 1.0f;
+    if (obs_ns <= *reacquired_ns_) return 0.0f;
+    return std::min(1.0f, (obs_ns - *reacquired_ns_) / 300'000'000.0f);
 }
 
 }  // namespace pocket::tracking

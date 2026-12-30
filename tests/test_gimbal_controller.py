@@ -5,7 +5,19 @@ import unittest
 from unittest.mock import Mock, patch
 
 from web.gimbal_controller import (FEEDBACK_NS, FOLLOW_BRIDGE_HOLD_NS, Feedback, crc16,
-                                   GimbalController, PERIOD_NS, PITCH_LIMIT, SerialPort, YAW_LIMIT, request_frame)
+                                   decode_feedback, GimbalController, PERIOD_NS, PITCH_LIMIT,
+                                   SerialPort, YAW_LIMIT, request_frame)
+
+
+class FeedbackDecodeTests(unittest.TestCase):
+    def test_camera_gyro_fields_use_protocol_order_and_deci_degrees_per_second(self):
+        header = b"\xb5\x9a\x26\x00\x19\x00"
+        body = header + struct.pack("<9h", -32, 27, 111, 200, -301, 9000, 600, 0, -800)
+        feedback = decode_feedback(body + crc16(body))
+        self.assertEqual((feedback.gyro_pitch_dps, feedback.gyro_roll_dps, feedback.gyro_yaw_dps),
+                         (-3.2, 2.7, 11.1))
+        self.assertEqual((feedback.cam_yaw, feedback.mtr_pitch, feedback.mtr_yaw), (90.0, 6.0, -8.0))
+        self.assertTrue(feedback.safe)
 
 
 class SimulatedXfPort:

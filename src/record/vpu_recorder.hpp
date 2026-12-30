@@ -41,6 +41,7 @@ struct VpuStatusSnapshot {
     std::uint64_t last_pts_us = 0;
     std::size_t queue_depth = 0;
     std::string error;
+    std::uint64_t oldest_pts_ns = 0;
 };
 
 class VpuRecorder {

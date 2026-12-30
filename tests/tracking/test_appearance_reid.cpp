@@ -80,4 +80,20 @@ int main() {
     distant.x2 += width;
     CHECK(!tuned.match(moderate.data(), width, height, {candidate, distant}));
     CHECK(!tuned.match(original.data(), width, height, {candidate, other}));
+
+    config.enable_long_term_gallery = true;
+    config.single_person_min_similarity = -1.0f;
+    config.gallery_ema_alpha = 1.0f;
+    ReIdMatcher anchored(config);
+    anchored.observe(original.data(), width, height, box);
+    anchored.observe(moderate.data(), width, height, box);
+    CHECK(anchored.match(original.data(), width, height, {candidate}) == candidate.track_id);
+    const std::vector<std::uint8_t> passerby(original.size(), 224);
+    anchored.set_frozen(true);
+    for (int i = 0; i < 100; ++i) anchored.observe(passerby.data(), width, height, box);
+    CHECK(anchored.match(original.data(), width, height, {candidate}) == candidate.track_id);
+    CHECK(!anchored.match(passerby.data(), width, height, {candidate}));
+    anchored.set_frozen(false);
+    anchored.observe(passerby.data(), width, height, box);
+    CHECK(anchored.match(passerby.data(), width, height, {candidate}) == candidate.track_id);
 }

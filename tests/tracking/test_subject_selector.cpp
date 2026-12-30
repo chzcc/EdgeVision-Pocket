@@ -28,6 +28,7 @@ int main() {
     SelectorConfig config;
     config.crossing_grace_ns = 500 * ms;
     config.loss_grace_ns = 4'000 * ms;
+    config.enable_reacquire_ramp = true;
     SubjectSelector selector(config);
     auto epoch = select(selector);
     const auto update = [&](std::uint64_t t, const std::vector<TrackedObject>& tracks) {
@@ -39,18 +40,27 @@ int main() {
         CHECK(selector.epoch() == epoch && selector.locked_track_id() == target.track_id);
     };
     CHECK(update(1, clear).observation);
+    CHECK(selector.reacquire_ramp_scale(ms) == 1.0f);
     coast(10, overlap);
     coast(310, overlap);
     CHECK(!selector.rebind_track(1, epoch, target.track_id, 310 * ms, 310 * ms, overlap));
+    CHECK(!selector.rebind_track(1, epoch, crossing.track_id, 310 * ms, 310 * ms, overlap));
     coast(311, clear);
     CHECK(selector.awaiting_reidentification());
     CHECK(selector.rebind_track(1, epoch, target.track_id, 311 * ms, 311 * ms, clear));
     CHECK(!selector.awaiting_reidentification());
+    CHECK(selector.reacquire_ramp_scale(311 * ms) == 0.0f);
+    constexpr float previous_rate = 0, unscaled_rate = 10;
+    const auto initial_rate = unscaled_rate * selector.reacquire_ramp_scale(344 * ms);
+    CHECK(initial_rate - previous_rate <= 0.70f * (unscaled_rate - previous_rate));
+    CHECK(selector.reacquire_ramp_scale(461 * ms) == 0.5f);
+    CHECK(selector.reacquire_ramp_scale(611 * ms) == 1.0f);
     const auto resumed = update(312, clear);
     CHECK(resumed.status == UpdateStatus::Ok && resumed.observation);
     CHECK(resumed.observation->epoch == epoch && resumed.observation->track_id == target.track_id);
 
     coast(400, overlap);
+    CHECK(selector.reacquire_ramp_scale(400 * ms) == 0.0f);
     coast(900, overlap);
     CHECK(!selector.rebind_track(1, epoch, target.track_id, 1'000 * ms, 1'000 * ms, clear));
     CHECK(update(1'000, clear).status == UpdateStatus::AmbiguousCrossing);

@@ -59,6 +59,9 @@ class Feedback:
     hw_err: int = 0
     upright: bool = True
     accepted: bool = True
+    gyro_pitch_dps: float = 0.0
+    gyro_yaw_dps: float = 0.0
+    gyro_roll_dps: float = 0.0
 
     @property
     def safe(self):
@@ -81,10 +84,13 @@ def decode_feedback(reply):
     if (len(reply) != 26 or reply[:3] != b"\xb5\x9a\x26"
             or crc16(reply[:-2]) != reply[-2:]):
         raise ValueError("invalid XF(A5) feedback")
-    _, _, _, cam_roll, cam_pitch, cam_yaw, mtr_pitch, _, mtr_yaw = struct.unpack_from("<9h", reply, 6)
+    rate_pitch, rate_roll, rate_yaw, cam_roll, cam_pitch, cam_yaw, mtr_pitch, _, mtr_yaw = (
+        struct.unpack_from("<9h", reply, 6))
+    # XF(A5) V1.0.4 note 27 uses deci-degrees/sec for rates.
     return Feedback(cam_roll / 100, cam_pitch / 100, cam_yaw / 100,
                     mtr_pitch / 100, mtr_yaw / 100, (reply[4] >> 1) & 7, reply[3],
-                    bool(reply[4] & 1), (reply[5] & 7) != 2)
+                    bool(reply[4] & 1), (reply[5] & 7) != 2,
+                    gyro_pitch_dps=rate_pitch / 10, gyro_yaw_dps=rate_yaw / 10, gyro_roll_dps=rate_roll / 10)
 
 
 class SerialPort:
@@ -859,6 +865,16 @@ class GimbalController:
                     self.soft_limit_pending = True
                     if not locked:
                         self.wake.set()
+
+    def media_motion_context(self):
+        with self.lock:
+            context = dict(epoch=self.epoch, hold=int(self.boundary_hold or self.soft_limit_pending), stamp_ns=0)
+            if (self.port is not None and self.state == "FOLLOW" and self.feedback is not None
+                    and self.feedback.safe and self.feedback_ns is not None
+                    and 0 <= self.clock() - self.feedback_ns <= FEEDBACK_NS):
+                context.update(stamp_ns=self.feedback_ns, yaw_dps=self.feedback.gyro_yaw_dps,
+                               pitch_dps=self.feedback.gyro_pitch_dps)
+            return context
 
     def snapshot(self):
         with self.lock:

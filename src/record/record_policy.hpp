@@ -44,6 +44,7 @@ public:
     bool check_space(std::uint64_t free_bytes, std::uint64_t min_free_mib);
     RecordStats stats() const;
     LiveStats live_stats() const;
+    std::uint64_t oldest_pts_ns() const { return oldest_pts_ns_.load(std::memory_order_relaxed); }
 
 private:
     mutable std::mutex mutex_;
@@ -58,6 +59,7 @@ private:
     std::atomic<std::uint64_t> busy_{0};
     std::atomic<std::uint64_t> dropped_{0};
     std::atomic<std::size_t> live_depth_{0};
+    std::atomic<std::uint64_t> oldest_pts_ns_{0};
 };
 
 // Owned and accessed by the observation producer.

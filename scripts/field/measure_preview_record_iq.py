@@ -1,6 +1,7 @@
-"""Measure CIEDE2000 consistency between a Studio JPEG and the first H.264 frame."""
+"""Measure CIEDE2000 consistency between a Studio JPEG and a corresponding H.264 frame."""
 
 import argparse
+import csv
 import http.client
 import json
 import math
@@ -25,6 +26,7 @@ STREAM_FIELDS = ("codec_name", "width", "height", "pix_fmt", "color_range", "col
                  "color_transfer", "color_primaries")
 PROFILES = ("standard", "flat", "cinema_warm", "portrait")
 HTTP_BODY_LIMIT = 16 * 1024 * 1024
+JPEG_PTS_TAG = b"EP-PTS\x00"
 
 
 def parse_grid(value):
@@ -94,15 +96,71 @@ def probe_recording(recording):
     return parse_ffprobe(result.stdout)
 
 
-def decode_rgb(source):
+def decode_rgb(source, frame_index=0):
+    filters = "scale=640:360:flags=area"
+    if frame_index:
+        filters = f"select=eq(n\\,{frame_index}),{filters}"
     result = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", str(source), "-vf", "scale=640:360:flags=area",
+        ["ffmpeg", "-v", "error", "-i", str(source), "-vf", filters,
          "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
         check=True, capture_output=True, timeout=30,
     )
     if len(result.stdout) != RGB_BYTES:
         raise ValueError(f"{source}: expected {RGB_BYTES} decoded RGB bytes, got {len(result.stdout)}")
     return result.stdout
+
+
+def jpeg_capture_timestamp(preview):
+    with preview.open("rb") as stream:
+        if stream.read(2) != b"\xff\xd8":
+            return None
+        while stream.read(1) == b"\xff":
+            marker = stream.read(1)
+            while marker == b"\xff":
+                marker = stream.read(1)
+            if not marker or marker in (b"\x00", b"\xd9", b"\xda"):
+                break
+            if marker == b"\x01" or b"\xd0" <= marker <= b"\xd7":
+                continue
+            length = stream.read(2)
+            if len(length) != 2:
+                break
+            size = int.from_bytes(length, "big") - 2
+            if size < 0:
+                break
+            if marker == b"\xef" and size == len(JPEG_PTS_TAG) + 8:
+                payload = stream.read(size)
+                if len(payload) == size and payload.startswith(JPEG_PTS_TAG):
+                    return int.from_bytes(payload[len(JPEG_PTS_TAG):], "big")
+            else:
+                stream.seek(size, os.SEEK_CUR)
+    return None
+
+
+def match_capture_timestamp(preview, recording):
+    stamp = jpeg_capture_timestamp(preview)
+    if stamp is None:
+        return 0, {}
+    metadata = {"capture_ts_ns": stamp}
+    try:
+        sidecar = iq_eval.checked_path(recording.with_suffix(".pts.csv"))
+    except FileNotFoundError:
+        return 0, metadata
+    best_index, best_delta = 0, None
+    with sidecar.open(newline="", encoding="utf-8") as stream:
+        for index, row in enumerate(csv.DictReader(stream)):
+            try:
+                capture = int(row["capture_mono_ns"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not 0 <= capture < 1 << 64:
+                continue
+            delta = capture - stamp
+            if best_delta is None or abs(delta) < abs(best_delta):
+                best_index, best_delta = index, delta
+    if best_delta is not None:
+        metadata.update(pts_delta_ms=best_delta / 1_000_000, sync_warning=abs(best_delta) > 150_000_000)
+    return best_index, metadata
 
 
 def measure(preview_rgb, recording_rgb, grid, limit):
@@ -137,7 +195,7 @@ def atomic_write(path, contents):
             pending.unlink(missing_ok=True)
 
 
-def write_reports(directory, preview, recording, profile, grid, metadata, result, patches):
+def write_reports(directory, preview, recording, profile, grid, metadata, result, patches, sync=None):
     directory = iq_eval.checked_path(local_path(directory), directory=True, create=True)
     inputs = {preview.absolute(), recording.absolute()}
     json_path = iq_eval.checked_path(directory / "PREVIEW_RECORD_IQ.json", optional_leaf=True)
@@ -145,7 +203,8 @@ def write_reports(directory, preview, recording, profile, grid, metadata, result
     if inputs.intersection((json_path, md_path)):
         raise ValueError("report path overlaps an input file")
     rows, cols = grid
-    report = {**result, "grid": f"{rows}x{cols}", "profile": profile, "preview_jpg": str(preview),
+    sync = sync or {}
+    report = {**result, **sync, "grid": f"{rows}x{cols}", "profile": profile, "preview_jpg": str(preview),
               "recording_h264": str(recording), "vui": metadata, "patches": patches}
     status = "PASS" if result["passed"] else "FAIL"
     lines = ["# Preview and recording color consistency", "", f"**{status}**", "",
@@ -157,6 +216,12 @@ def write_reports(directory, preview, recording, profile, grid, metadata, result
              f"- Mean neutral ΔC — {result['mean_delta_c']:.6f}",
              "", "## Recording stream metadata", ""]
     lines.extend(f"- {key} — {value if value is not None else 'missing'}" for key, value in metadata.items())
+    if sync:
+        lines.extend(["", "## Capture synchronization", "",
+                      f"- JPEG capture timestamp (capture_ts_ns) — {sync['capture_ts_ns']}"])
+        if "pts_delta_ms" in sync:
+            lines.append(f"- Recording minus JPEG capture (pts_delta_ms) — {sync['pts_delta_ms']:.3f} ms")
+            lines.append(f"- sync_warning — {str(sync['sync_warning']).lower()}")
     lines.extend(["", "## Interior patches", "", "| Row | Column | Preview RGB | Recording RGB | ΔE2000 |",
                   "| --- | --- | --- | --- | --- |"])
     for patch in patches:
@@ -308,8 +373,9 @@ def main(argv=None):
             preview = iq_eval.checked_path(local_path(args.preview_jpg))
             recording = iq_eval.checked_path(local_path(args.recording_h264))
         metadata = probe_recording(recording)
-        result, patches = measure(decode_rgb(preview), decode_rgb(recording), args.grid, limit)
-        write_reports(output, preview, recording, args.profile, args.grid, metadata, result, patches)
+        index, sync = match_capture_timestamp(preview, recording)
+        result, patches = measure(decode_rgb(preview), decode_rgb(recording, index), args.grid, limit)
+        write_reports(output, preview, recording, args.profile, args.grid, metadata, result, patches, sync)
         print(f"Preview vs. recording mean ΔE2000 {result['consistency_mean_de']:.6f} "
               f"({'PASS' if result['passed'] else 'FAIL'})")
         return 0 if result["passed"] else 1

@@ -24,12 +24,14 @@ struct ReIdConfig {
     float gallery_ema_alpha = 0.15f;
     bool rotate_180 = false;  // Packed image and box are both in upside-down sensor coordinates.
     float single_person_min_similarity = -1.0f;
+    bool enable_long_term_gallery = false;
 };
 
 class ReIdMatcher {
 public:
     explicit ReIdMatcher(ReIdConfig config = {}) : config_(config) {}
     void reset();
+    void set_frozen(bool frozen) { frozen_ = frozen; }
     void observe(const std::uint8_t* nv12, int width, int height, const Detection& box);
     void observe_strided(const std::uint8_t* nv12, int width, int height, int stride,
                          const Detection& box);
@@ -42,6 +44,8 @@ private:
     ReIdConfig config_;
     bool has_gallery_{false};
     AppearanceFeature gallery_{};
+    AppearanceFeature long_term_gallery_{};
+    bool frozen_{false};
     Detection last_box_{};
 };
 

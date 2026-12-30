@@ -29,7 +29,8 @@ struct Rx {
     std::uint8_t temp_ready{};
     std::uint8_t cmd_status{};
     std::uint8_t cmd_value{};
-    // Rate (pitch, roll, yaw), attitude (roll, pitch, yaw), joint (pitch, roll, yaw).
+    // Note 27: rate (pitch, roll, yaw) in 0.1 deg/s.
+    // Attitude (roll, pitch, yaw) and joint (pitch, roll, yaw) are in 0.01 deg.
     std::array<std::int16_t, 9> data{};
 };
 

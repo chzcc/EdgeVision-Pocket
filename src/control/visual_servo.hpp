@@ -33,6 +33,12 @@ struct ServoConfig {
     bool enable_jerk_limit{false};
     double max_accel_deg_s2{36.0};
     double max_jerk_deg_s3{360.0};
+    bool enable_alpha_beta_prediction{false};
+};
+
+struct GimbalRate {
+    double yaw_deg_s{};
+    double pitch_deg_s{};
 };
 
 struct ServoOutput {
@@ -40,6 +46,7 @@ struct ServoOutput {
     ServoStatus status{ServoStatus::HoldUncalibrated};
     double yaw_err_deg{};
     double pitch_err_deg{};
+    GimbalRate estimated_target_rate{};
 };
 
 class VisualServo {
@@ -54,6 +61,11 @@ public:
     ServoOutput compute(const calibration::CameraModel& model, calibration::Point2d target_px,
                         calibration::Point2d ref_px, std::uint64_t obs_ns, std::uint64_t now_ns,
                         double roll_rad = 0.0, float gain_scale = 1.0f);
+    ServoOutput compute(const calibration::CameraModel& model, calibration::Point2d target_px,
+                        calibration::Point2d ref_px, std::uint64_t obs_ns, std::uint64_t now_ns,
+                        double roll_rad, float gain_scale,
+                        std::optional<GimbalRate> measured_gimbal_rate_deg_s,
+                        float reacquire_ramp_scale = 1.0f);
 
 private:
     ServoOutput hold(ServoStatus status);
@@ -63,6 +75,7 @@ private:
     std::optional<std::uint64_t> previous_ns_;
     calibration::AngularError previous_error_{};
     calibration::AngularError velocity_deg_s_{};
+    calibration::AngularError estimated_angle_{};
     AxisRates previous_rates_{};
     calibration::AngularError commanded_deg_s_{};
     std::optional<std::uint64_t> noise_ns_;

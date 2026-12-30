@@ -565,7 +565,12 @@ bool report_opt_bench(std::ostream& summary, const fs::path& out) {
     write_servo_opt(json, false);
     json << ", \"optimized\": ";
     write_servo_opt(json, true);
-    json << "},\n    \"passed\": " << passed << "\n  }";
+    const auto predictive = control::run_predictive_servo_bench();
+    passed = predictive.passed && passed;
+    json << "},\n    \"predictive_servo\": {\"baseline_rms_deg\": " << predictive.baseline_rms_deg
+         << ", \"predictive_rms_deg\": " << predictive.predictive_rms_deg
+         << ", \"preset_derivative_kick_dps\": " << predictive.preset_derivative_kick_dps
+         << ", \"passed\": " << predictive.passed << "},\n    \"passed\": " << passed << "\n  }";
     const auto contents = json.str();
     write_report(out / "opt_bench.json", contents + '\n');
     summary << "  \"opt_bench\": " << contents << ",\n";

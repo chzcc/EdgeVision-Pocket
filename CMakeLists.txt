@@ -43,7 +43,8 @@ endif()
 
 message(STATUS "Pocket P1-B: ${POCKET_PLATFORM}, ${CMAKE_SYSTEM_PROCESSOR}, ${POCKET_SANITIZER}")
 find_package(Threads REQUIRED)
-add_library(pocket_system STATIC src/system/power_thermal_sampler.cpp src/system/power_governor.cpp)
+add_library(pocket_system STATIC src/system/power_thermal_sampler.cpp src/system/power_governor.cpp
+    src/system/energy_budget.cpp src/common/incident_recorder.cpp)
 target_include_directories(pocket_system PUBLIC src)
 
 add_library(pocket_record STATIC src/record/record_policy.cpp)
@@ -65,7 +66,8 @@ target_link_libraries(pocket_tracking PUBLIC Threads::Threads)
 
 add_library(pocket_imaging STATIC src/composition/framing_anchor.cpp src/quality/sharpness.cpp
     src/quality/focus_bench.cpp src/stabilization/horizon_estimator.cpp
-    src/quality/color_pipeline.cpp src/quality/isp_3a.cpp src/quality/iq_evaluator.cpp)
+    src/quality/color_pipeline.cpp src/quality/isp_3a.cpp src/quality/iq_evaluator.cpp
+    src/quality/frame_analysis_cache.cpp)
 target_include_directories(pocket_imaging PUBLIC src)
 target_link_libraries(pocket_yolo_postprocess PUBLIC pocket_imaging pocket_tracking)
 
@@ -156,6 +158,7 @@ if(POCKET_ENABLE_X5_SDK)
 
     add_executable(pocket_record_bench src/app/record_bench.cpp src/media/x5_camera.cpp
         src/inference/bpu_yolo.cpp src/record/vpu_recorder.cpp)
+    target_compile_definitions(pocket_record_bench PRIVATE POCKET_HAS_X5_SDK=1)
     target_include_directories(pocket_record_bench SYSTEM PRIVATE "${x5_dnn_include}")
     target_link_libraries(pocket_record_bench PRIVATE pocket_record pocket_yolo_postprocess pocket_imaging
         pocket_tracking pocket_x5_sensors "${x5_cam}" "${x5_vpf}" "${x5_hbmem}" "${x5_dnn}"
@@ -163,6 +166,7 @@ if(POCKET_ENABLE_X5_SDK)
 
     add_executable(pocket_app src/app/pocket_app.cpp src/media/x5_camera.cpp
         src/inference/bpu_yolo.cpp src/record/vpu_recorder.cpp)
+    target_compile_definitions(pocket_app PRIVATE POCKET_HAS_X5_SDK=1)
     target_include_directories(pocket_app SYSTEM PRIVATE "${x5_dnn_include}")
     target_link_libraries(pocket_app PRIVATE pocket_app_core pocket_core pocket_yolo_postprocess pocket_extensions pocket_imaging
         pocket_x5_sensors "${x5_cam}" "${x5_vpf}" "${x5_hbmem}" "${x5_dnn}" "${x5_multimedia}" util)
@@ -171,6 +175,7 @@ if(POCKET_ENABLE_X5_SDK)
     add_executable(pocket_studio_bridge src/app/studio_bridge.cpp src/media/x5_camera.cpp
         src/media/x5_isp_backend.cpp src/inference/bpu_yolo.cpp src/inference/bpu_yolo_pose.cpp
         src/record/vpu_recorder.cpp)
+    target_compile_definitions(pocket_studio_bridge PRIVATE POCKET_HAS_X5_SDK=1)
     target_include_directories(pocket_studio_bridge SYSTEM PRIVATE "${x5_dnn_include}")
     target_link_libraries(pocket_studio_bridge PRIVATE pocket_record pocket_yolo_postprocess
         pocket_tracking pocket_imaging pocket_extensions pocket_servo pocket_system pocket_x5_sensors
@@ -187,6 +192,14 @@ if(BUILD_TESTING)
     add_executable(test_power_governor tests/system/test_power_governor.cpp)
     target_link_libraries(test_power_governor PRIVATE pocket_system)
     add_test(NAME power_governor COMMAND test_power_governor)
+
+    add_executable(test_energy_budget tests/system/test_energy_budget.cpp)
+    target_link_libraries(test_energy_budget PRIVATE pocket_system)
+    add_test(NAME energy_budget COMMAND test_energy_budget)
+
+    add_executable(test_incident_recorder tests/common/test_incident_recorder.cpp)
+    target_link_libraries(test_incident_recorder PRIVATE pocket_system)
+    add_test(NAME incident_recorder COMMAND test_incident_recorder)
 
     add_executable(test_frame_pool tests/common/test_frame_pool.cpp)
     target_link_libraries(test_frame_pool PRIVATE pocket_record)
@@ -235,6 +248,10 @@ if(BUILD_TESTING)
     add_executable(test_color_and_3a tests/quality/test_color_and_3a.cpp)
     target_link_libraries(test_color_and_3a PRIVATE pocket_imaging)
     add_test(NAME color_and_3a COMMAND test_color_and_3a)
+
+    add_executable(test_frame_analysis_cache tests/quality/test_frame_analysis_cache.cpp)
+    target_link_libraries(test_frame_analysis_cache PRIVATE pocket_imaging)
+    add_test(NAME frame_analysis_cache COMMAND test_frame_analysis_cache)
 
     add_executable(test_isp_controller tests/quality/test_isp_controller.cpp)
     target_include_directories(test_isp_controller PRIVATE src)

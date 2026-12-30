@@ -75,6 +75,8 @@ float bhattacharyya_similarity(const AppearanceFeature& a, const AppearanceFeatu
 void ReIdMatcher::reset() {
     has_gallery_ = false;
     gallery_ = {};
+    long_term_gallery_ = {};
+    frozen_ = false;
     last_box_ = {};
 }
 
@@ -84,14 +86,18 @@ void ReIdMatcher::observe(const std::uint8_t* nv12, int width, int height, const
 
 void ReIdMatcher::observe_strided(const std::uint8_t* nv12, int width, int height, int stride,
                                  const Detection& box) {
+    if (frozen_) return;
     AppearanceFeature feature{};
     if (!extract(nv12, width, height, stride, box, config_.rotate_180, feature)) return;
     if (has_gallery_) {
         for (std::size_t i = 0; i < feature.size(); ++i) {
             gallery_[i] += config_.gallery_ema_alpha * (feature[i] - gallery_[i]);
+            if (config_.enable_long_term_gallery)
+                long_term_gallery_[i] += 0.02f * (feature[i] - long_term_gallery_[i]);
         }
     } else {
         gallery_ = feature;
+        if (config_.enable_long_term_gallery) long_term_gallery_ = feature;
         has_gallery_ = true;
     }
     last_box_ = box;
@@ -119,7 +125,9 @@ std::optional<std::uint64_t> ReIdMatcher::match_strided(const std::uint8_t* nv12
         const Detection box{track.x1, track.y1, track.x2, track.y2, track.score, track.class_id};
         AppearanceFeature feature{};
         if (!extract(nv12, width, height, stride, box, config_.rotate_180, feature)) continue;
-        const float similarity = bhattacharyya_similarity(gallery_, feature);
+        float similarity = bhattacharyya_similarity(gallery_, feature);
+        if (config_.enable_long_term_gallery)
+            similarity = std::max(similarity, 0.9f * bhattacharyya_similarity(long_term_gallery_, feature));
         if (similarity > best) {
             second = best;
             best = similarity;

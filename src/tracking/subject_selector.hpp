@@ -27,6 +27,7 @@ struct SelectorConfig {
     float min_ambiguity_score = 0.5f;
     std::uint64_t loss_grace_ns = 0;
     std::uint64_t crossing_grace_ns = 0;
+    bool enable_reacquire_ramp = false;
 };
 
 struct Observation {
@@ -60,6 +61,7 @@ public:
     std::uint64_t locked_track_id() const { return state_ == SubjectState::Locked ? track_id_ : 0; }
     bool awaiting_reidentification() const { return has_lost_since_ || has_crossing_since_; }
     std::optional<Observation> current_observation() const { return observation_; }
+    float reacquire_ramp_scale(std::uint64_t obs_ns) const;
 
 private:
     void revoke(SubjectState state);
@@ -73,6 +75,7 @@ private:
     bool has_crossing_since_{false};
     std::uint64_t crossing_since_ns_{0};
     std::optional<std::uint64_t> coasting_since_ns_;
+    std::optional<std::uint64_t> reacquired_ns_;
     std::optional<Observation> observation_;
 };
 

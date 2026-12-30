@@ -112,6 +112,37 @@ class MeasurePreviewRecordIqTests(unittest.TestCase):
             self.assertIn("bt709", (output / "PREVIEW_RECORD_IQ.md").read_text(encoding="utf-8"))
             self.assertTrue(json.loads((output / "IQ_REPORT.json").read_text(encoding="utf-8"))["passed"])
 
+    def test_app15_and_nearest_recording_packet_drive_sync_metadata_and_decode(self):
+        frame = solid([36, 91, 144])
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            preview = directory / "preview.jpg"
+            recording = directory / "clip.h264"
+            recording.touch()
+            with preview.open("wb") as stream:
+                stream.write(b"\xff\xd8\xff\xe0\x00\x04xx\xff\xef\x00\x11"
+                             + iq.JPEG_PTS_TAG + (1_000_000_000).to_bytes(8, "big") + b"\xff\xd9")
+            self.assertEqual(iq.match_capture_timestamp(preview, recording), (0, {"capture_ts_ns": 1_000_000_000}))
+            sidecar = recording.with_suffix(".pts.csv")
+            sidecar.write_text("frame_id,capture_mono_ns,vpu_pts_us,packet_bytes\n"
+                               "1,600000000,0,5\n2,840000000,240000,5\n", encoding="utf-8")
+            with patch.object(iq.subprocess, "run", side_effect=[
+                    subprocess.CompletedProcess([], 0, b'{"streams":[{"codec_name":"h264"}]}'),
+                    subprocess.CompletedProcess([], 0, frame), subprocess.CompletedProcess([], 0, frame),
+            ]) as run, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(iq.main(["--preview-jpg", str(preview), "--recording-h264", str(recording),
+                                          "--out", str(directory)]), 0)
+            self.assertIn("select=eq(n\\,1),scale=640:360:flags=area", run.call_args.args[0])
+            report = json.loads((directory / "PREVIEW_RECORD_IQ.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["capture_ts_ns"], 1_000_000_000)
+            self.assertEqual(report["pts_delta_ms"], -160.0)
+            self.assertTrue(report["sync_warning"])
+            self.assertIn("sync_warning — true", (directory / "PREVIEW_RECORD_IQ.md").read_text(encoding="utf-8"))
+            sidecar.write_text("capture_mono_ns\n1150000000\n", encoding="utf-8")
+            self.assertFalse(iq.match_capture_timestamp(preview, recording)[1]["sync_warning"])
+            preview.write_bytes(b"\xff\xd8\xff\xef\x00\x11EP-PTS\x00")
+            self.assertEqual(iq.match_capture_timestamp(preview, recording), (0, {}))
+
     def test_atomic_replace_failure_preserves_old_report_and_removes_temp(self):
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary) / "PREVIEW_RECORD_IQ.json"

@@ -10,6 +10,8 @@
 
 namespace pocket::quality {
 
+class FrameAnalysisCache;
+
 struct Isp3AConfig {
     float target_face_luma = 0.56f;
     float target_global_luma = 0.46f;
@@ -54,6 +56,11 @@ public:
     Isp3AMetrics analyze_timed(const std::uint8_t* nv12, int width, int height, int stride,
                                std::uint64_t now_ns, std::optional<Rect> face_roi, float motion_px_s,
                                ColorSpec spec, bool face_priority = true);
+    Isp3AMetrics analyze_with_hw_hist(const std::uint8_t* nv12, int width, int height, int stride,
+                                      std::optional<Rect> face_roi, float motion_px_s, ColorSpec spec,
+                                      const std::array<std::uint32_t, 256>* hw_hist,
+                                      bool face_priority = true, std::uint64_t now_ns = 0,
+                                      const FrameAnalysisCache* cache = nullptr);
 
 private:
     enum class Cast { Neutral, Warm, Cool };
@@ -61,7 +68,7 @@ private:
     int grid_width_ = 0;
     std::vector<std::uint8_t> x_grid_;
     std::optional<std::uint64_t> previous_ns_;
-    std::optional<float> previous_luma_p50_;
+    std::optional<float> previous_scene_luma_;
     Cast cast_ = Cast::Neutral;
     bool moving_ = false;
     float ev_bias_ = 0.0f;
