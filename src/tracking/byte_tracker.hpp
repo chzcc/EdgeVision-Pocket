@@ -38,6 +38,8 @@ public:
 
     // Only confirmed tracks observed in this frame are returned.
     std::vector<TrackedObject> update(const std::vector<Detection>& detections, std::uint64_t now_ns);
+    void update_into(const std::vector<Detection>& detections, std::uint64_t now_ns,
+                     std::vector<TrackedObject>& out);
     // Confirmed tracks that expired during the most recent update.
     const std::vector<TrackedObject>& removed() const { return removed_; }
 

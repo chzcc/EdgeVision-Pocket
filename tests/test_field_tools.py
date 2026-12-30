@@ -397,19 +397,26 @@ class FieldToolsTest(unittest.TestCase):
                              dict(cpu_percent=None, rss_kib=None, temp_c=None))
 
     def test_eco_phase_waits_for_verified_power_mode(self):
-        def frame(second, mode, infer):
+        def frame(second, mode, infer, jpeg=None, age_ms=0):
             stamp = second * 1_000_000_000
-            return stamp, dict(type="telemetry", camera=dict(fresh=True, frame_pts_ns=stamp),
+            return stamp, dict(type="telemetry",
+                               camera=dict(fresh=age_ms <= 150, frame_pts_ns=stamp - age_ms * 1_000_000,
+                                           jpeg_frames=jpeg),
                                bpu=dict(power_mode=mode, infer_frames=infer))
 
-        for verified in (True, False):
-            with self.subTest(verified=verified):
+        for second_sample, verified in (
+                (frame(4, "eco_10hz", 60, 24, age_ms=151), True),
+                (frame(4, "eco_10hz", 50, 24), False),
+                (frame(4, "eco_10hz", 60, 20), False),
+                (frame(4, "eco_10hz", 50, 20), False),
+                (None, False)):
+            with self.subTest(second_sample=second_sample):
                 messages = Queue()
                 messages.put((1_000_000_000, dict(type="ack", id=2, ok=True)))
                 messages.put(frame(2, "active_30hz", 20))
-                messages.put(frame(3, "eco_10hz" if verified else "active_30hz", 50))
-                if verified:
-                    messages.put(frame(4, "eco_10hz", 60))
+                messages.put(frame(3, "eco_10hz" if second_sample else "active_30hz", 50, 20))
+                if second_sample:
+                    messages.put(second_sample)
                 with patch.object(bench_eco_and_pose, "next_message", side_effect=lambda queue, _: (
                         queue.get_nowait() if not queue.empty() else None)), \
                         patch.object(bench_eco_and_pose.time, "monotonic", return_value=1), \
@@ -420,6 +427,10 @@ class FieldToolsTest(unittest.TestCase):
                 if verified:
                     self.assertEqual((summary["status"], summary["samples"], summary["bpu_fps"]), ("ok", 2, 10))
                     self.assertEqual(summary["power_mode"], {"eco_10hz": 2})
+                    self.assertEqual(summary["stale_samples"], 1)
+                    self.assertEqual(summary["frame_age_ms"], dict(p50=0.0, p95=151.0, max=151.0))
+                elif second_sample:
+                    self.assertEqual((summary["status"], summary["samples"]), ("unverified_eco_mode", 2))
                 else:
                     self.assertEqual((summary["status"], summary["samples"]), ("unverified_eco_mode", 0))
                     report = dict(bridge_exit_code=0, status=summary["status"], eco_verified=False,
@@ -431,8 +442,8 @@ class FieldToolsTest(unittest.TestCase):
 
         mixed = Queue()
         mixed.put((1_000_000_000, dict(type="ack", id=2, ok=True)))
-        mixed.put(frame(2, "eco_10hz", 20))
-        mixed.put(frame(3, "active_30hz", 50))
+        mixed.put(frame(2, "eco_10hz", 20, 20))
+        mixed.put(frame(3, "active_30hz", 50, 24))
         with patch.object(bench_eco_and_pose, "next_message", side_effect=lambda queue, _: (
                 queue.get_nowait() if not queue.empty() else None)), \
                 patch.object(bench_eco_and_pose.time, "monotonic", return_value=1), \
@@ -528,7 +539,7 @@ class FieldToolsTest(unittest.TestCase):
                 self.assertIn(message, result.stderr)
                 self.assertFalse(self.output.exists())
 
-    def test_p3_dry_run_generates_eighteen_unique_commands(self):
+    def test_p3_dry_run_generates_one_pose_command_per_eval_clip(self):
         rows = [
             clip_row(f"{category}-{split}", category, split)
             for category in CATEGORIES
@@ -542,20 +553,22 @@ class FieldToolsTest(unittest.TestCase):
         self.assertEqual(plan["missing_categories"], [])
         self.assertEqual(plan["eval_categories_missing"], [])
         commands = plan["commands"]
-        self.assertEqual(len(commands), 18)
+        self.assertEqual(len(commands), 6)
         self.assertEqual(
-            {(command["clip_id"], command["mode"]) for command in commands},
-            {(f"{category}-eval", mode) for category in CATEGORIES for mode in MODES},
+            {command["clip_id"] for command in commands}, {f"{category}-eval" for category in CATEGORIES},
         )
-        self.assertEqual(len({tuple(command["video_eval"]) for command in commands}), 18)
+        self.assertEqual(len({tuple(command["video_eval"]) for command in commands}), 6)
         for command in commands:
+            self.assertEqual(command["modes"], list(MODES))
             self.assertEqual(command["ffmpeg"], [
                 "ffmpeg", "-nostdin", "-i", str(self.root.resolve() / f"{command['clip_id']}.mp4"),
                 "-vf", "scale=640:360", "-pix_fmt", "nv12", "-f", "rawvideo", "-",
             ])
             self.assertEqual(command["video_eval"][1:4], ["--nv12-stream", "-", "--out"])
-            self.assertEqual(command["video_eval"][5:], ["--fps", "29.97", "--select-frame", "7"])
+            self.assertEqual(command["video_eval"][5:],
+                             ["--fps", "29.97", "--select-frame", "7", "--detector-mode", "pose"])
             self.assertEqual(Path(command["events_json"]).parent, Path(command["video_eval"][4]))
+            self.assertEqual(Path(command["summary_json"]), Path(command["video_eval"][4]) / "summary.json")
         self.assertEqual(list(self.output.iterdir()), [self.output / "p3_plan.json"])
 
     def test_p3_dry_run_reports_missing_eval_coverage(self):
@@ -594,7 +607,8 @@ class FieldToolsTest(unittest.TestCase):
             "total_frames": 10, "video": {"trailing_bytes": 0},
             "safety_replays": [
                 {
-                    "mode": mode, "false_authorizations": int(mode == "skip2"),
+                    "mode": mode, "selected_track_id": 1, "stall_injected": mode == "stall300",
+                    "false_authorizations": int(mode == "skip2"),
                     "expired_overrides": int(mode == "stall300"), "revivals_after_revoke": 0,
                 }
                 for mode in MODES
@@ -608,17 +622,17 @@ class FieldToolsTest(unittest.TestCase):
             "pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read()); "
             "sys.exit(int(sys.argv[2]))"
         )
-        commands = []
         self.output.mkdir()
-        for mode in MODES:
-            events = self.output / f"{mode}.json"
-            commands.append({
-                "clip_id": "one", "category": "crossing", "mode": mode, "select_frame": 7,
-                "ffmpeg": producer,
-                "video_eval": [sys.executable, "-B", "-c", consumer, str(events), "1"],
-                "events_json": str(events),
-            })
-        self.assertFalse(batch_p3_eval.run_batch(commands, {}, self.output))
+        artifact = self.output / "summary.json"
+        command = {
+            "clip_id": "one", "category": "crossing", "modes": MODES, "select_frame": 7,
+            "ffmpeg": producer,
+            "video_eval": [sys.executable, "-B", "-c", consumer, str(artifact), "1"],
+            "summary_json": str(artifact), "events_json": str(self.output / "events.json"),
+        }
+        with patch.object(batch_p3_eval, "run_pipeline", wraps=batch_p3_eval.run_pipeline) as pipeline:
+            self.assertFalse(batch_p3_eval.run_batch([command], {}, self.output))
+            pipeline.assert_called_once_with(command)
         summary = self.read_json("p3_summary.json")
         self.assertFalse(summary["passed"])
         self.assertEqual(summary["run_count"], 3)

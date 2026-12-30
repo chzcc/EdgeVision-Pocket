@@ -32,6 +32,17 @@ struct VpuStats {
     std::string error;
 };
 
+enum class VpuState { Idle, Starting, Recording, Draining, Stopped, Failed };
+
+struct VpuStatusSnapshot {
+    VpuState state = VpuState::Idle;
+    std::uint64_t encoded = 0;
+    std::uint64_t dropped = 0;
+    std::uint64_t last_pts_us = 0;
+    std::size_t queue_depth = 0;
+    std::string error;
+};
+
 class VpuRecorder {
 public:
     VpuRecorder();
@@ -43,6 +54,7 @@ public:
     void start(const std::filesystem::path& stem, VpuOptions options);
     bool offer(const FramePtr& frame);
     VpuStats stop();
+    VpuStatusSnapshot status() const;
     void set_color_config(quality::ColorConfig config);
 
 private:

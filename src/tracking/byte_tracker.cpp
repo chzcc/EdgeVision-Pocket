@@ -253,7 +253,15 @@ ByteTracker::ByteTracker(ByteTrackConfig config) : config_(config), ws_(std::mak
 ByteTracker::~ByteTracker() = default;
 
 std::vector<TrackedObject> ByteTracker::update(const std::vector<Detection>& detections, std::uint64_t now_ns) {
+    std::vector<TrackedObject> out;
+    update_into(detections, now_ns, out);
+    return out;
+}
+
+void ByteTracker::update_into(const std::vector<Detection>& detections, std::uint64_t now_ns,
+                              std::vector<TrackedObject>& out) {
     if (now_ns < last_update_ns_) throw std::invalid_argument("ByteTracker clock moved backwards");
+    out.clear();
     last_update_ns_ = now_ns;
     ++frame_;
     removed_.clear();
@@ -340,14 +348,9 @@ std::vector<TrackedObject> ByteTracker::update(const std::vector<Detection>& det
         tracks_.push_back({Kalman(d), {next_id_++, d.class_id, d.score, d.x1, d.y1, d.x2, d.y2, 1, 1},
                            frame_, now_ns, frame_ == 1 || config_.min_hits == 1});
     }
-    std::vector<TrackedObject> active;
-    active.reserve(std::count_if(tracks_.begin(), tracks_.end(), [&](const Track& track) {
-        return track.confirmed && track.last_seen == frame_;
-    }));
     for (const auto& track : tracks_) {
-        if (track.confirmed && track.last_seen == frame_) active.push_back(track.object);
+        if (track.confirmed && track.last_seen == frame_) out.push_back(track.object);
     }
-    return active;
 }
 
 }  // namespace pocket::tracking

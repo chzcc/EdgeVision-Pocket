@@ -40,9 +40,10 @@ def summarize(samples):
     drops, drops_reset = counter_delta(samples, "preview_drops")
     _, frame_reset = counter_delta(samples, "frame_id")
     result = dict(samples=len(samples), elapsed_s=duration,
+                  stale_samples=sum((sample.get("frame_age_ms") or 0) > FRESH_NS / 1e6 for sample in samples),
                   power_mode=dict(sorted(Counter(s["power_mode"] for s in samples if s.get("power_mode")).items())),
-                  bpu_fps=infer_count / duration if duration and infer_count is not None else None,
-                  jpeg_fps=jpeg_count / duration if duration and jpeg_count is not None else None,
+                  bpu_fps=infer_count / duration if duration > 0 and infer_count is not None else None,
+                  jpeg_fps=jpeg_count / duration if duration > 0 and jpeg_count is not None else None,
                   preview_drops=drops, counter_reset=infer_reset or jpeg_reset or drops_reset or frame_reset)
     for metric in ("frame_age_ms", "infer_ms", "cpu_percent", "rss_kib", "temp_c"):
         result[metric] = stats(sample.get(metric) for sample in samples)
@@ -122,7 +123,7 @@ def frame_sample(received, data):
         return None
     camera, bpu = data.get("camera", {}), data.get("bpu", {})
     stamp = camera.get("frame_pts_ns")
-    if not camera.get("fresh") or type(stamp) is not int or not 0 <= received - stamp <= FRESH_NS:
+    if type(stamp) is not int or not 0 < stamp <= received:
         return None
     return dict(mono_ns=received, frame_pts_ns=stamp, frame_id=camera.get("frame_id"),
                 frame_age_ms=(received - stamp) / 1e6,
@@ -175,7 +176,7 @@ def phase(process, messages, ident, enabled, duration, eco_wait_s=5.0):
         if not start <= received / 1e9 <= deadline:
             continue
         sample = frame_sample(received, data)
-        if not sample or sample["frame_pts_ns"] == previous_frame:
+        if not sample or (sample["frame_pts_ns"] == previous_frame and received - previous_frame <= FRESH_NS):
             continue
         previous_frame = sample["frame_pts_ns"]
         if sample["infer_frames"] is not None and sample["infer_frames"] == previous_infer:
@@ -187,11 +188,12 @@ def phase(process, messages, ident, enabled, duration, eco_wait_s=5.0):
             next_system = sampled_at + SAMPLE_SYSTEM_S
         samples.append(sample)
     if not samples:
-        raise RuntimeError("benchmark phase produced no fresh frames")
+        raise RuntimeError("benchmark phase produced no frames with valid timestamps")
     summary = summarize(samples)
     if enabled:
         modes = summary.get("power_mode") or {}
-        if modes and set(modes.keys()) == {"eco_10hz"}:
+        if (set(modes) == {"eco_10hz"} and summary["elapsed_s"] > 0
+                and (summary["bpu_fps"] or 0) > 0 and (summary["jpeg_fps"] or 0) > 0):
             summary.update(eco_verified=True, status="ok")
         else:
             summary.update(eco_verified=False, status="unverified_eco_mode")
@@ -216,7 +218,9 @@ def run(args):
             reader.start()
             premature_eof = False
             try:
-                wait_for(messages, frame_sample, "a fresh telemetry frame")
+                wait_for(messages, lambda received, data: frame_sample(received, data)
+                         and data["camera"].get("fresh") and received - data["camera"]["frame_pts_ns"] <= FRESH_NS,
+                         "a fresh telemetry frame")
                 phases = {"active_30hz": phase(process, messages, 1, False, args.phase_s),
                           "eco_10hz": phase(process, messages, 2, True, args.phase_s, args.eco_wait_s)}
             except TelemetryEOF:

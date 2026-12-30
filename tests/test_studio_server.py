@@ -189,6 +189,25 @@ class StudioServerTest(unittest.TestCase):
         self.assertEqual(data["gimbal"]["nonzero_cmds"], 0)
         self.assertEqual(data["camera"]["width"], 640)
 
+    def test_system_stats_cache_expires_after_one_second_and_on_pid_change(self):
+        studio = Studio(start_worker=False)
+        self.addCleanup(studio.close)
+        bridge = Mock()
+        bridge.process.pid = 11
+        with patch("web.server.time.monotonic") as clock, patch.object(studio, "_read_system") as read:
+            read.side_effect = [{"fd": 4}, {"fd": 5}, {"fd": 6}]
+            clock.return_value = 1.0
+            stats = studio._system(bridge)
+            self.assertEqual(stats["fd"], 4)
+            stats["fd"] = 0
+            clock.return_value = 1.999
+            self.assertEqual(studio._system(bridge)["fd"], 4)
+            clock.return_value = 2.0
+            self.assertEqual(studio._system(bridge)["fd"], 5)
+            bridge.process.pid = 12
+            self.assertEqual(studio._system(bridge)["fd"], 6)
+            self.assertEqual(read.call_args_list, [call(11), call(11), call(12)])
+
     def test_milestones(self):
         code, _, data = self.request("/api/milestones")
         self.assertEqual(code, 200)
@@ -1329,7 +1348,8 @@ class GimbalControllerTest(unittest.TestCase):
         self.assertEqual(self.gimbal.ctrl_hex, "90 90 90")
         self.gimbal.feedback = Feedback(mtr_yaw=69.9)
         self.advance()
-        self.assertEqual((self.gimbal.state, self.gimbal.output), ("FOLLOW", (0, -0.3)))
+        self.assertEqual((self.gimbal.state, self.gimbal.output, self.gimbal.ctrl_hex),
+                         ("FOLLOW", (0, 0), "90 90 90"))
         self.gimbal.feedback = Feedback(mtr_yaw=69.9, mtr_pitch=39.9)
         self.gimbal.follow_plan = lambda now, feedback: (-6, 6)
         self.advance()

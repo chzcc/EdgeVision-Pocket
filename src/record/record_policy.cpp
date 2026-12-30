@@ -22,14 +22,17 @@ bool BoundedRecordQueue::offer(FramePtr frame) {
         std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
         if (!lock) {
             busy_.fetch_add(1, std::memory_order_relaxed);
+            dropped_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
         if (finished_) {
             ++stats_.dropped_stopped;
+            dropped_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
         if (has_pts_ && frame->pts_ns <= last_pts_ns_) {
             ++stats_.rejected_pts;
+            dropped_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
         last_pts_ns_ = frame->pts_ns;
@@ -39,9 +42,11 @@ bool BoundedRecordQueue::offer(FramePtr frame) {
             head_ = (head_ + 1) % slots_.size();
             --depth_;
             ++stats_.dropped_full;
+            dropped_.fetch_add(1, std::memory_order_relaxed);
         }
         slots_[(head_ + depth_) % slots_.size()] = std::move(frame);
         ++depth_;
+        live_depth_.store(depth_, std::memory_order_relaxed);
         stats_.max_depth = std::max(stats_.max_depth, depth_);
     }
     ready_.notify_one();
@@ -55,6 +60,7 @@ FramePtr BoundedRecordQueue::take() {
     auto result = std::move(slots_[head_]);
     head_ = (head_ + 1) % slots_.size();
     --depth_;
+    live_depth_.store(depth_, std::memory_order_relaxed);
     return result;
 }
 
@@ -72,7 +78,9 @@ void BoundedRecordQueue::abort() {
         std::lock_guard<std::mutex> lock(mutex_);
         finished_ = true;
         stats_.dropped_stopped += depth_;
+        dropped_.fetch_add(depth_, std::memory_order_relaxed);
         depth_ = 0;
+        live_depth_.store(0, std::memory_order_relaxed);
         discarded.swap(slots_);
     }
     ready_.notify_all();
@@ -95,6 +103,10 @@ RecordStats BoundedRecordQueue::stats() const {
     auto result = stats_;
     result.dropped_busy = busy_.load(std::memory_order_relaxed);
     return result;
+}
+
+BoundedRecordQueue::LiveStats BoundedRecordQueue::live_stats() const {
+    return {dropped_.load(std::memory_order_relaxed), live_depth_.load(std::memory_order_relaxed)};
 }
 
 HighResRing::HighResRing(std::size_t capacity) : slots_(capacity) {

@@ -168,6 +168,7 @@ class GimbalController:
         self.follow_profile = "standard"
         self.follow_bridge_stale_since_ns = None
         self.boundary_hold = False
+        self.soft_limit_pending = False
         self.lock = threading.Lock()
         self.wake = threading.Event()
         self.stopping = threading.Event()
@@ -194,6 +195,9 @@ class GimbalController:
         self.nonzero_cmds = self.sent = self.valid = 0
         self.last_tick = None
         self.intervals = deque(maxlen=600)
+        self.lateness = deque(maxlen=600)
+        self.tick_timing = dict.fromkeys(("scheduled_tick_ns", "worker_wakeup_ns", "decision_ns",
+                                         "write_begin_ns", "write_end_ns", "feedback_received_ns"))
 
     def _unready_reason(self, now):
         if self.stopping.is_set():
@@ -224,6 +228,7 @@ class GimbalController:
         self.deadline_ns = 0
         self.rates = self.output = (0.0, 0.0)
         self.boundary_hold = False
+        self.soft_limit_pending = False
         self.follow_bridge_stale_since_ns = None
         self.ctrl_hex = "90 90 00"
         self.nonzero_cmds = 0
@@ -339,6 +344,10 @@ class GimbalController:
                 self._revoke(reason, now)
                 self.wake.set()
                 raise ControlError(403, reason)
+            if self.boundary_hold:
+                self.soft_limit_pending = True
+                self.rates = self.output = (0.0, 0.0)
+                self.wake.set()
             entering = self.state == "ARMED"
             if entering:
                 self.rates = self.output = (0.0, 0.0)
@@ -440,6 +449,10 @@ class GimbalController:
         # Pitch intent has the opposite polarity from its joint encoder.
         return ((self.feedback.mtr_yaw, YAW_LIMIT), (-self.feedback.mtr_pitch, PITCH_LIMIT))
 
+    def _at_soft_limit(self, rates):
+        return any(abs(angle) >= limit and rate * angle > 0
+                   for rate, (angle, limit) in zip(rates, self._follow_limit_axes()))
+
     @staticmethod
     def _taper(rate, angle, limit):
         if rate * angle > 0:
@@ -474,11 +487,11 @@ class GimbalController:
                 return (zero, None) if self._hold_stale_follow(reason, now) else (zero, reason)
             return zero, "follow observation unavailable"
         max_rate, _ = FOLLOW_PROFILES[self.follow_profile]
-        axes = self._follow_limit_axes()
-        self.boundary_hold = any(abs(angle) >= limit and rate * angle > 0
-                                 for rate, (angle, limit) in zip(plan, axes))
+        self.boundary_hold = self._at_soft_limit(plan) or self._at_soft_limit(self.output)
+        if self.boundary_hold:
+            return zero, None
         rates = tuple(self._taper(max(-max_rate, min(max_rate, rate)), angle, limit)
-                      for rate, (angle, limit) in zip(plan, axes))
+                      for rate, (angle, limit) in zip(plan, self._follow_limit_axes()))
         return rates, None
 
     def _follow_hard_limit(self):
@@ -551,8 +564,12 @@ class GimbalController:
                 if elapsed_run >= self.preset_shot_index * self.preset_interval_ns:
                     self._preset_shot(now)
                 yaw_rate = self.preset_yaw_rate
+        target = (yaw_rate, 2.0 * pitch_error)
+        if self._at_soft_limit(target):
+            self._revoke("encoder soft limit", now)
+            return zero
         dt = max(0, min(elapsed, PERIOD_NS)) / 1e9
-        rates = self._slewed_rates((yaw_rate, 2.0 * pitch_error), PRESET_MAX_RATE,
+        rates = self._slewed_rates(target, PRESET_MAX_RATE,
                                    math.floor(PRESET_ACCEL * dt * 10))
         if self._outward(rates):
             self._revoke("encoder soft limit", now)
@@ -581,6 +598,10 @@ class GimbalController:
                 if reason:
                     self._revoke(reason, now)
                     return self.output
+                if self.soft_limit_pending:
+                    self.soft_limit_pending = False
+                    self.boundary_hold = True
+                    return 0.0, 0.0
                 if self.follow_slew and any(rates):
                     max_rate, max_accel = FOLLOW_PROFILES[self.follow_profile]
                     dt = max(0, min(elapsed, 2 * PERIOD_NS)) / 1e9
@@ -650,9 +671,14 @@ class GimbalController:
             return False
         return self._write_state_valid(final_now, state) and observation_valid
 
-    def tick(self, now=None):
+    def tick(self, now=None, *, scheduled_ns=None):
+        wakeup = self.clock() if now is None else now
         with self.lock:
             now = self.clock() if now is None else now
+            scheduled = wakeup if scheduled_ns is None else scheduled_ns
+            self.lateness.append(max(0, wakeup - scheduled) / 1e6)
+            self.tick_timing.update(scheduled_tick_ns=scheduled, worker_wakeup_ns=wakeup, decision_ns=None,
+                                    write_begin_ns=None, write_end_ns=None, feedback_received_ns=None)
             elapsed = PERIOD_NS if self.last_tick is None else now - self.last_tick
             jitter_hold = False
             if elapsed < 0:
@@ -670,6 +696,7 @@ class GimbalController:
             self.output = self._command(now, elapsed)
             if jitter_hold:
                 self.output = (0.0, 0.0)
+            self.tick_timing["decision_ns"] = self.clock()
             guard = (self.follow_guard() if self.state == "FOLLOW" and any(self.output) and self.follow_guard
                      else nullcontext())
             with guard as follow_valid:
@@ -677,7 +704,9 @@ class GimbalController:
                 if not valid:
                     self.output = (0.0, 0.0)
                 def commit_valid():
-                    if not self._pre_write_valid(follow_valid):
+                    valid = self._pre_write_valid(follow_valid)
+                    self.tick_timing["write_begin_ns"] = self.clock()
+                    if not valid:
                         self.output = (0.0, 0.0)
                         lock = self.state in ("ARMED", "FOLLOW", "PRESET")
                         replacement = request_frame(lock_yaw=lock)
@@ -691,10 +720,15 @@ class GimbalController:
                 self.sent += 1
                 try:
                     if self.port is not None:
-                        if isinstance(self.port, SerialPort):
-                            written = self.port.write(packet, validate=commit_valid)
-                        else:
-                            written = self.port.write(packet)
+                        try:
+                            if isinstance(self.port, SerialPort):
+                                written = self.port.write(packet, validate=commit_valid)
+                            else:
+                                self.tick_timing["write_begin_ns"] = self.clock()
+                                written = self.port.write(packet)
+                        finally:
+                            if self.tick_timing["write_begin_ns"] is not None:
+                                self.tick_timing["write_end_ns"] = self.clock()
                         if isinstance(written, (bytes, bytearray)) and written != packet:
                             packet = bytes(written)
                             self.output = (0.0, 0.0)
@@ -739,9 +773,11 @@ class GimbalController:
                 if was_active:
                     self.wake.set()
         else:
+            received_ns = self.clock()
             with self.lock:
                 self.valid += 1
-                self.feedback, self.feedback_ns = feedback, self.clock()
+                self.feedback, self.feedback_ns = feedback, received_ns
+                self.tick_timing["feedback_received_ns"] = self.feedback_ns
                 if self.state in ("FOLLOW", "PRESET"):
                     limit_hit = self._follow_hard_limit() or (self.state == "PRESET" and self._outward(self.output))
                 else:
@@ -756,11 +792,18 @@ class GimbalController:
                         self.feedback_ns = None
                     if was_active:
                         self.wake.set()
+                elif self.state == "FOLLOW" and self._at_soft_limit(self.output):
+                    self.output = (0.0, 0.0)
+                    self.boundary_hold = True
+                    self.soft_limit_pending = True
+                    self.wake.set()
 
     def snapshot(self):
         with self.lock:
             feedback = asdict(self.feedback) if self.feedback is not None else {}
             intervals = tuple(self.intervals)
+            lateness = tuple(self.lateness)
+            feedback.update(self.tick_timing)
             feedback.update(state=self.state, armed=self.state == "ARMED", epoch=self.epoch,
                             ctrl_hex=self.ctrl_hex, yaw_dps=self.output[0], pitch_dps=self.output[1],
                             roll_dps=0, nonzero_cmds=self.nonzero_cmds, reason=self.reason,
@@ -773,6 +816,11 @@ class GimbalController:
                                         result=self.preset_result))
         ordered = sorted(intervals)
         feedback["p95_ms"] = ordered[math.ceil(0.95 * len(ordered)) - 1] if ordered else None
+        ordered = sorted(lateness)
+        for percentile in (50, 95, 99):
+            feedback[f"lateness_p{percentile}_ms"] = (
+                ordered[math.ceil(percentile * len(ordered) / 100) - 1] if ordered else None)
+        feedback["lateness_max_ms"] = ordered[-1] if ordered else None
         return feedback
 
     def start(self):
@@ -794,7 +842,7 @@ class GimbalController:
                         target = min(target, self.preset_run_deadline_ns)
                 if self.wake.wait(max(0, target - self.clock()) / 1e9):
                     self.wake.clear()
-                self.tick()
+                self.tick(scheduled_ns=target)
                 due = self.last_tick + PERIOD_NS
         finally:
             if not self.stopping.is_set():

@@ -2,10 +2,13 @@
 
 #include "quality/color_pipeline.hpp"
 
+#ifndef POCKET_TEST_VPU_ENCODER
 #include <hb_media_codec.h>
+#endif
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
@@ -20,8 +23,10 @@ namespace pocket::record {
 namespace {
 using Clock = std::chrono::steady_clock;
 using File = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
-constexpr int codec_timeout_ms = 1000;
 constexpr std::size_t luma_bytes = record_width * record_height;
+
+#ifndef POCKET_TEST_VPU_ENCODER
+constexpr int codec_timeout_ms = 1000;
 
 void check_codec(const char* stage, int rc) {
     if (rc) throw std::runtime_error(std::string(stage) + " rc=" + std::to_string(rc));
@@ -162,6 +167,21 @@ private:
     bool initialized_ = false;
     bool started_ = false;
 };
+#else
+// The recorder test exercises the real queue, worker and filesystem with no SDK.
+class Encoder {
+public:
+    void open(quality::ColorMatrix) {}
+    std::size_t write(const Frame&, std::uint64_t, std::FILE* video,
+                      std::mutex&, const quality::ColorConfig&) {
+        if (std::fputc(0, video) == EOF) throw std::runtime_error("write test packet failed");
+        return 1;
+    }
+    int close() { return 0; }
+};
+
+void check_codec(const char*, int) {}
+#endif
 
 void close_output(File& file) {
     const bool synced = std::fflush(file.get()) == 0 && fsync(fileno(file.get())) == 0;
@@ -194,6 +214,28 @@ struct VpuRecorder::Session {
     Session(const std::filesystem::path& output, VpuOptions settings, VpuRecorder& recorder)
         : stem(output), options(settings), queue(settings.queue_capacity), owner(recorder) {}
 
+    VpuStatusSnapshot status() const {
+        std::lock_guard<std::mutex> lock(status_mutex);
+        const auto counters = queue.live_stats();
+        return {state, encoded, counters.dropped, encoded_pts_us, counters.depth, status_error};
+    }
+
+    void fail(const char* error) {
+        accepting.store(false);
+        std::lock_guard<std::mutex> lock(status_mutex);
+        status_error = error;
+        state = VpuState::Failed;
+    }
+
+    void finish() {
+        accepting.store(false);
+        {
+            std::lock_guard<std::mutex> lock(status_mutex);
+            if (state == VpuState::Starting || state == VpuState::Recording) state = VpuState::Draining;
+        }
+        queue.finish();
+    }
+
     bool space_available() {
         const auto dir = stem.has_parent_path() ? stem.parent_path() : std::filesystem::path(".");
         const auto available = std::filesystem::space(dir).available;
@@ -203,6 +245,8 @@ struct VpuRecorder::Session {
             Clock::now() - started).count();
         std::fprintf(stderr, "VPU low_space free_mib=%" PRIu64 " min_free_mib=%" PRIu64 "\n",
                      stats.low_space_available_mib, options.min_free_mib);
+        stats.error = "insufficient recording disk space";
+        fail("insufficient recording disk space");
         return false;
     }
 
@@ -226,6 +270,10 @@ struct VpuRecorder::Session {
                 output_matrix = owner.color_config_.output.matrix;
             }
             encoder.open(output_matrix);
+            {
+                std::lock_guard<std::mutex> lock(status_mutex);
+                if (state == VpuState::Starting) state = VpuState::Recording;
+            }
             std::uint64_t first_ns = 0;
             std::uint64_t last_pts_us = 0;
             while (const auto frame = queue.take()) {
@@ -246,18 +294,28 @@ struct VpuRecorder::Session {
                 last_pts_us = pts_us;
                 ++stats.encoded;
                 stats.bytes += bytes;
+                {
+                    std::lock_guard<std::mutex> lock(status_mutex);
+                    encoded_pts_us = pts_us;
+                    encoded = stats.encoded;
+                }
             }
             check_codec("VPU shutdown", encoder.close());
             close_output(video);
             close_output(pts);
             std::filesystem::rename(video_part, video_final);
             std::filesystem::rename(pts_part, pts_final);
+            {
+                std::lock_guard<std::mutex> lock(status_mutex);
+                if (state != VpuState::Failed) state = VpuState::Stopped;
+            }
         } catch (const std::exception& error) {
+            queue.abort();
+            fail(error.what());
             std::error_code ec;
             std::filesystem::remove(video_part, ec);
             std::filesystem::remove(pts_part, ec);
             stats.error = error.what();
-            queue.abort();
             std::fprintf(stderr, "%s\n", error.what());
         }
     }
@@ -267,6 +325,12 @@ struct VpuRecorder::Session {
     const Clock::time_point started = Clock::now();
     BoundedRecordQueue queue;
     VpuRecorder& owner;
+    std::atomic<bool> accepting{true};
+    mutable std::mutex status_mutex;
+    VpuState state = VpuState::Starting;
+    std::uint64_t encoded = 0;
+    std::uint64_t encoded_pts_us = 0;
+    std::string status_error;
     VpuStats stats;
     std::thread worker;
 };
@@ -276,7 +340,8 @@ VpuRecorder::VpuRecorder() = default;
 VpuRecorder::~VpuRecorder() { stop(); }
 
 void VpuRecorder::start(const std::filesystem::path& stem, VpuOptions options) {
-    if (std::atomic_load(&session_)) throw std::logic_error("recording is already active");
+    const auto previous = std::atomic_load(&session_);
+    if (previous && previous->worker.joinable()) throw std::logic_error("recording is already active");
     auto session = std::make_shared<Session>(stem, options, *this);
     session->worker = std::thread([session] { session->run(); });
     std::atomic_store(&session_, std::move(session));
@@ -289,16 +354,21 @@ void VpuRecorder::set_color_config(quality::ColorConfig config) {
 
 bool VpuRecorder::offer(const FramePtr& frame) {
     const auto session = std::atomic_load(&session_);
-    return session && session->queue.offer(frame);
+    return session && session->accepting.load() && session->queue.offer(frame);
 }
 
 VpuStats VpuRecorder::stop() {
-    auto session = std::atomic_exchange(&session_, std::shared_ptr<Session>{});
-    if (!session) return {};
-    session->queue.finish();
+    const auto session = std::atomic_load(&session_);
+    if (!session || !session->worker.joinable()) return {};
+    session->finish();
     session->worker.join();
     session->stats.queue = session->queue.stats();
     return std::move(session->stats);
+}
+
+VpuStatusSnapshot VpuRecorder::status() const {
+    const auto session = std::atomic_load(&session_);
+    return session ? session->status() : VpuStatusSnapshot{};
 }
 
 bool write_snapshot(const std::filesystem::path& destination, const Frame& frame) {

@@ -2,7 +2,6 @@
 
 #include <condition_variable>
 #include <cstdint>
-#include <memory>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -13,13 +12,17 @@ template<class T>
 class LatestSlot {
 public:
     bool publish(T item) {
-        auto incoming = std::make_unique<T>(std::move(item));
+        std::optional<T> discarded;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (stopped_) return false;
-            if (value_) ++superseded_;
+            if (value_) {
+                discarded.emplace(std::move(*value_));
+                value_.reset();
+                ++superseded_;
+            }
+            value_.emplace(std::move(item));
             ++published_;
-            value_.swap(incoming);
         }
         ready_.notify_one();
         return true;
@@ -29,6 +32,7 @@ public:
         std::unique_lock<std::mutex> lock(mutex_);
         ready_.wait(lock, [this] { return stopped_ || value_; });
         auto item = std::move(value_);
+        value_.reset();
         lock.unlock();
         if (!item) return false;
         out = std::move(*item);
@@ -36,19 +40,26 @@ public:
     }
 
     std::optional<T> try_take() {
-        std::unique_lock<std::mutex> lock(mutex_);
-        auto item = std::move(value_);
-        lock.unlock();
-        if (!item) return std::nullopt;
-        return std::move(*item);
+        std::optional<T> item;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (value_) {
+                item.emplace(std::move(*value_));
+                value_.reset();
+            }
+        }
+        return item;
     }
 
     void stop() {
-        std::unique_ptr<T> discarded;
+        std::optional<T> discarded;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             stopped_ = true;
-            discarded = std::move(value_);
+            if (value_) {
+                discarded.emplace(std::move(*value_));
+                value_.reset();
+            }
         }
         ready_.notify_all();
     }
@@ -66,7 +77,7 @@ public:
 private:
     mutable std::mutex mutex_;
     std::condition_variable ready_;
-    std::unique_ptr<T> value_;
+    std::optional<T> value_;
     bool stopped_ = false;
     std::uint64_t published_ = 0;
     std::uint64_t superseded_ = 0;

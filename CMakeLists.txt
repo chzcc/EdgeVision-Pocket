@@ -43,6 +43,9 @@ endif()
 
 message(STATUS "Pocket P1-B: ${POCKET_PLATFORM}, ${CMAKE_SYSTEM_PROCESSOR}, ${POCKET_SANITIZER}")
 find_package(Threads REQUIRED)
+add_library(pocket_system STATIC src/system/power_thermal_sampler.cpp)
+target_include_directories(pocket_system PUBLIC src)
+
 add_library(pocket_record STATIC src/record/record_policy.cpp)
 target_include_directories(pocket_record PUBLIC src)
 target_link_libraries(pocket_record PUBLIC Threads::Threads)
@@ -176,6 +179,10 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(test_power_thermal_sampler tests/system/test_power_thermal_sampler.cpp)
+    target_link_libraries(test_power_thermal_sampler PRIVATE pocket_system)
+    add_test(NAME power_thermal_sampler COMMAND test_power_thermal_sampler)
+
     add_executable(test_frame_pool tests/common/test_frame_pool.cpp)
     target_link_libraries(test_frame_pool PRIVATE pocket_record)
     add_test(NAME frame_pool COMMAND test_frame_pool)
@@ -304,6 +311,10 @@ with tempfile.TemporaryDirectory(prefix='p7b-smoke-') as out:
 
     add_executable(test_record_and_snapshot tests/record/test_record_and_snapshot.cpp)
     target_link_libraries(test_record_and_snapshot PRIVATE pocket_record)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_sources(test_record_and_snapshot PRIVATE src/record/vpu_recorder.cpp)
+        target_compile_definitions(test_record_and_snapshot PRIVATE POCKET_TEST_VPU_ENCODER)
+    endif()
     add_test(NAME record_and_snapshot COMMAND test_record_and_snapshot)
 
     add_executable(test_pocket_orchestrator tests/app/test_pocket_orchestrator.cpp)

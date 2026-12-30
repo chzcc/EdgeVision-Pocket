@@ -321,6 +321,8 @@ PerfResult perf_tracking() {
     std::array<tracking::Detection, 12> expected{};
     std::vector<tracking::Detection> detections;
     detections.reserve(expected.size());
+    std::vector<tracking::TrackedObject> tracks;
+    tracks.reserve(expected.size());
     int tick = 0;
     return measure([&] {
         const int turn = tick % 48;
@@ -335,7 +337,7 @@ PerfResult perf_tracking() {
         }
         detections.assign(expected.begin(), expected.begin() + expected.size() - (drop ? 1 : 0));
         if (tick % 2 != 0) std::reverse(detections.begin(), detections.end());
-        const auto tracks = tracker.update(detections, static_cast<std::uint64_t>(++tick) * 33'333'333);
+        tracker.update_into(detections, static_cast<std::uint64_t>(++tick) * 33'333'333, tracks);
         if (tracks.size() != detections.size()) return false;
         for (std::size_t i = 0; i < tracks.size(); ++i) {
             const auto& track = tracks[i];

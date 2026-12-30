@@ -174,14 +174,38 @@ void smooth_deadzone_convergence() {
     cfg.smooth_deadzone = true;
     VisualServo servo(cfg);
     check_hold(sample(servo, 4.19), ServoStatus::InDeadzone);
-    int previous = 0;
-    for (const double angle : {4.19, 4.21, 4.25, 4.19, 2.19}) {
+    for (const double angle : {4.21, 4.25, 4.19, 3.0, 2.24, 2.21}) {
         const auto output = sample(servo, angle);
         CHECK(std::abs(output.yaw_err_deg - angle) < 1e-6);
-        CHECK(std::abs(output.rates.yaw - previous) < 2);
-        CHECK(output.rates.yaw == (angle == 4.25 ? 1 : 0));
-        previous = output.rates.yaw;
+        CHECK(output.status == ServoStatus::Active);
+        CHECK(output.rates.yaw == std::lround((angle - cfg.inner_deadzone_deg) * cfg.kp_yaw * 10));
     }
+    check_hold(sample(servo, 2.19), ServoStatus::InDeadzone);
+    check_hold(sample(servo, 4.19), ServoStatus::InDeadzone);
+
+    const auto at_inner = project(camera, std::tan(2.2 * rad), 0);
+    const auto at_outer = project(camera, std::tan(4.2 * rad), 0);
+    cfg.inner_deadzone_deg = std::abs(camera.compute_angular_error(at_inner, center, 0)->yaw_deg);
+    cfg.outer_deadzone_deg = std::abs(camera.compute_angular_error(at_outer, center, 0)->yaw_deg);
+    VisualServo boundary(cfg);
+    CHECK(boundary.compute(camera, at_outer, center, 0, 0).rates.yaw == 32);
+    check_hold(boundary.compute(camera, at_inner, center, 0, 0), ServoStatus::InDeadzone);
+
+    VisualServo noisy_smooth(cfg);
+    baseline.reset();
+    int prev_plain = 0, prev_smooth = 0, plain_reversals = 0, smooth_reversals = 0;
+    for (int i = 0; i < 20; ++i) {
+        const auto point = project(camera, std::tan((i % 2 ? -0.055 : 0.055) * rad),
+                                   std::tan((i % 2 ? 4.19 : 4.21) * rad));
+        const auto plain = baseline.compute(camera, point, center, i, i);
+        const auto smooth = noisy_smooth.compute(camera, point, center, i, i);
+        CHECK(smooth.status == ServoStatus::Active && smooth.rates.pitch < 0);
+        plain_reversals += prev_plain * plain.rates.yaw < 0;
+        smooth_reversals += prev_smooth * smooth.rates.yaw < 0;
+        prev_plain = plain.rates.yaw;
+        prev_smooth = smooth.rates.yaw;
+    }
+    CHECK(plain_reversals == 19 && smooth_reversals == 0);
 
     servo.reset();
     double angle = 8.0;
@@ -190,15 +214,15 @@ void smooth_deadzone_convergence() {
     for (std::uint64_t step = 0; step < 200; ++step) {
         const auto out = sample(servo, angle, step * 50 * ms);
         CHECK(out.rates.yaw >= 0 && out.rates.pitch == 0);
-        if (out.status == ServoStatus::InDeadzone) settled = true;
-        if (settled) check_hold(out, ServoStatus::InDeadzone);
+        if (out.rates.yaw == 0) settled = true;
+        if (settled) CHECK(out.rates.yaw == 0);
         // A first-order actuator with a 450 ms time constant retains some speed as the command tapers.
         speed += (out.rates.yaw / 10.0 - speed) * (0.05 / 0.45);
         const double next = angle - speed * 0.05;
         CHECK(next > 0 && next <= angle);
         angle = next;
     }
-    CHECK(settled && angle < cfg.outer_deadzone_deg && speed < 1e-6);
+    CHECK(settled && angle < cfg.inner_deadzone_deg + 0.05 && speed < 1e-6);
 }
 
 GateConfig gate_config() {

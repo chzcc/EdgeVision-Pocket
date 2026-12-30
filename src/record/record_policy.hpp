@@ -29,6 +29,11 @@ struct RecordStats {
 
 class BoundedRecordQueue {
 public:
+    struct LiveStats {
+        std::uint64_t dropped;
+        std::size_t depth;
+    };
+
     explicit BoundedRecordQueue(std::size_t capacity);
 
     // Capture offers owned pixels without waiting for the consumer or holding an SDK lease.
@@ -38,6 +43,7 @@ public:
     void abort();
     bool check_space(std::uint64_t free_bytes, std::uint64_t min_free_mib);
     RecordStats stats() const;
+    LiveStats live_stats() const;
 
 private:
     mutable std::mutex mutex_;
@@ -50,6 +56,8 @@ private:
     bool finished_ = false;
     RecordStats stats_{};
     std::atomic<std::uint64_t> busy_{0};
+    std::atomic<std::uint64_t> dropped_{0};
+    std::atomic<std::size_t> live_depth_{0};
 };
 
 // Owned and accessed by the observation producer.

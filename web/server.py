@@ -285,6 +285,8 @@ class Studio:
         self.record_state_lock = threading.Lock()
         self.record_started = None
         self.record_sample = None
+        self.system_lock = threading.Lock()
+        self.system_cache = None
         self.mock_lock = threading.Lock()
         self.mock_key = self.mock_sample = None
         self.mock_active = False
@@ -550,14 +552,25 @@ class Studio:
         return (*rates, guard)
 
     def _system(self, bridge):
+        pid = bridge.process.pid if bridge else None
+        with self.system_lock:
+            now = time.monotonic()
+            cached = self.system_cache
+            if cached is not None and cached[0] == pid and now < cached[1]:
+                return dict(cached[2])
+            stats = self._read_system(pid)
+            self.system_cache = (pid, now + 1.0, stats)
+            return dict(stats)
+
+    def _read_system(self, pid):
         path = self.record_dir or WEB
         try:
             free = shutil.disk_usage(path).free // (1024 * 1024)
         except OSError:
             free = None
         stats = dict(fd=None, rss_kib=None, temp_c=None, disk_mib=free)
-        if bridge:
-            proc = Path("/proc") / str(bridge.process.pid)
+        if pid is not None:
+            proc = Path("/proc") / str(pid)
             try:
                 stats["fd"] = sum(1 for _ in (proc / "fd").iterdir())
                 rss = next(row for row in (proc / "status").read_text().splitlines() if row.startswith("VmRSS:"))

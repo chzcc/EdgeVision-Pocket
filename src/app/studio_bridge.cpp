@@ -54,6 +54,7 @@
 #include <jerror.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <time.h>
@@ -277,10 +278,32 @@ struct CaptureStatus {
     std::uint64_t frames = 0;
 };
 
+class FrameWakeup {
+public:
+    FrameWakeup() : fd(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {
+        if (fd < 0) throw std::runtime_error("Studio frame eventfd failed");
+    }
+    ~FrameWakeup() { close(fd); }
+    FrameWakeup(const FrameWakeup&) = delete;
+    FrameWakeup& operator=(const FrameWakeup&) = delete;
+
+    void notify() const {
+        const std::uint64_t event = 1;
+        while (write(fd, &event, sizeof(event)) < 0 && errno == EINTR) {}
+    }
+
+    void consume() const {
+        std::uint64_t events;
+        while (read(fd, &events, sizeof(events)) < 0 && errno == EINTR) {}
+    }
+
+    const int fd;
+};
+
 class Capture {
 public:
-    Capture(X5Camera& camera, record::VpuRecorder& recorder)
-        : camera_(camera), recorder_(recorder), worker_([this] { run(); }) {}
+    Capture(X5Camera& camera, record::VpuRecorder& recorder, const FrameWakeup& wakeup)
+        : camera_(camera), recorder_(recorder), wakeup_(wakeup), worker_([this] { run(); }) {}
     ~Capture() { stop(); }
 
     void stop() {
@@ -318,19 +341,23 @@ private:
                 if (detection) {
                     ++captured;
                     frames.publish(std::move(detection));
+                    wakeup_.notify();
                 }
                 FramePtr preview;
                 std::uint64_t gen = 0;
                 {
                     const auto lease = camera_.acquire(X5Camera::Stream::preview, 40);
                     gen = recording_gen_.load(std::memory_order_relaxed);
-                    if (lease && gen != 0) {
+                    if (lease && gen != 0 && recorder_.status().state != record::VpuState::Failed) {
                         preview = copy_frame(record_pool_, lease, record::record_width, record::record_height);
                     }
                 }
                 if (preview) {
                     std::lock_guard<std::mutex> lock(record_mutex_);
-                    if (recording_gen_.load(std::memory_order_relaxed) == gen) recorder_.offer(preview);
+                    if (recording_gen_.load(std::memory_order_relaxed) == gen && !recorder_.offer(preview) &&
+                        recorder_.status().state == record::VpuState::Failed) {
+                        recording_gen_.store(0, std::memory_order_relaxed);
+                    }
                 }
                 std::lock_guard<std::mutex> lock(status_mutex_);
                 status_ = {camera_.stats(), captured};
@@ -338,11 +365,13 @@ private:
         } catch (const std::exception& error) {
             std::cerr << "Studio capture: " << error.what() << '\n';
             failed.store(true);
+            wakeup_.notify();
         }
     }
 
     X5Camera& camera_;
     record::VpuRecorder& recorder_;
+    const FrameWakeup& wakeup_;
     common::FramePool detection_pool_{5, inference::yolo_frame_bytes};
     common::FramePool record_pool_{6, record::record_bytes};
     std::atomic<bool> stopping_{false};
@@ -495,32 +524,38 @@ public:
 
     ~PreviewWorker() { stop(); }
 
-    void submit(const std::vector<std::uint8_t>& nv12, bool eis_enabled, const eis::EisCropWindow& eis_win,
-                bool write_nv12, std::uint64_t pts_ns, quality::ColorConfig color) {
+    void submit(FramePtr frame, bool eis_enabled, const eis::EisCropWindow& eis_win,
+                bool write_nv12, quality::ColorConfig color) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (stopping_ || failed.load()) return;
             if (has_pending_) ++drops;
-            fill(slots_[pending_slot_], nv12, eis_enabled, eis_win, write_nv12, pts_ns, color);
+            auto& slot = slots_[pending_slot_];
+            slot.frame.swap(frame);
+            slot.eis_enabled = eis_enabled;
+            slot.eis_win = eis_win;
+            slot.write_nv12 = write_nv12;
+            slot.color = color;
             has_pending_ = true;
         }
         ready_.notify_one();
     }
 
     // Startup waits for the worker to publish before emitting ready telemetry.
-    void publish_sync(const std::vector<std::uint8_t>& nv12, bool eis_enabled,
-                      const eis::EisCropWindow& eis_win, bool write_nv12, std::uint64_t pts_ns,
-                      quality::ColorConfig color) {
-        submit(nv12, eis_enabled, eis_win, write_nv12, pts_ns, color);
+    void publish_sync(const FramePtr& frame, bool eis_enabled,
+                      const eis::EisCropWindow& eis_win, bool write_nv12, quality::ColorConfig color) {
+        submit(frame, eis_enabled, eis_win, write_nv12, color);
         std::unique_lock<std::mutex> lock(mutex_);
         ready_.wait(lock, [this] { return published.load() || failed.load() || stopping_; });
         if (!published.load()) throw std::runtime_error("cannot publish initial Studio preview");
     }
 
     void stop() {
+        FramePtr pending;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             stopping_ = true;
+            pending.swap(slots_[pending_slot_].frame);
         }
         ready_.notify_one();
         if (worker_.joinable()) worker_.join();
@@ -533,49 +568,38 @@ public:
 
 private:
     struct PreviewJob {
-        std::vector<std::uint8_t> nv12 = std::vector<std::uint8_t>(inference::yolo_frame_bytes);
+        FramePtr frame;
         std::vector<std::uint8_t> stabilized = std::vector<std::uint8_t>(inference::yolo_frame_bytes);
         bool eis_enabled = false;
         eis::EisCropWindow eis_win{};
-        std::uint64_t frame_pts_ns = 0;
         bool write_nv12 = false;
         quality::ColorConfig color{};
     };
 
-    static void fill(PreviewJob& slot, const std::vector<std::uint8_t>& nv12, bool eis_enabled,
-                     const eis::EisCropWindow& eis_win, bool write_nv12, std::uint64_t pts_ns,
-                     quality::ColorConfig color) {
-        std::copy_n(nv12.data(), slot.nv12.size(), slot.nv12.data());
-        slot.eis_enabled = eis_enabled;
-        slot.eis_win = eis_win;
-        slot.write_nv12 = write_nv12;
-        slot.frame_pts_ns = pts_ns;
-        slot.color = color;
-    }
-
-    void publish(PreviewJob& slot) {
+    void publish(PreviewJob& slot, const record::Frame& frame) {
+        const auto& nv12 = frame.nv12;
         if (slot.write_nv12) {
             const int fd = open(nv12_tmp_.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
             if (fd < 0) throw std::runtime_error("cannot open Studio NV12 preview");
             std::size_t bytes = 0;
-            while (bytes < slot.nv12.size()) {
-                const auto written = write(fd, slot.nv12.data() + bytes, slot.nv12.size() - bytes);
+            while (bytes < nv12.size()) {
+                const auto written = write(fd, nv12.data() + bytes, nv12.size() - bytes);
                 if (written < 0 && errno == EINTR) continue;
                 if (written <= 0) break;
                 bytes += static_cast<std::size_t>(written);
             }
-            if (close(fd) != 0 || bytes != slot.nv12.size()) {
+            if (close(fd) != 0 || bytes != nv12.size()) {
                 throw std::runtime_error("cannot write Studio NV12 preview");
             }
             fs::rename(nv12_tmp_, nv12_destination_);
         }
         const bool stabilized = slot.eis_enabled && slot.eis_win.w > 0 &&
-            eis_.crop_and_resize_nv12(slot.nv12.data(), width, height, slot.eis_win, slot.stabilized.data());
+            eis_.crop_and_resize_nv12(nv12.data(), width, height, slot.eis_win, slot.stabilized.data());
         if (!(slot.color == color_config_)) {
             color_pipeline_ = quality::ColorPipeline(slot.color);
             color_config_ = slot.color;
         }
-        jpeg_.publish(stabilized ? slot.stabilized : slot.nv12, slot.frame_pts_ns, color_pipeline_,
+        jpeg_.publish(stabilized ? slot.stabilized : nv12, frame.pts_ns, color_pipeline_,
                       slot.color.split_preview ? width / 2 : -1);
     }
 
@@ -587,11 +611,13 @@ private:
                 ready_.wait(lock, [this] { return stopping_ || has_pending_; });
                 if (stopping_) return;
                 auto& slot = slots_[pending_slot_];
+                auto frame = std::move(slot.frame);
                 pending_slot_ = 1 - pending_slot_;
                 has_pending_ = false;
                 lock.unlock();
-                pts_ns = slot.frame_pts_ns;
-                publish(slot);
+                pts_ns = frame->pts_ns;
+                publish(slot, *frame);
+                frame.reset();
                 published_jpeg_pts_ns.store(pts_ns);
                 {
                     std::lock_guard<std::mutex> done(mutex_);
@@ -767,7 +793,7 @@ public:
         const bool had_subject = selector_.state() == tracking::SubjectState::Locked;
         frame_ = std::move(frame);
         if (!infer_this_frame(now_ns())) {
-            update_eis();
+            if (eis_enabled_) update_eis();
             return false;
         }
         if (pose_detector_) {
@@ -777,7 +803,7 @@ public:
             inference::rotate_pose_detections_180(pose_detections_);
             pose_boxes_.clear();
             for (const auto& pose : pose_detections_) pose_boxes_.push_back(pose.box);
-            tracks_ = tracker_.update(pose_boxes_, frame_->pts_ns);
+            tracker_.update_into(pose_boxes_, frame_->pts_ns, tracks_);
         } else if (detector_) {
             if (!inference::rotate_nv12_180(frame_->nv12.data(), legacy_rotation_.data(), width, height)) {
                 throw std::runtime_error("invalid Studio NV12 rotation");
@@ -789,7 +815,7 @@ public:
                 return d.class_id != 0;
             }), detections.end());
             inference::rotate_detections_180(detections);
-            tracks_ = tracker_.update(detections, frame_->pts_ns);
+            tracker_.update_into(detections, frame_->pts_ns, tracks_);
         }
         if (pose_detector_ || detector_) ++infer_frames_;
         const auto now = now_ns();
@@ -909,8 +935,7 @@ public:
             sharpness_ = quality::SharpnessEvaluator::evaluate_y_plane(frame_->nv12.data(), width, height, width, roi);
             update_iq();
             if (first_publish) {
-                preview_worker_.publish_sync(frame_->nv12, eis_enabled_, eis_win_, opts_.write_nv12,
-                                             frame_->pts_ns, color_config());
+                preview_worker_.publish_sync(frame_, eis_enabled_, eis_win_, opts_.write_nv12, color_config());
             }
         }
         const auto elapsed = now - previous_ns_;
@@ -970,17 +995,19 @@ public:
         out.quoted(sharpness_label());
         out << '}';
         iq_json(out);
-        out << ",\"record\":{\"active\":" << recording_ << ",\"encoded\":" << record_stats_.encoded
-            << ",\"error\":";
-        out.quoted(record_stats_.error);
+        const auto live = recorder_.status();
+        out << ",\"record\":{\"active\":" << (recording_ && live.state != record::VpuState::Failed)
+            << ",\"encoded\":" << live.encoded << ",\"state\":";
+        out.quoted(record_state_name(live.state));
+        out << ",\"dropped\":" << live.dropped << ",\"queue_depth\":" << live.queue_depth << ",\"error\":";
+        out.quoted(live.error.empty() ? record_stats_.error : live.error);
         out << "}}";
         std::cout.write(telemetry_buf_.data(), static_cast<std::streamsize>(telemetry_buf_.size()));
         std::cout.put('\n');
         std::cout.flush();
         if (should_publish) {
             if (!first_publish) {
-                preview_worker_.submit(frame_->nv12, eis_enabled_, eis_win_, opts_.write_nv12,
-                                       frame_->pts_ns, color_config());
+                preview_worker_.submit(frame_, eis_enabled_, eis_win_, opts_.write_nv12, color_config());
             }
             published_ = frame_->pts_ns;
             last_preview_ns_ = now;
@@ -1128,8 +1155,9 @@ private:
     }
 
     bool infer_this_frame(std::uint64_t now) {
+        const bool record_active = recording_ && recorder_.status().state != record::VpuState::Failed;
         if (!eco_mode_ || selector_.state() == tracking::SubjectState::Locked ||
-            auto_lock_ || recording_ || !tracks_.empty()) mark_activity(now);
+            auto_lock_ || record_active || !tracks_.empty()) mark_activity(now);
         if ((!detector_ && !pose_detector_) || now - last_activity_ns_ < idle_ns) return true;
         eco_active_ = true;
         return ++eco_skip_ % 3 == 0;
@@ -1390,7 +1418,12 @@ private:
 
     void start_recording() {
         mark_activity(now_ns());
-        if (recording_) return;
+        if (recording_) {
+            if (recorder_.status().state != record::VpuState::Failed) return;
+            capture_.set_recording(false);
+            recording_ = false;
+            record_stats_ = recorder_.stop();
+        }
         if (!frame_ || now_ns() - frame_->pts_ns > fresh_ns) throw std::runtime_error("no fresh camera frame");
         const auto stamp = std::chrono::system_clock::now().time_since_epoch().count();
         const auto stem = opts_.records / ("studio-" + std::to_string(stamp) + "-" + std::to_string(getpid()));
@@ -1398,6 +1431,18 @@ private:
         recording_ = true;
         record_stats_ = {};
         capture_.set_recording(true);
+    }
+
+    static const char* record_state_name(record::VpuState state) {
+        switch (state) {
+            case record::VpuState::Idle: return "idle";
+            case record::VpuState::Starting: return "starting";
+            case record::VpuState::Recording: return "recording";
+            case record::VpuState::Draining: return "draining";
+            case record::VpuState::Stopped: return "stopped";
+            case record::VpuState::Failed: return "failed";
+        }
+        return "unknown";
     }
 
     const char* sharpness_label() const {
@@ -1489,12 +1534,7 @@ private:
     static constexpr std::uint64_t session_ = 1;
 };
 
-void command_input(Studio& studio, std::string& pending, int timeout_ms) {
-    pollfd input{STDIN_FILENO, POLLIN, 0};
-    const auto ready = poll(&input, 1, timeout_ms);
-    if (ready < 0 && errno != EINTR) throw std::runtime_error("Studio command poll failed");
-    if (ready <= 0) return;
-    if (!(input.revents & (POLLIN | POLLHUP))) throw std::runtime_error("Studio command pipe failed");
+void command_input(Studio& studio, std::string& pending) {
     std::array<char, 4096> bytes{};
     const auto count = read(STDIN_FILENO, bytes.data(), bytes.size());
     if (count < 0 && errno == EINTR) return;
@@ -1521,7 +1561,8 @@ int run(const Options& opts) {
     bool ok = true;
     {
         record::VpuRecorder recorder;
-        Capture capture(camera, recorder);
+        const FrameWakeup wakeup;
+        Capture capture(camera, recorder, wakeup);
         Studio studio(opts, capture, recorder, detector.get(), pose_detector.get(), camera.isp_vnode_handle());
         std::cout << std::boolalpha;
         std::uint64_t due = 0;
@@ -1529,13 +1570,25 @@ int run(const Options& opts) {
         try {
             while (!interrupted.load(std::memory_order_relaxed) && !studio.quitting &&
                    !capture.failed.load() && !studio.preview_failed() && std::cout) {
+                std::array<pollfd, 2> inputs{{{STDIN_FILENO, POLLIN, 0}, {wakeup.fd, POLLIN, 0}}};
+                const auto before_wait = now_ns();
+                const int timeout_ms = due > before_wait
+                    ? static_cast<int>((due - before_wait + 999'999) / 1'000'000) : 0;
+                if (poll(inputs.data(), inputs.size(), timeout_ms) < 0) {
+                    if (errno == EINTR) continue;
+                    throw std::runtime_error("Studio event poll failed");
+                }
+                if (interrupted.load(std::memory_order_relaxed) || capture.failed.load()) break;
+                if (inputs[1].revents & POLLIN) wakeup.consume();
+                else if (inputs[1].revents) throw std::runtime_error("Studio frame event failed");
                 bool processed_frame = false;
                 bool subject_lost = false;
                 if (auto frame = capture.frames.try_take()) {
                     subject_lost = studio.process(std::move(*frame));
                     processed_frame = true;
                 }
-                command_input(studio, pending, processed_frame ? 0 : 10);
+                if (inputs[0].revents & (POLLIN | POLLHUP)) command_input(studio, pending);
+                else if (inputs[0].revents) throw std::runtime_error("Studio command pipe failed");
                 if (studio.quitting || studio.preview_failed()) break;
                 const auto now = now_ns();
                 if (processed_frame || subject_lost || now >= due) {

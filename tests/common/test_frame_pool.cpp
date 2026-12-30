@@ -37,9 +37,10 @@ void reuse_and_fallback() {
     const auto* address = alias.get();
     const auto* pixels = alias->nv12.data();
     first.reset();
-    CHECK(pool.stats().returned == 0);
+    CHECK(pool.stats().returned == 0 && pool.stats().outstanding == 1);
     auto overflow = acquire(pool, 2);
     CHECK(overflow.get() != address);
+    CHECK(pool.stats().outstanding == 2);
     overflow.reset();
     overflow = acquire(pool, 3);
     CHECK(overflow.get() != address && pool.stats().allocated == 3);
@@ -52,6 +53,8 @@ void reuse_and_fallback() {
     overflow.reset();
     const auto stats = pool.stats();
     CHECK(stats.acquired == 4 && stats.reused == 1 && stats.allocated == 3 && stats.returned == 4);
+    CHECK(stats.outstanding == 0 && stats.peak_outstanding == 2);
+    CHECK(stats.pool_misses == 3 && stats.overflow_allocs == 2);
 }
 
 void concurrent_borrow_and_return() {
@@ -77,14 +80,18 @@ void concurrent_borrow_and_return() {
     const auto stats = pool.stats();
     CHECK(stats.acquired == workers * iterations && stats.returned == stats.acquired);
     CHECK(stats.allocated >= workers && stats.reused > 0 && stats.reused + stats.allocated == stats.acquired);
+    CHECK(stats.outstanding == 0 && stats.peak_outstanding == workers);
 }
 
 void frames_outlive_pool() {
     FramePtr pooled, overflow;
     {
-        FramePool pool(1, frame_bytes);
+        FramePool pool(1, frame_bytes, true);
+        CHECK(pool.stats().allocated == 1 && pool.stats().outstanding == 0);
         pooled = acquire(pool, 5);
+        CHECK(pool.stats().pool_misses == 0 && pool.stats().overflow_allocs == 0);
         overflow = acquire(pool, 6);
+        CHECK(pool.stats().pool_misses == 1 && pool.stats().overflow_allocs == 1);
     }
     check_frame(pooled, 5);
     check_frame(overflow, 6);

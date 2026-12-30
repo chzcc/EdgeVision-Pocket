@@ -1,4 +1,7 @@
 #include "record/record_policy.hpp"
+#ifdef POCKET_TEST_VPU_ENCODER
+#include "record/vpu_recorder.hpp"
+#endif
 
 #include <chrono>
 #include <cstdlib>
@@ -141,6 +144,61 @@ void snapshot_invalid_observation() {
     require(snapshots.observe(obs, obs.observed_ns, ring).status == ShotStatus::waiting,
             "observation gap counted toward dwell");
 }
+
+#ifdef POCKET_TEST_VPU_ENCODER
+void recorder_status() {
+    using namespace std::chrono_literals;
+    auto temporary = (std::filesystem::temp_directory_path() / "pocket-vpu-XXXXXX").string();
+    require(mkdtemp(temporary.data()) != nullptr, "cannot create recorder fixture");
+    const std::filesystem::path directory(temporary);
+    VpuRecorder recorder;
+    const auto wait_for = [&](auto predicate) {
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (!predicate()) {
+            require(std::chrono::steady_clock::now() < deadline, "recorder fixture timed out");
+            std::this_thread::sleep_for(1ms);
+        }
+    };
+    require(recorder.status().state == VpuState::Idle, "new recorder is not idle");
+    recorder.start(directory / "recording", {2, 250, 0});
+    const auto started = recorder.status().state;
+    require(started == VpuState::Starting || started == VpuState::Recording, "invalid startup state");
+    wait_for([&] { return recorder.status().state == VpuState::Recording; });
+
+    const auto pixels = std::vector<std::uint8_t>(record_bytes);
+    const auto submit = [&](std::uint32_t id, std::uint64_t pts) {
+        const auto input = std::make_shared<Frame>(Frame{id, pts, pixels});
+        wait_for([&] { return recorder.offer(input); });
+    };
+    submit(1, 1000);
+    submit(2, 2000);
+    const auto duplicate = std::make_shared<Frame>(Frame{3, 2000, pixels});
+    require(!recorder.offer(duplicate), "recorder accepted duplicate PTS");
+    const auto live = recorder.status();
+    require(live.state == VpuState::Recording && live.queue_depth <= 2 && live.dropped >= 1,
+            "recording queue depth or drops not reported");
+
+    VpuStats final;
+    std::thread stopping([&] { final = recorder.stop(); });
+    wait_for([&] { return recorder.status().state == VpuState::Draining; });
+    stopping.join();
+    const auto stopped = recorder.status();
+    require(stopped.state == VpuState::Stopped && stopped.queue_depth == 0 && stopped.encoded == 2 &&
+            stopped.encoded == final.encoded && stopped.last_pts_us == 1 && stopped.error.empty(),
+            "recorder did not retain the drained result");
+
+    recorder.start(directory / "invalid", {2, 0, 0});
+    const auto malformed = frame(5, 5000);
+    wait_for([&] { return recorder.offer(malformed); });
+    wait_for([&] { return recorder.status().state == VpuState::Failed; });
+    require(!recorder.offer(malformed), "failed recorder accepted another frame");
+    require(recorder.status().error == "invalid 1080p NV12 size" && recorder.status().queue_depth == 0,
+            "recorder error or failure depth not reported");
+    require(recorder.stop().error == "invalid 1080p NV12 size" && recorder.status().state == VpuState::Failed,
+            "recorder lost the failure when stopped");
+    std::filesystem::remove_all(directory);
+}
+#endif
 }
 
 int main() {
@@ -148,5 +206,8 @@ int main() {
     record_space();
     snapshot_epochs();
     snapshot_invalid_observation();
+#ifdef POCKET_TEST_VPU_ENCODER
+    recorder_status();
+#endif
     std::cout << "record backpressure and 20 snapshot epochs passed\n";
 }

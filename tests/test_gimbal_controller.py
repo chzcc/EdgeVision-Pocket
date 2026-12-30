@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from web.gimbal_controller import (FEEDBACK_NS, FOLLOW_BRIDGE_HOLD_NS, Feedback,
-                                   GimbalController, PERIOD_NS, SerialPort, request_frame)
+                                   GimbalController, PERIOD_NS, PITCH_LIMIT, SerialPort, YAW_LIMIT, request_frame)
 
 
 class SimulatedXfPort:
@@ -47,6 +47,43 @@ class FollowPersistenceTest(unittest.TestCase):
         for lock_yaw, expected in ((False, 0x00), (True, 0x90)):
             packet = request_frame(0.0, 0.0, lock_yaw=lock_yaw)
             self.assertEqual(struct.unpack_from("<BhBhBh", packet, 4), (0x90, 0, 0x90, 0, expected, 0))
+
+    def test_each_follow_soft_limit_zeros_both_shaped_axes_on_the_wire(self):
+        for feedback, plan in ((Feedback(mtr_yaw=YAW_LIMIT), (6, 6)),
+                               (Feedback(mtr_yaw=-YAW_LIMIT), (-6, 6)),
+                               (Feedback(mtr_pitch=-PITCH_LIMIT), (6, 6)),
+                               (Feedback(mtr_pitch=PITCH_LIMIT), (6, -6)),
+                               (Feedback(mtr_yaw=YAW_LIMIT, mtr_pitch=PITCH_LIMIT), (6, -6))):
+            with self.subTest(feedback=feedback):
+                self.setUp()
+                self.plan = plan
+                self.controller.follow_slew = True
+                for _ in range(5):
+                    self.now += PERIOD_NS
+                    self.controller.tick()
+                self.assertTrue(all(self.controller.output))
+                self.controller.feedback = feedback
+                self.now += PERIOD_NS
+                self.controller.tick()
+                self.assert_packet("90 90 90")
+                self.assertTrue(self.controller.snapshot()["boundary_hold"])
+                self.assertEqual(self.controller.epoch, self.epoch)
+                self.plan = tuple(-rate for rate in plan)
+                self.controller.feedback = feedback
+                self.now += PERIOD_NS
+                self.controller.tick()
+                self.assertEqual(self.controller.output, tuple(0.3 if rate > 0 else -0.3 for rate in self.plan))
+
+    def test_uart_tick_reports_stage_timestamps_and_rolling_lateness(self):
+        for delay_ms in range(1, 21):
+            self.now += PERIOD_NS
+            self.controller.tick(scheduled_ns=self.now - delay_ms * 1_000_000)
+        snapshot = self.controller.snapshot()
+        self.assertEqual(snapshot["scheduled_tick_ns"], self.now - 20_000_000)
+        for name in ("worker_wakeup_ns", "decision_ns", "write_begin_ns", "write_end_ns", "feedback_received_ns"):
+            self.assertEqual(snapshot[name], self.now)
+        self.assertEqual([snapshot[key] for key in ("lateness_p50_ms", "lateness_p95_ms",
+                                                    "lateness_p99_ms", "lateness_max_ms")], [10, 19, 20, 20])
 
     def test_serial_port_only_writes_observe_when_unexpected_bytes_are_pending(self):
         port = SerialPort.__new__(SerialPort)
