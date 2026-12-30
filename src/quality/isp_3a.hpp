@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 namespace pocket::quality {
 
@@ -25,6 +26,7 @@ struct Isp3AConfig {
     float max_ev_step = 0.35f;
     float max_wb_correction = 0.15f;
     int subsample_step = 2;
+    std::uint32_t min_neutral_samples = 16;
 };
 
 struct Isp3AMetrics {
@@ -49,9 +51,19 @@ public:
     Isp3AMetrics analyze(const std::uint8_t* nv12, int width, int height, int stride,
                          std::optional<Rect> face_roi, float motion_px_s, ColorSpec spec,
                          bool face_priority = true);
+    Isp3AMetrics analyze_timed(const std::uint8_t* nv12, int width, int height, int stride,
+                               std::uint64_t now_ns, std::optional<Rect> face_roi, float motion_px_s,
+                               ColorSpec spec, bool face_priority = true);
 
 private:
+    enum class Cast { Neutral, Warm, Cool };
     Isp3AConfig config_{};
+    int grid_width_ = 0;
+    std::vector<std::uint8_t> x_grid_;
+    std::optional<std::uint64_t> previous_ns_;
+    std::optional<float> previous_luma_p50_;
+    Cast cast_ = Cast::Neutral;
+    bool moving_ = false;
     float ev_bias_ = 0.0f;
     float r_gain_ = 1.0f;
     float b_gain_ = 1.0f;

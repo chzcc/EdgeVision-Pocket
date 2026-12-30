@@ -591,8 +591,7 @@ class StudioLifecycleTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             bridge = Bridge.__new__(Bridge)
             bridge.runtime = Path(directory)
-            bridge.condition = threading.Condition()
-            bridge.recent_jpegs = deque(maxlen=6)
+            bridge._init_jpeg_cache()
             bridge.ready = lambda: True
             mono_ns = time.perf_counter_ns()
             bridge.latest = {"camera": {"jpeg_pts_ns": mono_ns}}
@@ -602,7 +601,10 @@ class StudioLifecycleTest(unittest.TestCase):
                       + stamp.to_bytes(8, "big") + bytes([i]) + b"\xff\xd9"
                       for i, stamp in enumerate(cached_ns)]
             for jpeg in frames:
-                image.write_bytes(jpeg)
+                replacement = image.with_suffix(".tmp")
+                replacement.write_bytes(jpeg)
+                replacement.replace(image)
+                bridge._load_jpeg()
                 self.assertEqual(bridge.jpeg(), jpeg)
             self.assertEqual(len(bridge.recent_jpegs), 6)
             stamp, data = bridge.preset_jpeg(cached_ns[2], -1)
@@ -613,6 +615,7 @@ class StudioLifecycleTest(unittest.TestCase):
             self.assertIsNone(bridge.preset_jpeg(cached_ns[-1] + 1, -1))
             self.assertIsNone(bridge.preset_jpeg(cached_ns[0] - 1_000_000_000, -1))
             image.write_bytes(b"corrupt")
+            bridge._load_jpeg()
             self.assertIsNone(bridge.jpeg())
             self.assertEqual(bridge.preset_jpeg(cached_ns[-1], -1)[1], frames[-1])
             with patch("web.server.time.perf_counter_ns", return_value=mono_ns + 1_000_000_000):
@@ -622,17 +625,48 @@ class StudioLifecycleTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             bridge = Bridge.__new__(Bridge)
             bridge.runtime = Path(directory)
-            bridge.condition = threading.Condition()
-            bridge.recent_jpegs = deque(maxlen=6)
+            bridge._init_jpeg_cache()
             bridge.ready = lambda: True
             bridge.latest = {}
             jpeg = b"\xff\xd8legacy\xff\xd9"
             (bridge.runtime / "live.jpg").write_bytes(jpeg)
             with patch("web.server.time.perf_counter_ns", return_value=1_000_000_000):
+                bridge._load_jpeg()
                 self.assertEqual(bridge.jpeg(), jpeg)
             with patch("web.server.time.perf_counter_ns", return_value=1_010_000_000):
                 self.assertIsNone(bridge.preset_jpeg(1_000_000_001, -1))
             self.assertEqual(list(bridge.recent_jpegs), [(1_000_000_000, jpeg)])
+
+    def test_mjpeg_subscribers_share_one_file_read_per_sequence(self):
+        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=4) as pool:
+            bridge = Bridge.__new__(Bridge)
+            bridge.runtime = Path(directory)
+            bridge._init_jpeg_cache()
+            bridge.ready = lambda: True
+            bridge.latest = {}
+            stopping = threading.Event()
+            image = bridge.runtime / "live.jpg"
+            for seq in (1, 2):
+                barrier = threading.Barrier(5, timeout=2)
+
+                def reader(after_seq):
+                    barrier.wait()
+                    return bridge.wait_jpeg(after_seq, stopping)
+
+                futures = [pool.submit(reader, seq - 1) for _ in range(4)]
+                barrier.wait()
+                data = b"\xff\xd8" + bytes((seq, 0)) + b"\xff\xd9"
+                temp = image.with_suffix(".tmp")
+                temp.write_bytes(data)
+                temp.replace(image)
+                original_open = Path.open
+                with patch.object(Path, "open", autospec=True, side_effect=original_open) as opened:
+                    bridge._load_jpeg()
+                    bridge._load_jpeg()
+                    entries = [future.result(timeout=2) for future in futures]
+                    opened.assert_called_once_with(image, "rb")
+                self.assertEqual((entries[0][0], entries[0][2]), (seq, data))
+                self.assertTrue(all(entry is entries[0] for entry in entries))
 
     def test_preset_saver_keeps_final_shot_without_waiting_in_control(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -860,6 +894,8 @@ class StudioLifecycleTest(unittest.TestCase):
                 controller.follow(True, epoch=controller.epoch, sequence=1)
                 now += PERIOD_NS
                 controller.tick()
+                now += PERIOD_NS
+                controller.tick()
                 self.assertTrue(any(controller.output))
                 port.write.reset_mock()
                 now += PERIOD_NS
@@ -923,6 +959,8 @@ class StudioLifecycleTest(unittest.TestCase):
         now += 1
         controller.follow(True, epoch=controller.epoch, sequence=1)
         controller.tick()
+        now += PERIOD_NS
+        controller.tick()
         self.assertNotEqual(controller.output, (0, 0))
         now += PERIOD_NS
         bridge.latest = {**bridge.latest, "tracks": [], "framing": {"anchor": None},
@@ -942,6 +980,8 @@ class StudioLifecycleTest(unittest.TestCase):
         now += PERIOD_NS
         controller.tick()
         self.assertEqual((controller.state, studio.subject_id, studio.subject_epoch), ("FOLLOW", 8, 2))
+        now += PERIOD_NS
+        controller.tick()
         self.assertNotEqual(controller.output, (0, 0))
         bridge.latest = {**bridge.latest, "subject_epoch": 3}
         self.assertIsNone(studio._follow_plan(bridge, now, Feedback()))
@@ -970,7 +1010,9 @@ class StudioLifecycleTest(unittest.TestCase):
             data = studio.telemetry()
             self.assertEqual(data["eis"], media.latest["eis"])
             self.assertEqual(data["gesture"], media.latest["gesture"])
-            self.assertEqual(data["bpu"], media.latest["bpu"])
+            self.assertTrue(media.latest["bpu"].items() <= data["bpu"].items())
+            self.assertEqual(data["bpu"]["power_tier"], "active")
+            self.assertEqual(data["bpu"]["thermal_state"], "normal")
             self.assertIn("elapsed_s", data["record"])
             self.assertIsNotNone(studio.record_started)
             self.assertTrue(studio.status()["recording"])

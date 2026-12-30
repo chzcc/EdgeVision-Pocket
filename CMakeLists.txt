@@ -43,7 +43,7 @@ endif()
 
 message(STATUS "Pocket P1-B: ${POCKET_PLATFORM}, ${CMAKE_SYSTEM_PROCESSOR}, ${POCKET_SANITIZER}")
 find_package(Threads REQUIRED)
-add_library(pocket_system STATIC src/system/power_thermal_sampler.cpp)
+add_library(pocket_system STATIC src/system/power_thermal_sampler.cpp src/system/power_governor.cpp)
 target_include_directories(pocket_system PUBLIC src)
 
 add_library(pocket_record STATIC src/record/record_policy.cpp)
@@ -173,7 +173,8 @@ if(POCKET_ENABLE_X5_SDK)
         src/record/vpu_recorder.cpp)
     target_include_directories(pocket_studio_bridge SYSTEM PRIVATE "${x5_dnn_include}")
     target_link_libraries(pocket_studio_bridge PRIVATE pocket_record pocket_yolo_postprocess
-        pocket_tracking pocket_imaging pocket_extensions pocket_servo pocket_x5_sensors "${x5_cam}" "${x5_vpf}" "${x5_hbmem}"
+        pocket_tracking pocket_imaging pocket_extensions pocket_servo pocket_system pocket_x5_sensors
+        "${x5_cam}" "${x5_vpf}" "${x5_hbmem}"
         "${x5_dnn}" "${x5_multimedia}" JPEG::JPEG)
 endif()
 
@@ -182,6 +183,10 @@ if(BUILD_TESTING)
     add_executable(test_power_thermal_sampler tests/system/test_power_thermal_sampler.cpp)
     target_link_libraries(test_power_thermal_sampler PRIVATE pocket_system)
     add_test(NAME power_thermal_sampler COMMAND test_power_thermal_sampler)
+
+    add_executable(test_power_governor tests/system/test_power_governor.cpp)
+    target_link_libraries(test_power_governor PRIVATE pocket_system)
+    add_test(NAME power_governor COMMAND test_power_governor)
 
     add_executable(test_frame_pool tests/common/test_frame_pool.cpp)
     target_link_libraries(test_frame_pool PRIVATE pocket_record)

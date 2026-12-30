@@ -196,6 +196,88 @@ void advisor() {
     CHECK(!engine.analyze(nv12.data(), width, height, width - 1, face, 0, full).has_face_roi);
 }
 
+void timed_advisor() {
+    constexpr int width = 16, height = 16, y_size = width * height;
+    constexpr std::uint64_t second = 1'000'000'000;
+    std::array<std::uint8_t, y_size * 3 / 2> frame{};
+    const auto load = [&](std::uint8_t y, std::uint8_t cb, std::uint8_t cr) {
+        std::fill_n(frame.begin(), y_size, y);
+        for (std::size_t i = y_size; i < frame.size(); i += 2) {
+            frame[i] = cb;
+            frame[i + 1] = cr;
+        }
+    };
+    Isp3AEngine engine;
+    const auto analyze = [&](std::uint64_t now, float motion = 0) {
+        return engine.analyze_timed(frame.data(), width, height, width, now, std::nullopt, motion, full);
+    };
+    std::array<Isp3AMetrics, 3> at_two_seconds{};
+    std::array<double, 3> ev_settle_s{}, wb_settle_s{};
+    std::size_t rate_index = 0;
+    for (const unsigned hz : {4, 10, 30}) {
+        engine.reset();
+        load(117, 128, 128);
+        analyze(second);
+        load(65, 137, 120);
+        for (unsigned sample = 1; sample <= 16 * hz; ++sample) {
+            const auto state = analyze(second + sample * second / hz);
+            const double elapsed_s = double(sample) / hz;
+            if (sample == 2 * hz) at_two_seconds[rate_index] = state;
+            if (!ev_settle_s[rate_index] && state.ae_ev_bias >= 0.9f * std::log2(32.0f))
+                ev_settle_s[rate_index] = elapsed_s;
+            if (!wb_settle_s[rate_index] && 1 - state.awb_b_gain >= 0.9f * 9 / 128)
+                wb_settle_s[rate_index] = elapsed_s;
+        }
+        ++rate_index;
+    }
+    const auto& reference = at_two_seconds.back();
+    CHECK(reference.ae_ev_bias > 0.2f && reference.awb_b_gain < 0.95f);
+    for (const auto& result : at_two_seconds) {
+        CHECK(std::abs(result.ae_ev_bias - reference.ae_ev_bias) < reference.ae_ev_bias * 0.10f);
+        CHECK(std::abs(result.awb_b_gain - reference.awb_b_gain) < (1 - reference.awb_b_gain) * 0.10f);
+        CHECK(std::abs(result.awb_r_gain - reference.awb_r_gain) < (reference.awb_r_gain - 1) * 0.10f);
+    }
+    for (const auto& times : {ev_settle_s, wb_settle_s}) {
+        CHECK(times.back() > 0);
+        for (double elapsed : times) CHECK(std::abs(elapsed - times.back()) <= times.back() * 0.10);
+    }
+
+    engine.reset();
+    for (unsigned i = 0; i < 80; ++i) {
+        load(117, 128, i % 2 == 0 ? 132 : 124);
+        CHECK(std::string_view(analyze(second + i * (second / 30)).wb_cast) == "neutral");
+    }
+    load(117, 128, 133);
+    CHECK(std::string_view(analyze(4 * second).wb_cast) == "warm");
+    load(117, 128, 131);
+    CHECK(std::string_view(analyze(5 * second).wb_cast) == "warm");
+    load(117, 128, 130);
+    CHECK(std::string_view(analyze(6 * second).wb_cast) == "neutral");
+
+    Isp3AConfig config;
+    config.min_neutral_samples = 65;
+    engine.set_config(config);
+    engine.reset();
+    load(117, 137, 120);
+    const auto under_sampled = analyze(second);
+    CHECK(under_sampled.wb_neutral_samples == 64 && under_sampled.awb_b_gain == 1);
+    CHECK(std::string_view(under_sampled.wb_cast) == "neutral");
+    engine.set_config({});
+    load(220, 137, 120);
+    CHECK(std::abs(analyze(2 * second).awb_b_gain - (1 - 9 / 128.0f)) < 1e-6f);
+
+    config = {};
+    config.flicker_hz = 0;
+    engine.set_config(config);
+    engine.reset();
+    load(48, 128, 128);
+    analyze(second);
+    CHECK(analyze(20 * second).ae_shutter_ms > 10);
+    CHECK(analyze(21 * second, 80).ae_shutter_ms <= 10);
+    CHECK(analyze(22 * second, 70).ae_shutter_ms <= 10);
+    CHECK(analyze(23 * second, 63).ae_shutter_ms > 10);
+}
+
 void iq() {
     // Sharma, Wu and Dalal (2005), supplementary CIEDE2000 test data.
     struct Pair { Lab reference, sample; double distance; };
@@ -279,6 +361,7 @@ int main() {
     range_and_planes();
     matrix_profiles_and_coring();
     advisor();
+    timed_advisor();
     iq();
     controller();
 }

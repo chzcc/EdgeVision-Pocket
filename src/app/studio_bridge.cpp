@@ -13,6 +13,8 @@
 #include "quality/isp_3a.hpp"
 #include "quality/sharpness.hpp"
 #include "record/vpu_recorder.hpp"
+#include "system/power_governor.hpp"
+#include "system/power_thermal_sampler.hpp"
 #include "tracking/appearance_reid.hpp"
 #include "tracking/byte_tracker.hpp"
 #include "tracking/subject_selector.hpp"
@@ -69,10 +71,8 @@ constexpr int width = inference::yolo_width;
 constexpr int height = inference::yolo_height;
 constexpr std::uint64_t fresh_ns = 150'000'000;
 constexpr std::uint64_t bridge_hold_ns = 300'000'000;
-constexpr std::uint64_t jpeg_publish_ns = 100'000'000;
-constexpr std::uint64_t eco_jpeg_publish_ns = 250'000'000;
 constexpr std::uint64_t telemetry_heartbeat_ns = 50'000'000;
-constexpr std::uint64_t idle_ns = 2'000'000'000;
+constexpr std::uint64_t motion_power_hint_ns = 1'000'000'000;
 constexpr char calibration_id[] = "nominal_imx415_fl28_640x360";
 // FL2.8 and the IMX415 1.45 um pixel pitch, scaled from 3840 px to 640 px.
 constexpr double nominal_focal_px = 322.0;
@@ -96,6 +96,8 @@ control::ServoConfig servo_config() {
     config.kp_yaw = 1.6;
     config.kp_pitch = 1.5;
     config.smooth_deadzone = true;
+    config.enable_adaptive_deadzone = true;
+    config.enable_jerk_limit = true;
     config.max_rate_ddeg_s = 140;
     config.expected_calibration_id = calibration_id;
     return config;
@@ -157,6 +159,8 @@ constexpr composition::AnchorConfig anchor_config() {
     config.enable_one_euro = true;
     config.one_euro_min_cutoff_hz = 0.8f;
     config.one_euro_beta = 0.025f;
+    config.enable_source_blend = true;
+    config.blend_tau_s = 0.08f;
     return config;
 }
 
@@ -757,6 +761,12 @@ public:
 
     void quoted(std::string_view value) { append_json_string(out_, value); }
 
+    template <class Number>
+    void sensor(const std::optional<Number>& value) {
+        if (value) *this << *value;
+        else *this << "null";
+    }
+
 private:
     std::string& out_;
 };
@@ -792,8 +802,16 @@ public:
     bool process(FramePtr frame) {
         const bool had_subject = selector_.state() == tracking::SubjectState::Locked;
         frame_ = std::move(frame);
-        if (!infer_this_frame(now_ns())) {
-            if (eis_enabled_) update_eis();
+        const auto started = now_ns();
+        const bool motion = system::frame_motion_wakeup(frame_->nv12.data(), width, height, width, motion_sample_);
+        update_power(started, true, motion && power_.tier == system::PowerTier::DeepEco);
+        if (power_.bpu_hz == 0 || !bpu_deadline_.take(started, power_.bpu_hz)) {
+            const auto subject = selector_.current_observation();
+            if (subject && (started < subject->obs_ns || started - subject->obs_ns > fresh_ns)) {
+                clear_framing();
+                reset_servo();
+            }
+            update_eis();
             return false;
         }
         if (pose_detector_) {
@@ -819,7 +837,6 @@ public:
         }
         if (pose_detector_ || detector_) ++infer_frames_;
         const auto now = now_ns();
-        if (!pose_detections_.empty() || !tracks_.empty()) mark_activity(now);
         if (auto_lock_ && !had_subject && now >= frame_->pts_ns && now - frame_->pts_ns <= fresh_ns) {
             if (const auto id = selfie_selector_.update(tracks_, width, height)) {
                 auto_selected_ = select_track(*id).status == tracking::SelectStatus::Selected;
@@ -847,6 +864,12 @@ public:
             }
             else if (cmd == "select") select_subject(fields);
             else if (cmd == "set_framing") set_framing(fields.at("preset"));
+            else if (cmd == "motion_power_hint") {
+                const auto& mode = fields.at("mode");
+                if (mode == "follow") follow_until_ns_ = now_ns() + motion_power_hint_ns;
+                else if (mode == "preset") preset_until_ns_ = now_ns() + motion_power_hint_ns;
+                else throw std::invalid_argument("invalid motion power hint");
+            }
             else if (cmd == "set_color_profile") {
                 const auto profile = quality::parse_color_profile(fields.at("profile"));
                 if (!profile) throw std::invalid_argument("invalid color profile");
@@ -919,12 +942,16 @@ public:
             }
             if (prev_eis_frame_) reset_eis();
         }
-        const auto publish_interval = eco_active_ ? eco_jpeg_publish_ns : jpeg_publish_ns;
+        update_power(now, !final);
         const bool should_publish = fresh && frame_->pts_ns != published_ &&
-            (published_ == 0 || now - last_preview_ns_ >= publish_interval);
+            jpeg_deadline_.take(now, power_.jpeg_hz);
         (void)force_publish;
         const bool first_publish = should_publish && published_ == 0;
-        if (should_publish) {
+        if (fresh && frame_->pts_ns != last_iq_pts_ns_ && iq_deadline_.take(now, power_.iq_hz)) {
+            update_iq();
+            last_iq_pts_ns_ = frame_->pts_ns;
+        }
+        if (should_publish && power_.optional_imaging) {
             quality::Rect roi{0, 0, width, height};
             if (const auto subject = selector_.current_observation()) {
                 const auto& box = subject->box;
@@ -933,10 +960,10 @@ public:
                 roi = {x, y, static_cast<int>(box.x2) - x, static_cast<int>(box.y2) - y};
             }
             sharpness_ = quality::SharpnessEvaluator::evaluate_y_plane(frame_->nv12.data(), width, height, width, roi);
-            update_iq();
-            if (first_publish) {
-                preview_worker_.publish_sync(frame_, eis_enabled_, eis_win_, opts_.write_nv12, color_config());
-            }
+        }
+        if (first_publish) {
+            preview_worker_.publish_sync(frame_, eis_enabled_ && power_.optional_imaging, eis_win_,
+                                         opts_.write_nv12 && power_.diagnostics, color_config());
         }
         const auto elapsed = now - previous_ns_;
         if (elapsed >= 1'000'000'000) {
@@ -947,6 +974,7 @@ public:
         const auto& lease = status.leases;
         telemetry_buf_.clear();
         TelemetryWriter out(telemetry_buf_);
+        const bool eco_active = power_.tier == system::PowerTier::Eco || power_.tier == system::PowerTier::DeepEco;
         out << "{\"type\":\"telemetry\",\"camera\":{\"width\":" << width
             << ",\"height\":" << height << ",\"fresh\":" << fresh << ",\"capture_fps\":" << fps_
             << ",\"frame_id\":" << (frame_ ? frame_->id : 0) << ",\"frame_pts_ns\":"
@@ -957,8 +985,19 @@ public:
             << ",\"jpeg_pts_ns\":" << preview_worker_.published_jpeg_pts_ns.load()
             << ",\"jpeg_frames\":" << preview_worker_.published.load() << "},\"bpu\":{\"enabled\":"
             << (detector_ || pose_detector_) << ",\"bpu_ms\":" << infer_ms_ << ",\"infer_frames\":" << infer_frames_
-            << ",\"power_mode\":\"" << (eco_active_ ? "eco_10hz" : "active_30hz")
-            << "\",\"eco_mode\":" << eco_mode_ << "},\"tracks\":[";
+            << ",\"power_mode\":\"" << (eco_active ? "eco_10hz" : "active_30hz")
+            << "\",\"eco_mode\":" << eco_mode_ << ",\"power_tier\":";
+        out.quoted(system::power_tier_name(power_.tier));
+        out << ",\"thermal_state\":";
+        out.quoted(system::thermal_state_name(power_.thermal));
+        out << ",\"soc_temp_c\":";
+        out.sensor(power_sample_.soc_temp_c);
+        out << ",\"cpu_freq_khz\":";
+        out.sensor(power_sample_.cpu_freq_khz);
+        out << ",\"bpu_ratio\":";
+        out.sensor(power_sample_.bpu_ratio);
+        out << ",\"target_bpu_hz\":" << (detector_ || pose_detector_ ? power_.bpu_hz : 0u)
+            << "},\"tracks\":[";
         if (fresh) {
             const char* comma = "";
             for (const auto& t : tracks_) {
@@ -1007,10 +1046,10 @@ public:
         std::cout.flush();
         if (should_publish) {
             if (!first_publish) {
-                preview_worker_.submit(frame_, eis_enabled_, eis_win_, opts_.write_nv12, color_config());
+                preview_worker_.submit(frame_, eis_enabled_ && power_.optional_imaging, eis_win_,
+                                       opts_.write_nv12 && power_.diagnostics, color_config());
             }
             published_ = frame_->pts_ns;
-            last_preview_ns_ = now;
         }
     }
 
@@ -1121,11 +1160,13 @@ private:
             motion = std::max(motion, static_cast<float>(delta * 1e9 / (subject->obs_ns - iq_subject_->obs_ns)));
         }
         iq_subject_ = subject;
-        const bool locked = subject && subject->obs_ns == frame_->pts_ns &&
+        const bool locked = subject && frame_->pts_ns >= subject->obs_ns &&
+                            frame_->pts_ns - subject->obs_ns <= fresh_ns &&
                             selector_.state() == tracking::SubjectState::Locked;
-        iq_metrics_ = isp_3a_.analyze(frame_->nv12.data(), width, height, width,
-                                     locked ? face_roi_ : std::nullopt, motion, color_config().input,
-                                     face_priority_ae_);
+        quality::Rect face{};
+        if (locked && face_roi_) face = *face_roi_;
+        iq_metrics_ = isp_3a_.analyze_timed(frame_->nv12.data(), width, height, width, frame_->pts_ns,
+                                           face, motion, color_config().input, face_priority_ae_);
     }
 
     void iq_json(TelemetryWriter& out) const {
@@ -1148,34 +1189,38 @@ private:
         out << '}';
     }
 
-    void mark_activity(std::uint64_t now) {
-        last_activity_ns_ = now;
-        eco_active_ = false;
-        eco_skip_ = 0;
-    }
-
-    bool infer_this_frame(std::uint64_t now) {
-        const bool record_active = recording_ && recorder_.status().state != record::VpuState::Failed;
-        if (!eco_mode_ || selector_.state() == tracking::SubjectState::Locked ||
-            auto_lock_ || record_active || !tracks_.empty()) mark_activity(now);
-        if ((!detector_ && !pose_detector_) || now - last_activity_ns_ < idle_ns) return true;
-        eco_active_ = true;
-        return ++eco_skip_ % 3 == 0;
+    void update_power(std::uint64_t now, bool live, bool motion = false) {
+        if (live && sensor_deadline_.take(now, 1)) power_sample_ = power_sampler_.sample();
+        system::PowerInputs input;
+        input.live = live;
+        input.empty = tracks_.empty() && pose_detections_.empty() && !auto_lock_;
+        input.locked = selector_.state() == tracking::SubjectState::Locked;
+        input.inside_deadzone = servo_output_.status == control::ServoStatus::InDeadzone;
+        input.following = now < follow_until_ns_;
+        input.recording = recording_ && recorder_.status().state != record::VpuState::Failed;
+        input.preset = now < preset_until_ns_;
+        input.motion = motion;
+        input.eco_enabled = eco_mode_;
+        input.soc_temp_c = power_sample_.soc_temp_c;
+        const bool had_optional_imaging = power_.optional_imaging;
+        power_ = power_governor_.update(now, input);
+        if (had_optional_imaging && !power_.optional_imaging) {
+            reset_eis();
+            sharpness_ = {};
+        }
     }
 
     void set_option(const std::string& cmd, bool enable) {
         if (cmd == "set_auto_lock") {
             auto_lock_ = enable;
             selfie_selector_.set_enabled(auto_lock_);
-            if (auto_lock_) mark_activity(now_ns());
-            else if (auto_selected_) cancel();
+            if (!auto_lock_ && auto_selected_) cancel();
         } else if (cmd == "set_eis") {
             if (eis_enabled_ == enable) return;
             eis_enabled_ = enable;
             reset_eis();
         } else if (cmd == "set_eco_mode") {
             eco_mode_ = enable;
-            if (!eco_mode_) mark_activity(now_ns());
         } else if (gesture_record_enabled_ != enable) {
             gesture_record_enabled_ = enable;
             gesture_wait_release_ = false;
@@ -1196,7 +1241,7 @@ private:
     }
 
     void update_eis() {
-        if (!eis_enabled_) return;
+        if (!eis_enabled_ || !power_.optional_imaging) return;
         const auto observation = selector_.current_observation();
         if (prev_eis_frame_) {
             std::optional<quality::Rect> exclude;
@@ -1265,17 +1310,25 @@ private:
     void update_subject(std::uint64_t now) {
         const auto epoch = selector_.epoch();
         auto update = selector_.update(session_, epoch, frame_->pts_ns, now, tracks_);
+        bool reacquired = false;
         if (update.status == tracking::UpdateStatus::Coasting) {
             // Always verify appearance before recovering from coasting, even if the tracker
             // reused the original track ID on a passerby.
-            const auto matched = reid_.match(frame_->nv12.data(), width, height, tracks_);
-            if (matched && selector_.rebind_track(session_, epoch, *matched, frame_->pts_ns, now, tracks_))
+            const auto matched = reid_.match_strided(frame_->nv12.data(), width, height, width, tracks_);
+            if (matched && selector_.rebind_track(session_, epoch, *matched, frame_->pts_ns, now, tracks_)) {
+                reacquired = true;
                 update = {tracking::UpdateStatus::Ok, selector_.current_observation()};
+            }
         }
         searching_ = update.status == tracking::UpdateStatus::Coasting;
         if (update.observation) {
             const auto& box = update.observation->box;
-            reid_.observe(frame_->nv12.data(), width, height, box);
+            if (reacquired || reid_skip_ == 0) {
+                reid_.observe_strided(frame_->nv12.data(), width, height, width, box);
+                reid_skip_ = 4;
+            } else {
+                --reid_skip_;
+            }
             const inference::PoseDetection* best = nullptr;
             float best_iou = 0.30f;
             for (const auto& pose : pose_detections_) {
@@ -1300,6 +1353,7 @@ private:
             anchor_result_ = anchor_.update(upright_pose, upright_box_, frame_->pts_ns);
             face_roi_ = best ? face_roi_in_isp(upright_pose) : std::nullopt;
         } else {
+            reid_skip_ = 0;
             clear_framing();
         }
         update_plan(now);
@@ -1380,6 +1434,7 @@ private:
         selector_.cancel();
         searching_ = false;
         reid_.reset();
+        reid_skip_ = 0;
         auto_selected_ = false;
         selfie_selector_.set_enabled(false);
         selfie_selector_.set_enabled(auto_lock_);
@@ -1392,6 +1447,7 @@ private:
         const auto found = std::find_if(tracks_.begin(), tracks_.end(), [id](const auto& t) { return t.track_id == id; });
         if (found == tracks_.end()) return {tracking::SelectStatus::NoTarget, selector_.epoch()};
         reid_.reset();
+        reid_skip_ = 0;
         return selector_.select({(found->x1 + found->x2) / 2, (found->y1 + found->y2) / 2},
                                 transform, {*found}, frame_->pts_ns - 1);
     }
@@ -1399,7 +1455,6 @@ private:
     void select_subject(const Fields& fields) {
         cancel();
         const auto now = now_ns();
-        mark_activity(now);
         if (!frame_ || now < frame_->pts_ns || now - frame_->pts_ns > fresh_ns) {
             throw std::runtime_error("no fresh camera frame");
         }
@@ -1417,7 +1472,6 @@ private:
     }
 
     void start_recording() {
-        mark_activity(now_ns());
         if (recording_) {
             if (recorder_.status().state != record::VpuState::Failed) return;
             capture_.set_recording(false);
@@ -1469,6 +1523,7 @@ private:
     tracking::ByteTracker tracker_{tracker_config()};
     tracking::SubjectSelector selector_{selector_config()};
     tracking::ReIdMatcher reid_{reid_config()};
+    unsigned reid_skip_ = 0;
     bool searching_ = false;
     static_assert(!interaction::SelfieSelector::authorizes_gimbal_motion);
     interaction::SelfieSelector selfie_selector_;
@@ -1521,16 +1576,20 @@ private:
     tracking::Detection prev_eis_box_{};
     FramePtr prev_eis_frame_;
     bool eco_mode_ = true;
-    bool eco_active_ = false;
-    std::uint64_t last_activity_ns_ = now_ns();
-    std::uint64_t eco_skip_ = 0;
+    system::PowerGovernor power_governor_{};
+    system::PowerPolicy power_{};
+    system::PowerThermalSampler power_sampler_{};
+    system::PowerThermalSample power_sample_{};
+    system::LumaMotionSample motion_sample_{};
+    system::CadenceDeadline sensor_deadline_, bpu_deadline_, jpeg_deadline_, iq_deadline_;
+    std::uint64_t follow_until_ns_ = 0, preset_until_ns_ = 0;
+    std::uint64_t last_iq_pts_ns_ = 0;
     double infer_ms_ = 0;
     std::uint64_t infer_frames_ = 0;
     double fps_ = 0;
     std::uint64_t previous_ns_ = now_ns();
     std::uint64_t previous_frames_ = 0;
     std::uint64_t published_ = 0;
-    std::uint64_t last_preview_ns_ = 0;
     static constexpr std::uint64_t session_ = 1;
 };
 

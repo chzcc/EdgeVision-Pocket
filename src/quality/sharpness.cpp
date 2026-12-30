@@ -48,6 +48,12 @@ int16x8_t load_wide(const std::uint8_t* pixels) {
     return vreinterpretq_s16_u16(vmovl_u8(vld1_u8(pixels)));
 }
 
+int16x8_t load_slide(const std::uint8_t* center, int remaining) {
+    if (remaining >= 14) return load_wide(center + 7);
+    // The last full block needs only two lanes from the right-hand load.
+    return vextq_s16(load_wide(center + 1), vdupq_n_s16(0), 6);
+}
+
 int32x4_t add_squares(int32x4_t sum, int16x8_t values) {
     const auto lo = vget_low_s16(values);
     const auto hi = vget_high_s16(values);
@@ -108,6 +114,12 @@ SharpnessMetrics SharpnessEvaluator::evaluate_y_plane(const std::uint8_t* y_plan
         add_intensity(row[right]);
         int x = roi.x + 1;
 #if defined(__ARM_NEON) || defined(__aarch64__)
+        auto al = vdupq_n_s16(0), rl = al, bl = al;
+        if (right - x >= 8) {
+            al = load_wide(above + x - 1);
+            rl = load_wide(row + x - 1);
+            bl = load_wide(below + x - 1);
+        }
         while (right - x >= 8) {
             // Each gradient lane receives at most 32 * 4 * 1020^2 per batch.
             const int end = x + 8 * std::min((right - x) / 8, 32);
@@ -117,15 +129,12 @@ SharpnessMetrics SharpnessEvaluator::evaluate_y_plane(const std::uint8_t* y_plan
             auto lap2_sum = vdupq_n_s32(0);
             auto gradient_sum = vdupq_n_s32(0);
             for (; x < end; x += 8) {
-                const auto al = load_wide(above + x - 1);
-                const auto ac = load_wide(above + x);
-                const auto ar = load_wide(above + x + 1);
-                const auto rl = load_wide(row + x - 1);
-                const auto rc = load_wide(row + x);
-                const auto rr = load_wide(row + x + 1);
-                const auto bl = load_wide(below + x - 1);
-                const auto bc = load_wide(below + x);
-                const auto br = load_wide(below + x + 1);
+                const auto an = load_slide(above + x, right - x);
+                const auto rn = load_slide(row + x, right - x);
+                const auto bn = load_slide(below + x, right - x);
+                const auto ac = vextq_s16(al, an, 1), ar = vextq_s16(al, an, 2);
+                const auto rc = vextq_s16(rl, rn, 1), rr = vextq_s16(rl, rn, 2);
+                const auto bc = vextq_s16(bl, bn, 1), br = vextq_s16(bl, bn, 2);
 
                 const auto lap = vsubq_s16(vaddq_s16(vaddq_s16(ac, bc), vaddq_s16(rl, rr)),
                                            vshlq_n_s16(rc, 2));
@@ -138,6 +147,9 @@ SharpnessMetrics SharpnessEvaluator::evaluate_y_plane(const std::uint8_t* y_plan
                 lap_sum = vpadalq_s16(lap_sum, lap);
                 lap2_sum = add_squares(lap2_sum, lap);
                 gradient_sum = add_squares(add_squares(gradient_sum, gx), gy);
+                al = an;
+                rl = rn;
+                bl = bn;
             }
             const auto y_pairs = vpaddlq_u32(y_sum);
             sum_y += vgetq_lane_u64(y_pairs, 0) + vgetq_lane_u64(y_pairs, 1);
@@ -147,15 +159,16 @@ SharpnessMetrics SharpnessEvaluator::evaluate_y_plane(const std::uint8_t* y_plan
             grad_sum += reduce(gradient_sum);
         }
 #endif
-        for (; x < right; ++x) {
-            add_intensity(row[x]);
-            const int lap = above[x] + below[x] + row[x-1] + row[x+1] - 4 * row[x];
+        const auto* a = above + x - 1;
+        const auto* r = row + x - 1;
+        const auto* b = below + x - 1;
+        for (; x < right; ++x, ++a, ++r, ++b) {
+            add_intensity(r[1]);
+            const int lap = a[1] + b[1] + r[0] + r[2] - 4 * r[1];
             sum_lap += lap;
             sum_lap2 += lap * lap;
-            const int gx = above[x+1] - above[x-1] + 2 * (row[x+1] - row[x-1])
-                         + below[x+1] - below[x-1];
-            const int gy = below[x-1] - above[x-1] + 2 * (below[x] - above[x])
-                         + below[x+1] - above[x+1];
+            const int gx = a[2] - a[0] + 2 * (r[2] - r[0]) + b[2] - b[0];
+            const int gy = b[0] - a[0] + 2 * (b[1] - a[1]) + b[2] - a[2];
             grad_sum += gx * gx + gy * gy;
         }
     }

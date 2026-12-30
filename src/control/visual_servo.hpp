@@ -29,6 +29,10 @@ struct ServoConfig {
     std::uint64_t max_age_ns{150'000'000};
     std::string expected_calibration_id;
     bool smooth_deadzone{false};
+    bool enable_adaptive_deadzone{false};
+    bool enable_jerk_limit{false};
+    double max_accel_deg_s2{36.0};
+    double max_jerk_deg_s3{360.0};
 };
 
 struct ServoOutput {
@@ -53,6 +57,7 @@ public:
 
 private:
     ServoOutput hold(ServoStatus status);
+    void reset_shaping();
     ServoConfig config_;
     bool active_{};
     std::optional<std::uint64_t> previous_ns_;
@@ -60,6 +65,12 @@ private:
     calibration::AngularError velocity_deg_s_{};
     AxisRates previous_rates_{};
     calibration::AngularError commanded_deg_s_{};
+    std::optional<std::uint64_t> noise_ns_;
+    calibration::AngularError noise_error_{};
+    double noise_deg_{};
+    std::optional<std::uint64_t> shaping_ns_;
+    double shaped_yaw_deg_s_{}, shaped_pitch_deg_s_{};
+    double accel_yaw_deg_s2_{}, accel_pitch_deg_s2_{};
 };
 
 }  // namespace pocket::control

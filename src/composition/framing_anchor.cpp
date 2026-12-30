@@ -36,6 +36,8 @@ void FramingAnchor::reset() {
     last_eye_ns_ = 0;
     last_update_ns_ = 0;
     has_euro_ = false;
+    blended_ = {};
+    blend_x_offset_ = blend_y_offset_ = blend_gain_offset_ = 0;
 }
 
 AnchorResult FramingAnchor::update(const PoseKeypoints& pose, const tracking::Detection& bbox,
@@ -43,6 +45,34 @@ AnchorResult FramingAnchor::update(const PoseKeypoints& pose, const tracking::De
     if (has_euro_ && now_ns <= euro_ns_) has_euro_ = false;
     auto result = resolve(pose, bbox, now_ns);
     if (config_.enable_one_euro && result.valid) result.anchor_px = filter(result.anchor_px, now_ns);
+    return config_.enable_source_blend ? blend(result, now_ns) : result;
+}
+
+AnchorResult FramingAnchor::blend(AnchorResult result, std::uint64_t now_ns) {
+    const double tau = config_.blend_tau_s;
+    if (!result.valid || !blended_.valid || now_ns < blend_ns_ ||
+        now_ns - blend_ns_ > config_.one_euro_reset_gap_ns || !(tau > 0) || !std::isfinite(tau)) {
+        blend_x_offset_ = blend_y_offset_ = blend_gain_offset_ = 0;
+    } else if (result.source != blended_.source) {
+        blend_x_offset_ = double(blended_.anchor_px.x) - result.anchor_px.x;
+        blend_y_offset_ = double(blended_.anchor_px.y) - result.anchor_px.y;
+        blend_gain_offset_ = double(blended_.gain_scale) - result.gain_scale;
+        result.anchor_px = blended_.anchor_px;
+        result.gain_scale = blended_.gain_scale;
+    } else {
+        const double decay = std::exp(-static_cast<double>(now_ns - blend_ns_) * 1e-9 / tau);
+        blend_x_offset_ *= decay;
+        blend_y_offset_ *= decay;
+        blend_gain_offset_ *= decay;
+        result.anchor_px.x = static_cast<float>(result.anchor_px.x + blend_x_offset_);
+        result.anchor_px.y = static_cast<float>(result.anchor_px.y + blend_y_offset_);
+        result.gain_scale = static_cast<float>(result.gain_scale + blend_gain_offset_);
+        if (!std::isfinite(result.anchor_px.x) || !std::isfinite(result.anchor_px.y) ||
+            !std::isfinite(result.gain_scale)) result = {};
+        result.gain_scale = std::max(0.0f, result.gain_scale);
+    }
+    blend_ns_ = now_ns;
+    blended_ = result;
     return result;
 }
 

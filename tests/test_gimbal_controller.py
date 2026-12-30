@@ -1,8 +1,10 @@
+from collections import deque
 import struct
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from web.gimbal_controller import (FEEDBACK_NS, FOLLOW_BRIDGE_HOLD_NS, Feedback,
+from web.gimbal_controller import (FEEDBACK_NS, FOLLOW_BRIDGE_HOLD_NS, Feedback, crc16,
                                    GimbalController, PERIOD_NS, PITCH_LIMIT, SerialPort, YAW_LIMIT, request_frame)
 
 
@@ -98,6 +100,70 @@ class FollowPersistenceTest(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "unexpected UART bytes before hold"):
                 port.write(observe)
             write.assert_called_once_with(port.fd, observe)
+
+    def test_serial_feedback_accumulates_fragments_without_waiting(self):
+        port = SerialPort.__new__(SerialPort)
+        port.fd = 17
+        port._rx = bytearray()
+        port._requests = deque([self.now])
+        packet = bytes.fromhex("b5 9a 26 00 09 00") + bytes(18)
+        packet += crc16(packet)
+        with patch("web.gimbal_controller.time.perf_counter_ns", return_value=self.now + PERIOD_NS), \
+                patch("web.gimbal_controller.os.read", side_effect=[packet[:8], BlockingIOError(), packet[8:]]) as read:
+            self.assertIsNone(port.read())
+            self.assertIsNone(port.read())
+            self.assertEqual(port.read(), Feedback())
+        self.assertEqual([call.args[1] for call in read.call_args_list], [26, 18, 18])
+        self.assertEqual(port.last_report_ns, self.now)
+
+    def test_worker_keeps_absolute_phase_and_skips_overdue_ticks(self):
+        origin = self.now
+        self.plan = (4, -2)
+        periods = []
+        writes = []
+        delays = iter((0, 2, 23, 0))
+        send = self.port.write
+
+        def write(packet):
+            writes.append((self.now - origin, packet))
+            send(packet)
+
+        def wait(timeout):
+            periods.append(round(timeout * 1e9))
+            delay = next(delays, None)
+            if delay is None:
+                self.controller.stopping.set()
+            else:
+                self.now += periods[-1] + delay * 1_000_000
+            return False
+
+        with patch.object(self.port, "write", side_effect=write), patch.object(self.controller.wake, "wait", wait):
+            self.controller._run()
+        self.assertEqual(periods, [0, 10_000_000, 8_000_000, 7_000_000, 10_000_000])
+        self.assertEqual([offset for offset, _ in writes[:-1]], [0, 12_000_000, 43_000_000, 50_000_000])
+        self.assertEqual(writes[1][1], request_frame(4, -2, lock_yaw=True))
+        self.assertEqual(writes[2][1], request_frame())
+        self.assertEqual(self.controller.snapshot()["skipped_ticks"], 2)
+
+    def test_jerk_shape_clears_on_soft_limit_and_missed_deadline(self):
+        self.plan = (6, 6)
+        self.controller.enable_jerk_limit = True
+        for step in range(1, 6):
+            self.now += PERIOD_NS
+            self.controller.tick()
+            for accel in self.controller._shaped_accel:
+                self.assertAlmostEqual(accel, step * 3.6, places=6)
+        self.assertTrue(all(self.controller.output))
+        self.controller.feedback = Feedback(mtr_yaw=YAW_LIMIT)
+        self.now += PERIOD_NS
+        self.controller.tick()
+        self.assert_packet("90 90 90")
+        self.assertEqual(self.controller._shaped_accel, (0, 0))
+        self.now += PERIOD_NS
+        self.controller.tick(scheduled_ns=self.now - PERIOD_NS, periodic=True)
+        self.assert_packet("90 90 90")
+        self.assertEqual(self.controller._shaped_velocity, (0, 0))
+        self.assertEqual(self.controller._shaped_accel, (0, 0))
 
     def test_pre_write_rechecks_clock_after_readiness(self):
         for jump in (FEEDBACK_NS, -PERIOD_NS):
@@ -201,7 +267,6 @@ class FollowPersistenceTest(unittest.TestCase):
             self.assert_packet("90 90 00")
 
     def test_serial_port_revalidates_after_select_before_os_write(self):
-        import threading
         from unittest.mock import Mock, patch
         from web.server import Studio, servo_telemetry
 
@@ -228,6 +293,7 @@ class FollowPersistenceTest(unittest.TestCase):
                 studio = Studio(bridge=bridge, port=port, start_worker=False)
                 studio._set_subject_binding(7, 2)
                 ctrl = studio.gimbal
+                ctrl.enable_jerk_limit = False  # Exercise the write guard with a nonzero first command.
                 now_val = [1_140_000_000]
                 ctrl.clock = lambda: now_val[0]
                 ctrl.feedback, ctrl.feedback_ns = Feedback(), now_val[0]

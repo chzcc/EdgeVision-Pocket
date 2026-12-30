@@ -1,4 +1,5 @@
 #include "control/servo_bench.hpp"
+#include "control/visual_servo.hpp"
 #include "eis/eis_stabilizer.hpp"
 #include "focus/af_controller.hpp"
 #include "inference/yolo_pose_postprocess.hpp"
@@ -34,7 +35,8 @@ namespace {
 namespace fs = std::filesystem;
 using namespace pocket;
 constexpr auto usage = "Usage: pocket_p_bench --out <DIR> [--p4-step] [--p4-ab] [--p6-horizon]"
-                       " [--p7-focus] [--p8-af] [--p8-eis] [--p8-gesture] [--perf-modules] [--isp-bench] [--all]\n";
+                       " [--p7-focus] [--p8-af] [--p8-eis] [--p8-gesture] [--perf-modules] [--isp-bench]"
+                       " [--opt-bench] [--all]\n";
 
 struct Options {
     fs::path out;
@@ -42,6 +44,7 @@ struct Options {
     bool p8_af{}, p8_eis{}, p8_gesture{};
     bool perf_modules{};
     bool isp_bench{};
+    bool opt_bench{};
 
     bool extensions_selected() const { return p8_af || p8_eis || p8_gesture; }
     void select_all() {
@@ -76,6 +79,8 @@ Options parse_options(int argc, char** argv) {
             options.perf_modules = true;
         } else if (arg == "--isp-bench") {
             options.isp_bench = true;
+        } else if (arg == "--opt-bench") {
+            options.opt_bench = true;
         } else if (arg == "--all") {
             options.select_all();
         } else {
@@ -84,7 +89,7 @@ Options parse_options(int argc, char** argv) {
     }
     if (options.out.empty()) throw std::invalid_argument("--out is required");
     if (!(options.step || options.ab || options.horizon || options.focus || options.extensions_selected() ||
-          options.perf_modules || options.isp_bench))
+          options.perf_modules || options.isp_bench || options.opt_bench))
         options.select_all();
     return options;
 }
@@ -224,19 +229,19 @@ void write_report(const fs::path& path, const std::string& contents) {
 constexpr int perf_width = 640;
 constexpr int perf_height = 360;
 constexpr int perf_y_bytes = perf_width * perf_height;
-constexpr std::size_t perf_iterations = 64, perf_warmup = 8;
+constexpr std::size_t perf_iterations = 64, perf_warmup = 8, opt_iterations = 500;
 
 struct PerfResult {
-    double p50_us, p95_us, max_us;
+    double p50_us, p95_us, p99_us, max_us;
     bool passed;
 };
 
-template <class Workload>
+template <std::size_t Iterations = perf_iterations, class Workload>
 PerfResult measure(Workload run) {
     using Clock = std::chrono::steady_clock;
     bool passed = true;
     for (std::size_t i = 0; i < perf_warmup; ++i) passed = run() && passed;
-    std::array<double, perf_iterations> durations{};
+    std::array<double, Iterations> durations{};
     for (auto& duration : durations) {
         const auto start = Clock::now();
         passed = run() && passed;
@@ -244,7 +249,8 @@ PerfResult measure(Workload run) {
     }
     std::sort(durations.begin(), durations.end());
     return {durations[(50 * durations.size() + 99) / 100 - 1],
-            durations[(95 * durations.size() + 99) / 100 - 1], durations.back(), passed};
+            durations[(95 * durations.size() + 99) / 100 - 1],
+            durations[(99 * durations.size() + 99) / 100 - 1], durations.back(), passed};
 }
 
 PerfResult perf_pose() {
@@ -316,6 +322,7 @@ PerfResult perf_eis(const std::vector<std::uint8_t>& frame) {
     return result;
 }
 
+template <std::size_t Iterations = perf_iterations>
 PerfResult perf_tracking() {
     tracking::ByteTracker tracker;
     std::array<tracking::Detection, 12> expected{};
@@ -324,7 +331,7 @@ PerfResult perf_tracking() {
     std::vector<tracking::TrackedObject> tracks;
     tracks.reserve(expected.size());
     int tick = 0;
-    return measure([&] {
+    return measure<Iterations>([&] {
         const int turn = tick % 48;
         const int phase = std::min(turn, 48 - turn);
         const bool drop = tick % 24 == 12;
@@ -349,6 +356,7 @@ PerfResult perf_tracking() {
     });
 }
 
+template <std::size_t Iterations = perf_iterations>
 PerfResult perf_appearance() {
     std::vector<std::uint8_t> frame(perf_y_bytes * 3 / 2);
     constexpr tracking::Detection box{24, 48, 124, 300, 0.9f, 0};
@@ -367,7 +375,7 @@ PerfResult perf_appearance() {
     config.max_center_shift_ratio = 1.0f;
     tracking::ReIdMatcher matcher(config);
     matcher.observe(frame.data(), perf_width, perf_height, box);
-    return measure([&] {
+    return measure<Iterations>([&] {
         tracking::AppearanceFeature feature{};
         const bool extracted = tracking::extract_nv12_appearance(frame.data(), perf_width, perf_height, box, feature);
         const auto id = matcher.match(frame.data(), perf_width, perf_height, tracks);
@@ -464,6 +472,106 @@ bool report_isp_bench(std::ostream& summary, const fs::path& out) {
     return report_modules(summary, out, "isp_bench", modules);
 }
 
+void write_servo_opt(std::ostream& json, bool optimized) {
+    constexpr double focal_px = 322;
+    constexpr std::uint64_t step_ns = 33'333'333;
+    constexpr double dt = step_ns * 1e-9;
+    const calibration::CameraModel model{{perf_width, perf_height, focal_px, focal_px,
+                                          320, 180, {}, "opt_bench"}, {1, -1}};
+    control::ServoConfig config;
+    config.expected_calibration_id = "opt_bench";
+    config.inner_deadzone_deg = 0.8;
+    config.outer_deadzone_deg = 1.8;
+    config.smooth_deadzone = true;
+    config.enable_adaptive_deadzone = optimized;
+    config.enable_jerk_limit = optimized;
+    control::VisualServo servo(config);
+    constexpr calibration::Point2d reference{320, 126};
+    const double jitter[] = {0, 13, 8, -12, -4, -16, 6, 15, 5, -5, -13};
+    constexpr std::size_t phases = sizeof(jitter) / sizeof(jitter[0]);
+    calibration::Point2d previous{}, previous2{}, previous_nonzero{};
+    std::array<double, opt_iterations - 2> jerks{};
+    double sum_squared = 0;
+    unsigned reversals = 0;
+    for (std::size_t i = 0; i < opt_iterations; ++i) {
+        const auto ns = (i + 1) * step_ns;
+        const auto result = servo.compute(model, {reference.x + 1 + jitter[i % phases],
+                                                  reference.y + jitter[(i + 3) % phases] * 0.7},
+                                          reference, ns, ns);
+        const calibration::Point2d command{result.rates.yaw * 0.1, result.rates.pitch * 0.1};
+        sum_squared += command.x * command.x + command.y * command.y;
+        reversals += (command.x * previous_nonzero.x < 0) + (command.y * previous_nonzero.y < 0);
+        if (command.x != 0) previous_nonzero.x = command.x;
+        if (command.y != 0) previous_nonzero.y = command.y;
+        if (i >= 2) {
+            jerks[i - 2] = std::hypot(command.x - 2 * previous.x + previous2.x,
+                                      command.y - 2 * previous.y + previous2.y) / (dt * dt);
+        }
+        previous2 = previous;
+        previous = command;
+    }
+    std::sort(jerks.begin(), jerks.end());
+    json << "{\"stationary_command_rms_deg_s\": " << std::sqrt(sum_squared / opt_iterations)
+         << ", \"reversals\": " << reversals
+         << ", \"jerk_p95_deg_s3\": " << jerks[(95 * jerks.size() + 99) / 100 - 1] << '}';
+}
+
+bool report_opt_bench(std::ostream& summary, const fs::path& out) {
+    using namespace quality;
+    const auto frame = perf_image(perf_y_bytes * 3 / 2);
+    stabilization::HorizonEstimator estimator;
+    Isp3AEngine advisor;
+    const ColorSpec limited{ColorMatrix::Bt601, ColorRange::Limited};
+    const ColorPipeline cinema({ColorProfile::CinemaWarm, limited, {ColorMatrix::Bt601, ColorRange::Full}});
+    std::array<std::uint8_t, perf_width * 3> scanline{};
+    unsigned row = 0;
+    const std::array<std::pair<const char*, PerfResult>, 6> modules{{
+        {"sharpness_y_plane", measure<opt_iterations>([&] {
+            const auto result = SharpnessEvaluator::evaluate_y_plane(
+                frame.data(), perf_width, perf_height, perf_width, {0, 0, perf_width, perf_height});
+            return std::isfinite(result.laplacian_var) && result.laplacian_var > 0;
+        })},
+        {"horizon_estimator", measure<opt_iterations>([&] {
+            const auto result = estimator.estimate_y_plane(frame.data(), perf_width, perf_height, perf_width);
+            return std::isfinite(result.confidence);
+        })},
+        {"isp_3a_640x360", measure<opt_iterations>([&] {
+            const auto result = advisor.analyze(frame.data(), perf_width, perf_height, perf_width,
+                                                Rect{260, 80, 120, 110}, 0, limited);
+            return result.has_face_roi && result.luma_p10 <= result.luma_p50 &&
+                result.luma_p50 <= result.luma_p90 && std::isfinite(result.ae_ev_bias);
+        })},
+        {"byte_tracker_update", perf_tracking<opt_iterations>()},
+        {"appearance_reid", perf_appearance<opt_iterations>()},
+        {"color_grade_scanline", measure<opt_iterations>([&] {
+            const auto y = row++ % perf_height;
+            cinema.grade_scanline_ycbcr(frame.data() + y * perf_width,
+                frame.data() + perf_y_bytes + (y / 2) * perf_width, perf_width, scanline.data());
+            return scanline[0] <= 244;
+        })},
+    }};
+    std::ostringstream json;
+    json.imbue(std::locale::classic());
+    json << std::boolalpha << "{\n";
+    bool passed = true;
+    for (const auto& [name, result] : modules) {
+        json << "    \"" << name << "\": {\"iterations\": " << opt_iterations
+             << ", \"p50_us\": " << result.p50_us << ", \"p95_us\": " << result.p95_us
+             << ", \"p99_us\": " << result.p99_us << ", \"max_us\": " << result.max_us
+             << ", \"passed\": " << result.passed << "},\n";
+        passed = result.passed && passed;
+    }
+    json << "    \"servo_opt\": {\"baseline\": ";
+    write_servo_opt(json, false);
+    json << ", \"optimized\": ";
+    write_servo_opt(json, true);
+    json << "},\n    \"passed\": " << passed << "\n  }";
+    const auto contents = json.str();
+    write_report(out / "opt_bench.json", contents + '\n');
+    summary << "  \"opt_bench\": " << contents << ",\n";
+    return passed;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -484,6 +592,7 @@ int main(int argc, char** argv) {
         if (options.focus) passed = report_focus(json, options.out) && passed;
         if (options.perf_modules) passed = report_perf_modules(json, options.out) && passed;
         if (options.isp_bench) passed = report_isp_bench(json, options.out) && passed;
+        if (options.opt_bench) passed = report_opt_bench(json, options.out) && passed;
         if (options.extensions_selected()) {
             std::ostringstream p8;
             p8.imbue(std::locale::classic());

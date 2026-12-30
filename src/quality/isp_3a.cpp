@@ -28,8 +28,22 @@ bool skin_chroma(float cb, float cr) {
     return u * u + v * v <= 1.0f;
 }
 
-float luma(int code, bool limited) {
-    return limited ? std::clamp((code - 16) / 219.0f, 0.0f, 1.0f) : code / 255.0f;
+constexpr auto make_luma_lut(bool limited) {
+    std::array<float, 256> levels{};
+    for (int code = 0; code < 256; ++code) {
+        levels[code] = limited ? std::clamp((code - 16) / 219.0f, 0.0f, 1.0f) : code / 255.0f;
+    }
+    return levels;
+}
+
+constexpr auto limited_luma = make_luma_lut(true);
+constexpr auto full_luma = make_luma_lut(false);
+
+double time_alpha(double nominal_alpha, double dt) {
+    // Convert the 30 Hz coefficient to the same exponential response at elapsed time dt.
+    if (dt <= 0) return 0;
+    if (nominal_alpha >= 1) return 1;
+    return -std::expm1(std::log1p(-nominal_alpha) * (dt * 30.0));
 }
 
 }  // namespace
@@ -38,6 +52,10 @@ void Isp3AEngine::reset() {
     ev_bias_ = 0.0f;
     r_gain_ = 1.0f;
     b_gain_ = 1.0f;
+    previous_ns_.reset();
+    previous_luma_p50_.reset();
+    cast_ = Cast::Neutral;
+    moving_ = false;
 }
 
 void Isp3AEngine::set_config(Isp3AConfig config) {
@@ -65,14 +83,34 @@ void Isp3AEngine::set_config(Isp3AConfig config) {
 Isp3AMetrics Isp3AEngine::analyze(const std::uint8_t* nv12, int width, int height, int stride,
                                  std::optional<Rect> face_roi, float motion_px_s, ColorSpec spec,
                                  bool face_priority) {
+    return analyze_timed(nv12, width, height, stride, 0, face_roi, motion_px_s, spec, face_priority);
+}
+
+Isp3AMetrics Isp3AEngine::analyze_timed(const std::uint8_t* nv12, int width, int height, int stride,
+                                       std::uint64_t now_ns, std::optional<Rect> face_roi,
+                                       float motion_px_s, ColorSpec spec, bool face_priority) {
     Isp3AMetrics metrics;
     if (!nv12 || width < 2 || height < 2 || stride < width ||
         static_cast<std::uint64_t>(width) * height > std::numeric_limits<std::uint32_t>::max() ||
         static_cast<std::uint64_t>(stride) * (height + static_cast<std::int64_t>(height / 2)) >
             static_cast<std::uint64_t>(std::numeric_limits<std::ptrdiff_t>::max())) return metrics;
 
+    if (grid_width_ != width) {
+        x_grid_.resize(static_cast<std::size_t>(width));
+        for (std::int64_t x = 0; x < width; ++x) x_grid_[x] = x * 15 / width;
+        grid_width_ = width;
+    }
+    double dt = 1.0 / 30.0;
+    if (now_ns == 0) previous_ns_.reset();
+    else if (previous_ns_ && now_ns < *previous_ns_) {
+        reset();
+    } else if (previous_ns_) {
+        dt = (now_ns - *previous_ns_) * 1e-9;
+    }
+    if (now_ns != 0) previous_ns_ = now_ns;
     const Rect face = face_roi ? clip_roi(*face_roi, width, height) : Rect{};
     const bool limited = spec.range == ColorRange::Limited;
+    const auto& y_luma_lut = limited ? limited_luma : full_luma;
     const float chroma_scale = limited ? 255.0f / 224.0f : 1.0f;
     const auto* uv_plane = nv12 + static_cast<std::ptrdiff_t>(stride) * height;
     std::array<std::uint32_t, 225> grid_counts{};
@@ -88,11 +126,12 @@ Isp3AMetrics Isp3AEngine::analyze(const std::uint8_t* nv12, int width, int heigh
     for (std::int64_t y = 0; y < height; y += config_.subsample_step) {
         const auto* row = nv12 + y * stride;
         const auto* uv = y / 2 < height / 2 ? uv_plane + (y / 2) * stride : nullptr;
-        const auto grid_row = y * 15 / height;
+        const auto grid_base = (y * 15 / height) * 15;
+        const bool in_face_row = y >= face.y && y < face.y + face.h;
         for (std::int64_t x = 0; x < width; x += config_.subsample_step) {
             const int code = row[x];
-            const float level = luma(code, limited);
-            const auto grid = static_cast<std::size_t>(grid_row * 15 + x * 15 / width);
+            const float level = y_luma_lut[code];
+            const auto grid = static_cast<std::size_t>(grid_base + x_grid_[x]);
             ++metrics.histogram[code];
             ++grid_counts[grid];
             metrics.grid_luma[grid] += level;
@@ -100,7 +139,7 @@ Isp3AMetrics Isp3AEngine::analyze(const std::uint8_t* nv12, int width, int heigh
             y_sum += level;
             highlights += level >= 0.98f;
             shadows += level <= 0.02f;
-            if (x >= face.x && x < face.x + face.w && y >= face.y && y < face.y + face.h) {
+            if (in_face_row && x >= face.x && x < face.x + face.w) {
                 face_sum += level;
                 ++face_samples;
             }
@@ -125,12 +164,20 @@ Isp3AMetrics Isp3AEngine::analyze(const std::uint8_t* nv12, int width, int heigh
         std::uint32_t count = 0;
         for (int code = 0; code < 256; ++code) {
             count += metrics.histogram[code];
-            if (count >= rank) return luma(code, limited);
+            if (count >= rank) return y_luma_lut[code];
         }
         return 1.0f;
     };
     metrics.luma_p10 = percentile(10);
     metrics.luma_p50 = percentile(50);
+    const bool scene_cut = previous_luma_p50_ && std::abs(metrics.luma_p50 - *previous_luma_p50_) > 0.25f;
+    previous_luma_p50_ = metrics.luma_p50;
+    if (scene_cut) {
+        ev_bias_ = 0;
+        r_gain_ = b_gain_ = 1;
+        cast_ = Cast::Neutral;
+        moving_ = false;
+    }
     metrics.luma_p90 = percentile(90);
     metrics.highlight_clip_pct = 100.0f * highlights / samples;
     metrics.shadow_clip_pct = 100.0f * shadows / samples;
@@ -143,8 +190,9 @@ Isp3AMetrics Isp3AEngine::analyze(const std::uint8_t* nv12, int width, int heigh
     const float excess_clip = metrics.highlight_clip_pct - config_.highlight_clip_limit_pct;
     if (excess_clip > 0) error = std::min(error, -config_.ev_deadband - excess_clip / 100.0f);
 
-    const bool moving = std::isfinite(motion_px_s) && std::abs(motion_px_s) >= config_.motion_threshold_px_s;
-    const float cap = moving ? config_.motion_shutter_cap_ms : config_.max_shutter_ms;
+    const float motion_threshold = (moving_ ? 0.8f : 1.0f) * config_.motion_threshold_px_s;
+    moving_ = std::isfinite(motion_px_s) && std::abs(motion_px_s) >= motion_threshold;
+    const float cap = moving_ ? config_.motion_shutter_cap_ms : config_.max_shutter_ms;
     const float period = config_.flicker_hz ? 500.0f / config_.flicker_hz : 0.0f;
     // Find the usable exposure range before integrating so the advisor cannot wind up at a limit.
     const auto quantize = [&](float shutter) {
@@ -155,11 +203,21 @@ Isp3AMetrics Isp3AEngine::analyze(const std::uint8_t* nv12, int width, int heigh
         return next <= cap ? next : shutter;
     };
     const float min_shutter = quantize(config_.min_shutter_ms);
-    if (std::abs(error) > config_.ev_deadband) {
-        ev_bias_ += std::clamp(error * config_.ev_damping, -config_.max_ev_step, config_.max_ev_step);
+    const float min_ev = std::log2(min_shutter / 10);
+    const float max_ev = std::log2(quantize(cap) * config_.max_gain / 10);
+    ev_bias_ = std::clamp(ev_bias_, min_ev, max_ev);
+    if (scene_cut && metrics.weighted_luma > 0 && config_.ev_damping > 0 &&
+        config_.max_ev_step > 0 && std::abs(error) > config_.ev_deadband) {
+        const float correction = std::max(0.01f, metrics.weighted_luma + error) / metrics.weighted_luma;
+        ev_bias_ = std::clamp(std::log2(correction), min_ev, max_ev);
     }
-    ev_bias_ = std::clamp(ev_bias_, std::log2(min_shutter / 10),
-                         std::log2(quantize(cap) * config_.max_gain / 10));
+    if (std::abs(error) > config_.ev_deadband) {
+        const float step = std::min(std::abs(error) * config_.ev_damping, config_.max_ev_step);
+        const double nominal_alpha = std::min(1.0, step / std::max(1e-6, double(max_ev) - min_ev));
+        const float bound = error > 0 ? max_ev : min_ev;
+        ev_bias_ += static_cast<float>(time_alpha(nominal_alpha, dt) * (bound - ev_bias_));
+    }
+    ev_bias_ = std::clamp(ev_bias_, min_ev, max_ev);
     const float exposure = 10 * std::exp2(ev_bias_);
     metrics.ae_ev_bias = ev_bias_;
     metrics.ae_shutter_ms = quantize(std::clamp(exposure, min_shutter, cap));
@@ -168,15 +226,22 @@ Isp3AMetrics Isp3AEngine::analyze(const std::uint8_t* nv12, int width, int heigh
     if (metrics.wb_neutral_samples) {
         metrics.wb_cb_err = static_cast<float>(cb_sum / metrics.wb_neutral_samples);
         metrics.wb_cr_err = static_cast<float>(cr_sum / metrics.wb_neutral_samples);
+    }
+    if (metrics.wb_neutral_samples && metrics.wb_neutral_samples >= config_.min_neutral_samples) {
         const float cast = metrics.wb_cr_err - metrics.wb_cb_err;
-        metrics.wb_cast = cast > 4 ? "warm" : cast < -4 ? "cool" : "neutral";
+        if (cast >= 4.5f) cast_ = Cast::Warm;
+        else if (cast <= -4.5f) cast_ = Cast::Cool;
+        else if ((cast_ == Cast::Warm && cast <= 2.5f) || (cast_ == Cast::Cool && cast >= -2.5f))
+            cast_ = Cast::Neutral;
         const float limit = config_.max_wb_correction;
         const float r = std::clamp(-metrics.wb_cr_err / 128, -limit, limit);
         const float b = std::clamp(-metrics.wb_cb_err / 128, -limit, limit);
-        constexpr float wb_damping = 0.25f;
-        r_gain_ = std::clamp(r_gain_ + wb_damping * (1 + r - r_gain_), 1 - limit, 1 + limit);
-        b_gain_ = std::clamp(b_gain_ + wb_damping * (1 + b - b_gain_), 1 - limit, 1 + limit);
+        constexpr double wb_tau_s = 0.85;
+        const float alpha = scene_cut ? 1.0f : static_cast<float>(-std::expm1(-dt / wb_tau_s));
+        r_gain_ = std::clamp(r_gain_ + alpha * (1 + r - r_gain_), 1 - limit, 1 + limit);
+        b_gain_ = std::clamp(b_gain_ + alpha * (1 + b - b_gain_), 1 - limit, 1 + limit);
     }
+    metrics.wb_cast = cast_ == Cast::Warm ? "warm" : cast_ == Cast::Cool ? "cool" : "neutral";
     metrics.awb_r_gain = r_gain_;
     metrics.awb_b_gain = b_gain_;
     return metrics;

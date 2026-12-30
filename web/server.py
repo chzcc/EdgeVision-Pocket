@@ -102,16 +102,30 @@ class Bridge:
         self.eof = False
         self.serial = 0
         self.pending = {}
-        self.recent_jpegs = deque(maxlen=6)
+        self._init_jpeg_cache()
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        self.reader = threading.Thread(target=self._read, name="studio-bridge")
+        self.jpeg_loader = threading.Thread(target=self._load_jpegs, name="studio-jpeg")
         try:
             os.set_blocking(self.process.stdin.fileno(), False)
-            self.reader = threading.Thread(target=self._read, name="studio-bridge")
             self.reader.start()
+            self.jpeg_loader.start()
         except BaseException:
             self.process.kill()
-            self.process.communicate()
+            if self.reader.ident is None:
+                self.process.communicate()
+            else:
+                self.process.stdin.close()
+                self.process.wait()
+                self.reader.join()
             raise
+
+    def _init_jpeg_cache(self):
+        self.jpeg_condition = threading.Condition()
+        self.jpeg_stop = threading.Event()
+        self.recent_jpegs = deque(maxlen=6)
+        self._jpeg_identity = self._jpeg_entry = None
+        self._jpeg_seq = 0
 
     def _read(self):
         try:
@@ -135,6 +149,7 @@ class Bridge:
                 self.observed = 0.0
                 self.eof = True
                 self.condition.notify_all()
+            self._stop_jpegs()
 
     def connected(self):
         return time.monotonic() - self.observed < 0.5 and self.process.poll() is None
@@ -177,29 +192,75 @@ class Bridge:
             raise ControlError(409, result.get("error", "media command rejected"))
         return result
 
-    def jpeg(self):
-        if not self.ready():
-            return None
+    def _stop_jpegs(self):
+        self.jpeg_stop.set()
+        with self.jpeg_condition:
+            self.jpeg_condition.notify_all()
+
+    def _load_jpegs(self):
+        while not self.jpeg_stop.is_set():
+            if self.ready() and self.runtime is not None:
+                self._load_jpeg()
+            self.jpeg_stop.wait(0.02)
+
+    @staticmethod
+    def _jpeg_file_key(info):
+        return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
+
+    def _load_jpeg(self):
+        path = self.runtime / "live.jpg"
         try:
-            with (self.runtime / "live.jpg").open("rb") as image:
+            if self._jpeg_file_key(path.stat()) == self._jpeg_identity:
+                return
+            with path.open("rb") as image:
+                # Recheck the opened inode because the publisher replaces the path atomically.
+                identity = self._jpeg_file_key(os.fstat(image.fileno()))
+                if identity == self._jpeg_identity:
+                    return
                 data = image.read(1024 * 1024 + 1)
         except OSError:
-            return None
-        if 4 < len(data) <= 1024 * 1024 and data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9"):
-            # The timestamp travels in the atomically replaced JPEG. Telemetry may
-            # already describe a different file when the open/read races a publish.
-            stamp = self._jpeg_pts(data)
-            now = time.perf_counter_ns()
-            with self.condition:
-                previous = self.recent_jpegs[-1] if self.recent_jpegs else None
-                if stamp is None:
-                    if "jpeg_pts_ns" in self.latest.get("camera", {}):
-                        return None
-                    stamp = previous[0] if previous and previous[1] == data else now
-                if 0 <= now - stamp <= JPEG_MAX_AGE_NS:
-                    if previous is None or stamp > previous[0]:
-                        self.recent_jpegs.append((stamp, data))
-                    return data
+            identity, data = None, b""
+        self._jpeg_identity = identity
+        valid = 4 < len(data) <= 1024 * 1024 and data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9")
+        stamp = self._jpeg_pts(data) if valid else None
+        now = time.perf_counter_ns()
+        with self.jpeg_condition:
+            previous = self.recent_jpegs[-1] if self.recent_jpegs else None
+            if valid and stamp is None and "jpeg_pts_ns" not in self.latest.get("camera", {}):
+                stamp = previous[0] if previous and previous[1] == data else now
+            if stamp is None or not 0 <= now - stamp <= JPEG_MAX_AGE_NS:
+                if self._jpeg_entry is not None:
+                    self._jpeg_entry = None
+                    self.jpeg_condition.notify_all()
+            elif previous is None or stamp > previous[0]:
+                self._jpeg_seq += 1
+                self._jpeg_entry = (self._jpeg_seq, stamp, data)
+                self.recent_jpegs.append((stamp, data))
+                self.jpeg_condition.notify_all()
+
+    def _current_jpeg(self, after_seq):
+        entry = self._jpeg_entry
+        if (entry is not None and entry[0] > after_seq and self.ready()
+                and 0 <= time.perf_counter_ns() - entry[1] <= JPEG_MAX_AGE_NS):
+            return entry
+        return None
+
+    def jpeg(self):
+        with self.jpeg_condition:
+            entry = self._current_jpeg(0)
+            return entry[2] if entry else None
+
+    def wait_jpeg(self, after_seq, stopping):
+        deadline = time.monotonic() + JPEG_MAX_AGE_NS / 1e9
+        with self.jpeg_condition:
+            while not self.jpeg_stop.is_set() and not stopping.is_set():
+                entry = self._current_jpeg(after_seq)
+                if entry is not None:
+                    return entry
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self.jpeg_condition.wait(remaining)
         return None
 
     @staticmethod
@@ -220,14 +281,15 @@ class Bridge:
         return None
 
     def preset_jpeg(self, settled_ns, after_ns):
-        self.jpeg()
         now = time.perf_counter_ns()
-        with self.condition:
+        with self.jpeg_condition:
             return next(((stamp, data) for stamp, data in self.recent_jpegs
                          if after_ns < stamp <= now and now - stamp <= JPEG_MAX_AGE_NS
                          and 0 <= stamp - settled_ns <= PRESET_JPEG_WINDOW_NS), None)
 
     def close(self):
+        self._stop_jpegs()
+        self.jpeg_loader.join()
         try:
             self.send("quit", reply=False)
         except ControlError:
@@ -308,7 +370,8 @@ class Studio:
                                 and (bridge.ready() if bridge else self.mode == "mock"),
                                 follow_plan=lambda now, feedback: self._follow_plan(bridge, now, feedback,
                                                                                     guarded=port is not None),
-                                initial_epoch=epoch, follow_slew=(self.mode == "x5"), preset_shots=self.preset_shots)
+                                initial_epoch=epoch, follow_slew=(self.mode == "x5"),
+                                enable_jerk_limit=(self.mode == "x5"), preset_shots=self.preset_shots)
 
     def start_live(self):
         with self.lifecycle:
@@ -594,7 +657,10 @@ class Studio:
         tracking_state = "observing"
         eis = dict(enabled=self.eis_enabled, dx_px=0.0, dy_px=0.0, retain_w=1.0)
         gesture = dict(enabled=self.gesture_record_enabled, cue="idle")
-        bpu = dict(power_mode="active_30hz", eco_mode=self.eco_mode)
+        bpu = dict(power_mode="active_30hz", eco_mode=self.eco_mode,
+                   power_tier="standby" if live_state == "STANDBY" else "active",
+                   thermal_state="normal", soc_temp_c=None, cpu_freq_khz=None, bpu_ratio=None,
+                   target_bpu_hz=30 if live_state == "LIVE" and self.mode == "mock" else 0)
         iq = dict(self.iq_settings, **HW_ISP_STATUS, luma_p10=None, luma_p50=None, luma_p90=None,
                   highlight_clip_pct=None, shadow_clip_pct=None, face_luma=None,
                   wb_cb_err=None, wb_cr_err=None, wb_cast=None, ae_ev_bias=None,
@@ -992,11 +1058,15 @@ class Studio:
                     raise ControlError(409, "stale follow request")
                 self.gimbal.follow(body.get("enable"), epoch=body.get("epoch"),
                                    sequence=body.get("sequence"), received_ns=stamp)
+            if body.get("enable"):
+                self._hint_motion_power("follow")
         elif path == "/api/gimbal/preset":
             parameters = {name: body[name] for name in ("action", "shots", "start_yaw", "end_yaw", "pitch",
                                                          "duration_s", "interval_s") if name in body}
             self.gimbal.preset(body.get("enable"), epoch=body.get("epoch"), sequence=body.get("sequence"),
                                received_ns=stamp, **parameters)
+            if body.get("enable"):
+                self._hint_motion_power("preset")
             if body["enable"] and self.preset_shots is not None and self.preset_saver is None:
                 saver = threading.Thread(target=self._save_preset_shots, name="studio-preset-saver")
                 try:
@@ -1068,6 +1138,13 @@ class Studio:
             raise ControlError(404, "unknown endpoint")
         return self.status()
 
+    def _hint_motion_power(self, mode):
+        if self.bridge is not None:
+            try:
+                self.bridge.send("motion_power_hint", {"mode": mode}, reply=False)
+            except ControlError:
+                pass
+
     def close(self):
         try:
             with self.lifecycle:
@@ -1122,7 +1199,9 @@ class StudioHandler(BaseHTTPRequestHandler):
             raise ControlError(503, "MJPEG stream capacity reached")
         try:
             controller = studio.gimbal
-            frame = studio.jpeg()
+            bridge = studio.bridge if studio.mode == "x5" else None
+            entry = bridge.wait_jpeg(0, controller.stopping) if bridge else None
+            frame = entry[2] if entry else (studio.jpeg() if not bridge else None)
             if not frame:
                 raise ControlError(503, "MJPEG unavailable; use the Canvas preview")
             self.send_response(200)
@@ -1131,9 +1210,13 @@ class StudioHandler(BaseHTTPRequestHandler):
             while frame is not None and not controller.stopping.is_set():
                 self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
                                  + str(len(frame)).encode() + b"\r\n\r\n" + frame + b"\r\n")
-                if controller.stopping.wait(0.10):
-                    break
-                frame = studio.jpeg()
+                if bridge:
+                    entry = bridge.wait_jpeg(entry[0], controller.stopping)
+                    frame = entry[2] if entry else None
+                else:
+                    if controller.stopping.wait(0.10):
+                        break
+                    frame = studio.jpeg()
             self.wfile.write(b"--frame--\r\n")
         finally:
             self.server.streams.release()

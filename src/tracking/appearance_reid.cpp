@@ -2,17 +2,17 @@
 
 #include <algorithm>
 #include <cmath>
-
-#if defined(__aarch64__)
-#include <arm_neon.h>
-#endif
+#include <cstddef>
+#include <limits>
 
 namespace pocket::tracking {
 namespace {
 
-bool extract(const std::uint8_t* nv12, int width, int height, const Detection& box,
+bool extract(const std::uint8_t* nv12, int width, int height, int row_stride, const Detection& box,
              bool rotate_180, AppearanceFeature& out) {
-    if (!nv12 || width <= 0 || height <= 0 || width % 2 || height % 2 ||
+    if (!nv12 || width <= 0 || height <= 0 || width % 2 || height % 2 || row_stride < width ||
+        static_cast<std::uint64_t>(row_stride) * (height + static_cast<std::int64_t>(height / 2)) >
+            static_cast<std::uint64_t>(std::numeric_limits<std::ptrdiff_t>::max()) ||
         !std::isfinite(box.x1) || !std::isfinite(box.x2) ||
         !std::isfinite(box.y1) || !std::isfinite(box.y2)) return false;
     const double w = static_cast<double>(box.x2) - box.x1;
@@ -28,7 +28,7 @@ bool extract(const std::uint8_t* nv12, int width, int height, const Detection& b
     if (right - left < 4 || bottom - top < 4) return false;
 
     constexpr int y_bins = 16, uv_bins = 24;
-    const auto stride = static_cast<std::size_t>(width);
+    const auto stride = static_cast<std::size_t>(row_stride);
     const auto* uv = nv12 + stride * height;
     std::array<std::size_t, 64> counts{};
     std::size_t samples = 0;
@@ -54,7 +54,12 @@ bool extract(const std::uint8_t* nv12, int width, int height, const Detection& b
 
 bool extract_nv12_appearance(const std::uint8_t* nv12, int width, int height,
                              const Detection& box, AppearanceFeature& out) {
-    return extract(nv12, width, height, box, false, out);
+    return extract_nv12_appearance(nv12, width, height, width, box, out);
+}
+
+bool extract_nv12_appearance(const std::uint8_t* nv12, int width, int height, int stride,
+                             const Detection& box, AppearanceFeature& out) {
+    return extract(nv12, width, height, stride, box, false, out);
 }
 
 float bhattacharyya_similarity(const AppearanceFeature& a, const AppearanceFeature& b) {
@@ -74,8 +79,13 @@ void ReIdMatcher::reset() {
 }
 
 void ReIdMatcher::observe(const std::uint8_t* nv12, int width, int height, const Detection& box) {
+    observe_strided(nv12, width, height, width, box);
+}
+
+void ReIdMatcher::observe_strided(const std::uint8_t* nv12, int width, int height, int stride,
+                                 const Detection& box) {
     AppearanceFeature feature{};
-    if (!extract(nv12, width, height, box, config_.rotate_180, feature)) return;
+    if (!extract(nv12, width, height, stride, box, config_.rotate_180, feature)) return;
     if (has_gallery_) {
         for (std::size_t i = 0; i < feature.size(); ++i) {
             gallery_[i] += config_.gallery_ema_alpha * (feature[i] - gallery_[i]);
@@ -89,6 +99,11 @@ void ReIdMatcher::observe(const std::uint8_t* nv12, int width, int height, const
 
 std::optional<std::uint64_t> ReIdMatcher::match(const std::uint8_t* nv12, int width, int height,
                                                const std::vector<TrackedObject>& tracks) const {
+    return match_strided(nv12, width, height, width, tracks);
+}
+
+std::optional<std::uint64_t> ReIdMatcher::match_strided(const std::uint8_t* nv12, int width, int height,
+                                                       int stride, const std::vector<TrackedObject>& tracks) const {
     if (!has_gallery_ || width <= 0 || height <= 0) return std::nullopt;
     std::uint64_t best_id = 0;
     float best = -1.0f, second = -1.0f;
@@ -103,7 +118,7 @@ std::optional<std::uint64_t> ReIdMatcher::match(const std::uint8_t* nv12, int wi
 
         const Detection box{track.x1, track.y1, track.x2, track.y2, track.score, track.class_id};
         AppearanceFeature feature{};
-        if (!extract(nv12, width, height, box, config_.rotate_180, feature)) continue;
+        if (!extract(nv12, width, height, stride, box, config_.rotate_180, feature)) continue;
         const float similarity = bhattacharyya_similarity(gallery_, feature);
         if (similarity > best) {
             second = best;

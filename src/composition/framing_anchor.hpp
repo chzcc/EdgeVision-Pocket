@@ -36,6 +36,8 @@ struct AnchorConfig {
     float one_euro_beta{0.04f};
     float one_euro_d_cutoff_hz{1.0f};
     std::uint64_t one_euro_reset_gap_ns{500'000'000};
+    bool enable_source_blend{false};
+    float blend_tau_s{0.08f};
 };
 
 tracking::Point2f preset_reference_px(FramingPreset preset, int width, int height);
@@ -53,6 +55,7 @@ private:
     AnchorResult resolve(const PoseKeypoints& pose, const tracking::Detection& bbox, std::uint64_t now_ns);
     void learn_offset(tracking::Point2f face, tracking::Point2f shoulder, std::uint64_t now_ns);
     tracking::Point2f filter(tracking::Point2f point, std::uint64_t now_ns);
+    AnchorResult blend(AnchorResult result, std::uint64_t now_ns);
 
     struct FilterAxis { double raw{}, value{}, derivative{}; };
     AnchorConfig config_;
@@ -63,6 +66,9 @@ private:
     bool has_euro_{false};
     std::uint64_t euro_ns_{};
     FilterAxis euro_x_{}, euro_y_{};
+    AnchorResult blended_{};
+    std::uint64_t blend_ns_{};
+    double blend_x_offset_{}, blend_y_offset_{}, blend_gain_offset_{};
 };
 
 }  // namespace pocket::composition

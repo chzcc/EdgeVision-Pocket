@@ -11,6 +11,8 @@ using AppearanceFeature = std::array<float, 64>;
 
 bool extract_nv12_appearance(const std::uint8_t* nv12, int width, int height,
                              const Detection& box, AppearanceFeature& out);
+bool extract_nv12_appearance(const std::uint8_t* nv12, int width, int height, int stride,
+                             const Detection& box, AppearanceFeature& out);
 float bhattacharyya_similarity(const AppearanceFeature& a, const AppearanceFeature& b);
 
 struct ReIdConfig {
@@ -29,8 +31,12 @@ public:
     explicit ReIdMatcher(ReIdConfig config = {}) : config_(config) {}
     void reset();
     void observe(const std::uint8_t* nv12, int width, int height, const Detection& box);
+    void observe_strided(const std::uint8_t* nv12, int width, int height, int stride,
+                         const Detection& box);
     std::optional<std::uint64_t> match(const std::uint8_t* nv12, int width, int height,
                                        const std::vector<TrackedObject>& tracks) const;
+    std::optional<std::uint64_t> match_strided(const std::uint8_t* nv12, int width, int height, int stride,
+                                              const std::vector<TrackedObject>& tracks) const;
 
 private:
     ReIdConfig config_;
