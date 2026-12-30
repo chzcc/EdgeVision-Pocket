@@ -152,7 +152,7 @@ class Bridge:
                             try:
                                 self.send("motion_context", context, reply=False)
                                 previous_motion_context = context
-                            except ControlError:
+                            except (ControlError, ValueError, OSError):
                                 pass
         finally:
             with self.condition:

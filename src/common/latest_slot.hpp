@@ -31,11 +31,11 @@ public:
     bool take(T& out) {
         std::unique_lock<std::mutex> lock(mutex_);
         ready_.wait(lock, [this] { return stopped_ || value_; });
-        auto item = std::move(value_);
+        if (!value_) return false;
+        T next = std::move(*value_);
         value_.reset();
         lock.unlock();
-        if (!item) return false;
-        out = std::move(*item);
+        out = std::move(next);
         return true;
     }
 

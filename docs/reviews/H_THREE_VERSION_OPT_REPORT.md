@@ -3,8 +3,8 @@
 - **日期**: 2026-12-30
 - **基线版本**: `v0.9.0`（`77d750a`）
 - **联合规划与审计**: Antigravity + Codex `L4-high`（`gpt-6.3-astra`，[联合审计方案](../../outputs/h_opt_plan/codex_l4_brainstorm.md)）
-- **实现与验证**: Codex `L3-high`（`gpt-6.2-sol`）+ Docker GCC 12.2.0（`-O3 -Wall -Wextra -Werror` Release & ASan）+ 本地 Python `unittest`
-- **硬件状态注记**: 本轮优化期间 RDK X5（`192.168.1.130`）ping 通但 SSH 22 端口 `Connection refused`，因此本文所有 H1–H3 新增量化指标均来自 **同一台主机 Docker GCC 12 Release 基准（`outputs/h_bench_{baseline,v1,v2,v3}/summary.json`）**；上电后可直接复跑 `pocket_p_bench --all --perf-modules --isp-bench --opt-bench` 刷新 Cortex-A55 实机口径。
+- **实现与验证**: Codex `L3-high`（`gpt-6.2-sol`）+ Docker GCC 12.2.0（`-O3 -Wall -Wextra -Werror` Release & ASan）+ 本地 Python `unittest` + **RDK X5 V1.0（`192.168.1.130`，GCC 11.2.0 `-Werror`，Cortex-A55）真机复测**
+- **原始证据**: 主机 Docker `outputs/h_bench_{baseline,v1,v2,v3}/summary.json` · X5 真机 `outputs/h_x5_v3_verify/`（`call1_build_bench.log`、`call2_runtime_hygiene.log`、`p_bench/summary.json`、`isp_probe/isp_probe_report.json`、`sysfs_probe.txt`、`telemetry_active.json`）。
 
 ---
 
@@ -52,6 +52,25 @@
   - Opt-v1：Docker Release `32/32`、ASan **`31/31`**、Python **`173/173`** + `L4-high` 审计 `B1/M1/M2/M3` 全闭环
   - Opt-v2：Docker Release `33/33`、ASan **`32/32`**、Python **`177/177`**
   - Opt-v3：Docker Release `36/36`、ASan **`35/35`**、Python **`179/179`**（`0` 告警、`0` 失败）
+
+### 2.4 RDK X5 Cortex-A55 真机复测（`Opt-v3`，`outputs/h_x5_v3_verify/`）
+
+| 指标 | X5 之前基线（G1/G2/G3） | X5 `Opt-v3` 实测 | 变化 |
+|---|---:|---:|---:|
+| GCC 11.2.0 `-Werror` 编译 | 零告警 | **`BUILD_RC=0`**（修复 `latest_slot.hpp` GCC 11 误报） | 全 37 目标通过 |
+| X5 原生 CTest | `32/32` | `36/37`（`p7b_bench_smoke` `11/12`，主机 Docker 同现） | 新模块全部通过 |
+| `isp_3a_640x360` P50 (ms) | `3.019`（G2/G3） | **`1.910`**（`500轮`: `1.913 ms`） | **`−36.7%`** |
+| `sharpness_y_plane` P50 (ms) | `1.419`（F6/G2） / `1.17`（E6） | **`1.059`**（`500轮`，`p7_focus` `1.065 ms`） | **`−25.3%`（vs `1.419`）** |
+| `grade_scanline_ycbcr_640x360` P50 (ms) | `10.02`（G1） → `2.01`（G3） | **`1.998`** | **`5.01×`** |
+| `grade_nv12_planes_1920x1080` P50 (ms) | `58.01`（G1） → `14.33`（G2） → `10.08`（G3） | **`10.075`** | **`5.76×`** |
+| `byte_tracker_update` P50 (µs) | `45.13` | **`44.79`**（`500轮 P99: 45.83 µs`） | 零每帧新建向量 |
+| `appearance_reid` P50 (µs) | `164.0` | **`163.34`**（稳态 5 帧节流） | 调用次数降 80% |
+| X5 实机功耗/温控遥测 | 无 | `soc_temp_c=67.57°C`、`cpu_freq_khz=1500000`、`bpu_ratio=15%`（`hwmon0=pvt` 无瓦数通道，`nullopt` 不造假） | 实时可读 |
+| X5 硬件 ISP 闭环 | `AUTO(0)→MANUAL(1)→AUTO(0)` | **`passed=true`、`rollback_verified=true`、`1.0→1.01→1.00999999`** | 9/9 只读模块 `true` |
+| X5 异步 VPU + VUI + ΔE2000 | `std 2.09 / cw 2.30`（无时间戳） | **`yuv420p/tv/smpte170m`；`std 2.65`（Δ`133.6 ms`） / `cw 2.53`（Δ`67.0 ms`）** | `sync_warning=false` |
+| X5 环境卫生 | — | `AUTH_SHA256=4f3c5ddb...a53f3`（`1` 行）、`CAM_SERVICE=active`、`NO_STRAY_PROCS` | 完全洁净 |
+
+> 另注：真机退出时捕获并修复 `web/server.py` `studio-bridge` 读线程在 stdin 已关闭时发送 `motion_context` 的 `ValueError` 异常。
 
 ---
 

@@ -4,7 +4,7 @@
 
 面向独立拍摄与嵌入式影像岗位的云台相机系统，作为 [`EdgeVision-RK`](https://github.com/chzcc/EdgeVision-RK)（RK3588S + RK3566 多路边缘网关）的技术延续。项目不再重复安防多路推流与量化调优，而是聚焦 **嵌入式影像（硬件 ISP 3A/画质权衡/VPU 硬编 VUI）+ YOLOv11n-Pose 视觉伺服与持久跟踪 + 100 Hz 三轴云台安全控制**。
 
-> **当前版本：`v0.9.0+opt-v3`** — Stage A → G3 全栈硬件验证与 Stage H 三轮系统优化（`Opt-v1 → Opt-v2 → Opt-v3`）已全部完成（Docker GCC 12 Release `36/36`、ASan `35/35`、Python `179/179` 零失败；详见 [三轮优化总报告](docs/reviews/H_THREE_VERSION_OPT_REPORT.md)）。
+> **当前版本：`v0.9.0+opt-v3`** — Stage A → G3 与 Stage H 三轮系统优化（`Opt-v1 → Opt-v2 → Opt-v3`）均已完成 **RDK X5 Cortex-A55 真机验证**（X5 GCC 11 `-Werror` 零告警、`isp_3a −36.7%`、`sharpness −25.3%`、`1080p NV12 5.76×`、异步 VPU+VUI+ΔE2000 全过；Docker ASan `35/35`、Python `179/179`；详见 [三轮优化总报告](docs/reviews/H_THREE_VERSION_OPT_REPORT.md)）。
 
 ---
 
